@@ -405,3 +405,29 @@ def test_render_pages_png_bytes_read_only(
     assert all(raw.startswith(b"\x89PNG\r\n\x1a\n") for raw in rendered.values())
     assert before_blobs is not None and after_blobs is not None
     assert int(before_blobs["n"]) == int(after_blobs["n"])
+
+
+def test_fu028_sanitize_docling_error_spaces_unicode_unc_and_url() -> None:
+    exc = OSError(
+        "Failed on /Users/john doe/secret.pdf and /Users/jöhn/priv.pdf "
+        "and '/Users/jane doe/q.pdf' "
+        r"and \\fileserver\share\nda\doc.pdf "
+        "and C:\\Users\\john doe\\x.pdf "
+        "see https://example.com/datasheet.pdf"
+    )
+    sanitized = pdf_indexer._sanitize_docling_error(exc)
+    for leaked in (
+        "john doe",
+        "secret.pdf",
+        "jöhn",
+        "priv.pdf",
+        "jane doe",
+        "q.pdf",
+        "fileserver",
+        "nda",
+        "doc.pdf",
+        "x.pdf",
+        "öhn",
+    ):
+        assert leaked not in sanitized
+    assert "https://example.com/datasheet.pdf" in sanitized

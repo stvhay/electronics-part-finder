@@ -883,3 +883,84 @@ def test_fu015_jlcpcb_adapter_search_offset_category_id_and_param_filters(
         assert bad_pf.total_count == 0
         assert bad_pf.applied_filters == []
         assert any("UNSUPPORTED_PARAMETER_FILTERS" in w for w in bad_pf.warnings)
+
+
+def test_fu028_rdson_variants_tiebreak_cursor_and_overflow_guards(tmp_path: Path) -> None:
+    # 1. mOHMS, V_GS, and P-channel magnitude convention
+    rds1, vgs1 = _parse_rdson("25mOHMS@10V")
+    assert rds1 == pytest.approx(0.025)
+    assert vgs1 == pytest.approx(10.0)
+    rds2, vgs2 = _parse_rdson("25mΩ @ V_GS=10V")
+    assert rds2 == pytest.approx(0.025)
+    assert vgs2 == pytest.approx(10.0)
+    rds3, vgs3 = _parse_rdson("4.5mΩ@-10V")
+    assert rds3 == pytest.approx(0.0045)
+    assert vgs3 == pytest.approx(10.0)
+
+    # 2. P-channel negative Vgs window, deterministic lcsc_code tie-breaker,
+    #    strict ASCII isdecimal() cursor validation, and int64 overflow clamping
+    rows = [
+        _make_row(
+            lcsc=300003,
+            mfr="TIE-C",
+            category="MOSFETs",
+            subcategory="MOSFETs",
+            package="SOT-23",
+            stock=1000,
+            price="1-10:0.10",
+            attributes={"Type": "P-Channel", "RDS(on)": "20mOHMS @ V_GS=-10V"},
+        ),
+        _make_row(
+            lcsc=300001,
+            mfr="TIE-A",
+            category="MOSFETs",
+            subcategory="MOSFETs",
+            package="SOT-23",
+            stock=1000,
+            price="1-10:0.10",
+            attributes={"Type": "P-Channel", "RDS(on)": "20mOHMS @ -10V"},
+        ),
+        _make_row(
+            lcsc=300002,
+            mfr="TIE-B",
+            category="MOSFETs",
+            subcategory="MOSFETs",
+            package="SOT-23",
+            stock=1000,
+            price="1-10:0.10",
+            attributes={"Type": "P-Channel", "RDS(on)": "20mOhm @ V_GS=10V"},
+        ),
+    ]
+    src_db = _build_cdfer_db(tmp_path / "cdfer.sqlite3", rows)
+    catalog_path = tmp_path / "catalogs" / "jlcpcb.sqlite"
+    JlcpcbCatalogSyncer(catalog_path=catalog_path).sync_catalog(source_file=src_db)
+
+    with JlcpcbCatalog(catalog_path) as cat:
+        neg_hits = cat.search(
+            category="mosfets_bjts",
+            constraints=["rds_on_ohm@vgs=-10 <= 0.025"],
+            limit=10,
+        )
+        assert [c.offers[0].distributor_sku for c in neg_hits] == ["C300001", "C300002", "C300003"]
+
+        # Tied pagination across limit=1 yields deterministic lcsc_code ASC order
+        paged = [
+            cat.search(category="mosfets_bjts", limit=1, offset=i)[0].offers[0].distributor_sku
+            for i in range(3)
+        ]
+        assert paged == ["C300001", "C300002", "C300003"]
+
+        # Huge offset returns [] cleanly without SQLite OverflowError
+        assert cat.search(category="mosfets_bjts", limit=5, offset=10**20) == []
+        assert cat.search(query="TIE", limit=5, offset=10**20) == []
+
+        adapter = JlcpcbProviderAdapter(cat)
+        for bad_cursor in ("²", "abc", "-1"):
+            res = adapter.search(
+                SearchRequest(category="mosfets_bjts", limit=1, offset=1, cursor=bad_cursor)
+            )
+            assert [c.offers[0].distributor_sku for c in res.candidates] == ["C300002"]
+            assert any("INVALID_CURSOR" in w for w in res.warnings)
+
+        huge = adapter.search(SearchRequest(category="mosfets_bjts", limit=5, cursor=str(10**20)))
+        assert huge.candidates == []

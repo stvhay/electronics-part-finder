@@ -64,7 +64,12 @@ from epf.sourcing.base import (
 )
 from epf.sourcing.dedup import deduplicate_candidates
 from epf.sourcing.jlcpcb import JlcpcbCatalog
-from epf.sourcing.query import evaluate_part, parse_constraint, query_matches_project_part
+from epf.sourcing.query import (
+    constraint_needs_curves,
+    evaluate_part,
+    parse_constraint,
+    query_matches_project_part,
+)
 
 _FAMILY_STEM_RE = re.compile(r"^([A-Z]{2,}[0-9]{2,})")
 
@@ -671,6 +676,7 @@ def find_alternates(
         openness_store = OpennessStore(openness_db_path, read_only=True)
 
     reports: list[AlternateCandidateReport] = []
+    needs_curves = constraint_needs_curves(parsed_constraints)
     try:
         checker = _make_openness_checker(openness_store) if openness_policy else None
 
@@ -691,11 +697,31 @@ def find_alternates(
                     pin_compat = diff.compatibility
                     pin_diff_summary = diff.summary
 
+            cand_curves: list[Any] = []
+            if needs_curves:
+                from epf.silicon_truth.curves import list_curves
+
+                if part.scope == Scope.PROJECT:
+                    cand_curves = list_curves(
+                        project_db,
+                        part.base_electrical_key,
+                        package_code=part.package_code,
+                        scope=Scope.PROJECT,
+                    )
+                else:
+                    cand_curves = list_curves(
+                        global_db,
+                        part.base_electrical_key,
+                        project_db=project_db,
+                        package_code=part.package_code,
+                    )
+
             ev = evaluate_part(
                 part,
                 cand.claims,
                 parsed_constraints,
                 offers=cand.offers,
+                curves=cand_curves,
                 min_trust=min_trust,
                 openness_policy=openness_policy,
                 openness_checker=checker,

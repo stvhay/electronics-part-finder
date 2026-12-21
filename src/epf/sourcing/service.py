@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -32,19 +33,21 @@ from epf.sourcing.jlcpcb import JlcpcbCatalog
 from epf.sourcing.mouser import MouserAdapter
 from epf.sourcing.nexar import NexarAdapter
 from epf.sourcing.query import (
-    _CONSTRAINT_CURVE_SPECS,
     LIVE_PROVIDER_SOURCES,
     VALID_SOURCES,
     ConstraintCheckResult,
     ConstraintParseError,
     EvaluatedCandidate,
     OpennessChecker,
+    constraint_needs_curves,
     evaluate_part,
     get_part_with_fallback,
     parse_constraint,
     search_parts,
 )
 from epf.sourcing.quota import WARN_RATE_LIMIT_EXHAUSTED, RateLimitBudgeter
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -160,11 +163,23 @@ def build_jlcpcb_catalog(epf_home: Path) -> JlcpcbCatalog | None:
     return JlcpcbCatalog(catalog_path)
 
 
+def _safe_close(prov: Any) -> None:
+    close_fn = getattr(prov, "close", None)
+    if not callable(close_fn):
+        return
+    try:
+        close_fn()
+    except Exception as exc:
+        _logger.warning(
+            "Error closing provider adapter %s: %s",
+            type(prov).__name__,
+            type(exc).__name__,
+        )
+
+
 def close_providers(providers: Sequence[ProviderAdapter]) -> None:
     for prov in providers:
-        close_fn = getattr(prov, "close", None)
-        if callable(close_fn):
-            close_fn()
+        _safe_close(prov)
 
 
 def build_live_providers(
@@ -188,12 +203,12 @@ def build_live_providers(
         try:
             dk._resolve_credentials()
         except MissingCredentialsError:
-            dk.close()
+            _safe_close(dk)
             if required:
                 raise
             return
         except BaseException:
-            dk.close()
+            _safe_close(dk)
             raise
         providers.append(dk)
 
@@ -202,12 +217,12 @@ def build_live_providers(
         try:
             mouser._resolve_api_key()
         except MissingCredentialsError:
-            mouser.close()
+            _safe_close(mouser)
             if required:
                 raise
             return
         except BaseException:
-            mouser.close()
+            _safe_close(mouser)
             raise
         providers.append(mouser)
 
@@ -216,12 +231,12 @@ def build_live_providers(
         try:
             arrow._resolve_credentials()
         except MissingCredentialsError:
-            arrow.close()
+            _safe_close(arrow)
             if required:
                 raise
             return
         except BaseException:
-            arrow.close()
+            _safe_close(arrow)
             raise
         providers.append(arrow)
 
@@ -230,12 +245,12 @@ def build_live_providers(
         try:
             nexar._resolve_credentials()
         except MissingCredentialsError:
-            nexar.close()
+            _safe_close(nexar)
             if required:
                 raise
             return
         except BaseException:
-            nexar.close()
+            _safe_close(nexar)
             raise
         providers.append(nexar)
 
@@ -244,12 +259,12 @@ def build_live_providers(
         try:
             farnell._resolve_api_key()
         except MissingCredentialsError:
-            farnell.close()
+            _safe_close(farnell)
             if required:
                 raise
             return
         except BaseException:
-            farnell.close()
+            _safe_close(farnell)
             raise
         providers.append(farnell)
 
@@ -711,9 +726,7 @@ def run_part_compare_service(
                         providers.extend(build_fn(global_db, cfg, epf_home, src_norm))
                     return providers
 
-                needs_curves = any(
-                    c.attr_key in _CONSTRAINT_CURVE_SPECS for c in parsed_constraints
-                )
+                needs_curves = constraint_needs_curves(parsed_constraints)
 
                 for mpn in mpns:
                     res = get_part_with_fallback(

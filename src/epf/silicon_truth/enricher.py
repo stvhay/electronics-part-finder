@@ -483,6 +483,20 @@ def _extract_reported_cost_usd(provider: EnricherProvider, body: dict[str, Any])
     return cost
 
 
+def _uses_max_completion_tokens(provider: EnricherProvider, model: str) -> bool:
+    """Return True for OpenAI models expecting ``max_completion_tokens`` over ``max_tokens``."""
+    if provider != EnricherProvider.OPENAI:
+        return False
+    base = model.strip().lower().rsplit("/", 1)[-1]
+    return (
+        base in ("o1", "o3", "gpt-5")
+        or base.startswith("o1-")
+        or base.startswith("o3-")
+        or base.startswith("o4-")
+        or base.startswith("gpt-5-")
+    )
+
+
 def _build_provider_request(
     *,
     provider: EnricherProvider,
@@ -521,10 +535,15 @@ def _build_provider_request(
             user_content: str | list[dict[str, Any]] = content_parts
         else:
             user_content = user_prompt
+        token_limit_key = (
+            "max_completion_tokens"
+            if _uses_max_completion_tokens(provider, model)
+            else "max_tokens"
+        )
         payload: dict[str, Any] = {
             "model": model,
             "temperature": 0,
-            "max_tokens": capped_out,
+            token_limit_key: capped_out,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
@@ -1102,14 +1121,14 @@ def run_enrich_batch(
             try:
                 response = http_client.post(req_url, headers=req_headers, json=req_payload)
                 response.raise_for_status()
-                # HTTP 2xx received: conservatively attribute estimated tokens & cost
-                # if response decoding or shape validation subsequently fails.
+                # HTTP 2xx received: conservatively attribute worst-case authorized output
+                # tokens & cost if response decoding or shape validation subsequently fails.
                 actual_in = est_in
-                actual_out = est_out
+                actual_out = max_output_tokens
                 actual_cost = (
                     0.0
                     if provider == EnricherProvider.LOCAL
-                    else _compute_cost_usd(est_in, est_out, eff_budget)
+                    else _compute_cost_usd(actual_in, actual_out, eff_budget)
                 )
                 body = response.json()
                 if not isinstance(body, dict):

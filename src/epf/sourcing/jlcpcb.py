@@ -176,8 +176,10 @@ _VOLT_DESC_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*([mkK]?)V\b")
 _TOL_PCT_RE = re.compile(r"[±+-]?\s*(\d+(?:\.\d+)?)\s*%")
 _TCR_RE = re.compile(r"[±+-]?\s*(\d+(?:\.\d+)?)\s*ppm\s*/\s*(?:℃|°C|C|K)", re.IGNORECASE)
 _FRAC_POWER_RE = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\s*W\s*$", re.IGNORECASE)
+_MAX_SQLITE_INT64 = (1 << 63) - 1
+
 _RDSON_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*([mµμukK]?)\s*(?:Ω|ω|ohm)(?:\s*@\s*([^;\n]+))?",
+    r"(\d+(?:\.\d+)?)\s*([mµμukK]?)\s*(?:Ω|ω|ohms?)(?:\s*@\s*([^;\n]+))?",
     re.IGNORECASE,
 )
 _RDSON_COND_V_RE = re.compile(
@@ -707,6 +709,7 @@ def _parse_dielectric(val: str | None, desc: str | None = None) -> str | None:
 
 
 def _parse_rdson(text: str | None) -> tuple[float | None, float | None]:
+    """Parse MOSFET Rds(on) in Ohms and Vgs magnitude in Volts (e.g. ``@-10V`` -> ``10.0``)."""
     if not text:
         return (None, None)
     match = _RDSON_RE.search(text)
@@ -722,7 +725,7 @@ def _parse_rdson(text: str | None) -> tuple[float | None, float | None]:
     if cond_text:
         for vm in _RDSON_COND_V_RE.finditer(cond_text):
             label = vm.group(1)
-            if label is not None and label.strip().lower() != "vgs":
+            if label is not None and re.sub(r"[\s_]+", "", label).lower() != "vgs":
                 continue
             val = float(vm.group(2))
             vgs = val * 1e-3 if vm.group(3).lower() == "mv" else val
@@ -2776,8 +2779,8 @@ class JlcpcbCatalog:
                     and col_name == "rds_on_ohm"
                     and "vgs_v" in c.conditions
                 ):
-                    target_vgs = float(c.conditions["vgs_v"])
-                    tol_vgs = max(0.05, abs(target_vgs) * 0.02)
+                    target_vgs = abs(float(c.conditions["vgs_v"]))
+                    tol_vgs = max(0.05, target_vgs * 0.02)
                     clauses.append("s.rds_on_vgs_v BETWEEN ? AND ?")
                     params.extend([target_vgs - tol_vgs, target_vgs + tol_vgs])
             else:
@@ -2785,6 +2788,7 @@ class JlcpcbCatalog:
                 return []
 
         where_sql = " AND ".join(clauses) if clauses else "1 = 1"
+        safe_offset = min(_MAX_SQLITE_INT64, max(0, offset))
 
         if needs_base_join:
             from_sql = f"{family_table} s JOIN jlc_parts p ON p.lcsc_code = s.lcsc_code"
@@ -2796,10 +2800,11 @@ class JlcpcbCatalog:
                 f"SELECT s.lcsc_code FROM {from_sql} "
                 f"WHERE {where_sql} "
                 "ORDER BY s.pcba_tier = 'basic' DESC, s.pcba_tier = 'preferred' DESC, "
-                "s.unit_price_qty1 IS NULL ASC, s.unit_price_qty1 ASC, s.stock_qty DESC "
+                "s.unit_price_qty1 IS NULL ASC, s.unit_price_qty1 ASC, "
+                "s.stock_qty DESC, s.lcsc_code ASC "
                 "LIMIT ? OFFSET ?"
             )
-            params.extend([limit, max(0, offset)])
+            params.extend([limit, safe_offset])
             matched_codes = [str(r[0]) for r in conn.execute(sql, params).fetchall()]
         else:
             # Pure covering index / single-table SI query first, then hydrate top-N rows by PK.
@@ -2807,10 +2812,11 @@ class JlcpcbCatalog:
                 f"SELECT s.* FROM {family_table} s "
                 f"WHERE {where_sql} "
                 "ORDER BY s.pcba_tier = 'basic' DESC, s.pcba_tier = 'preferred' DESC, "
-                "s.unit_price_qty1 IS NULL ASC, s.unit_price_qty1 ASC, s.stock_qty DESC "
+                "s.unit_price_qty1 IS NULL ASC, s.unit_price_qty1 ASC, "
+                "s.stock_qty DESC, s.lcsc_code ASC "
                 "LIMIT ? OFFSET ?"
             )
-            params.extend([limit, max(0, offset)])
+            params.extend([limit, safe_offset])
             si_rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
             if not si_rows:
                 return []
@@ -2912,7 +2918,9 @@ class JlcpcbCatalog:
             else:
                 return []
 
-        effective_offset = max(0, offset)
+        effective_offset = min(_MAX_SQLITE_INT64, max(0, offset))
+        if effective_offset > _MAX_SQLITE_INT64 - max(0, limit):
+            return []
         target_end = effective_offset + limit
 
         if query:
@@ -2932,7 +2940,7 @@ class JlcpcbCatalog:
                         "SELECT p.* FROM jlc_parts p "
                         f"WHERE {' AND '.join(prefix_clauses)} "
                         "ORDER BY CASE WHEN p.mpn_norm = ? THEN 0 ELSE 1 END, "
-                        "p.pcba_tier = 'basic' DESC, p.stock_qty DESC "
+                        "p.pcba_tier = 'basic' DESC, p.stock_qty DESC, p.lcsc_code ASC "
                         "LIMIT ?"
                     )
                     prefix_params = [*params, mpn_prefix, upper_bound, mpn_prefix, target_end]
@@ -2949,7 +2957,7 @@ class JlcpcbCatalog:
                     "SELECT p.* FROM jlc_parts p "
                     "JOIN jlc_parts_fts f ON p.rowid = f.rowid "
                     f"WHERE {' AND '.join(fts_clauses)} "
-                    "ORDER BY rank "
+                    "ORDER BY rank, p.lcsc_code ASC "
                     "LIMIT ?"
                 )
                 fts_params = [*params, _escape_fts5(query), target_end]
@@ -2967,7 +2975,7 @@ class JlcpcbCatalog:
                 f"SELECT p.* FROM jlc_parts p "
                 f"WHERE {where_sql} "
                 "ORDER BY p.pcba_tier = 'basic' DESC, p.pcba_tier = 'preferred' DESC, "
-                "p.stock_qty DESC "
+                "p.stock_qty DESC, p.lcsc_code ASC "
                 "LIMIT ? OFFSET ?"
             )
             params.extend([limit, effective_offset])
@@ -3021,9 +3029,17 @@ class JlcpcbProviderAdapter:
                 warnings=warnings,
                 applied_filters=[],
             )
-        effective_offset = (
-            int(request.cursor) if (request.cursor and request.cursor.isdigit()) else request.offset
-        )
+        effective_offset = max(0, request.offset)
+        if request.cursor:
+            raw_cur = request.cursor.strip()
+            if raw_cur.isascii() and raw_cur.isdecimal():
+                effective_offset = min(_MAX_SQLITE_INT64, int(raw_cur))
+            else:
+                warnings.append(
+                    f"INVALID_CURSOR: ignoring non-numeric cursor {request.cursor!r}; "
+                    f"falling back to offset={effective_offset}."
+                )
+        effective_offset = min(_MAX_SQLITE_INT64, effective_offset)
         candidates = self._catalog.search(
             request.query,
             category=resolved_category,

@@ -121,6 +121,8 @@ Key options:
 | `epf model link <mpn>` | Content-address and link a SPICE, IBIS, S2P/S4P, or Touchstone simulation model. Required: `-t`/`--type` (`spice`, `ibis`, `s2p`, `s4p`, `touchstone`, `other`), `-f`/`--file`. Options: `-p`/`--package`, `--source-url`, `--scope`, `--project-root`, `--json`, `--format`. |
 | `epf model list <mpn>` | List linked simulation models for a component. Options: `-p`/`--package`, `--scope`, `--project-root`, `--json`, `--format`. |
 
+> Curve overlay scope: `epf search`, `epf part compare`, and `epf part alternates` overlay project-local curves on top of global parts, whereas `epf bom audit` strictly isolates each BOM line to its declared `scope`.
+
 ### `epf spec`
 
 | Command | Arguments & Key Options |
