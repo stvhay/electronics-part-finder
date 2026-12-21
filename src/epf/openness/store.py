@@ -40,7 +40,9 @@ _WHENCE_BM25_WEIGHTS = (6.0, 5.0, 4.0, 0.5)
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sync_metadata (
     repo TEXT PRIMARY KEY,
-    commit_sha TEXT NOT NULL CHECK (length(commit_sha) = 40),
+    commit_sha TEXT NOT NULL CHECK (
+        length(commit_sha) = 40 AND lower(commit_sha) NOT GLOB '*[^0-9a-f]*'
+    ),
     synced_at TEXT NOT NULL,
     entry_count INTEGER NOT NULL CHECK (entry_count >= 0)
 );
@@ -48,7 +50,9 @@ CREATE TABLE IF NOT EXISTS sync_metadata (
 CREATE TABLE IF NOT EXISTS driver_entries (
     id INTEGER PRIMARY KEY,
     repo TEXT NOT NULL,
-    commit_sha TEXT NOT NULL CHECK (length(commit_sha) = 40),
+    commit_sha TEXT NOT NULL CHECK (
+        length(commit_sha) = 40 AND lower(commit_sha) NOT GLOB '*[^0-9a-f]*'
+    ),
     file_path TEXT NOT NULL,
     line_start INTEGER NOT NULL CHECK (line_start >= 1),
     line_end INTEGER NOT NULL CHECK (line_end >= line_start),
@@ -118,7 +122,9 @@ CREATE TABLE IF NOT EXISTS whence_firmware (
     soc_scopes_json TEXT NOT NULL DEFAULT '[]',
     no_source_visible INTEGER NOT NULL DEFAULT 0,
     spdx_ids_json TEXT NOT NULL DEFAULT '[]',
-    commit_sha TEXT NOT NULL CHECK (length(commit_sha) = 40),
+    commit_sha TEXT NOT NULL CHECK (
+        length(commit_sha) = 40 AND lower(commit_sha) NOT GLOB '*[^0-9a-f]*'
+    ),
     line_start INTEGER NOT NULL CHECK (line_start >= 1),
     line_end INTEGER NOT NULL CHECK (line_end >= line_start)
 );
@@ -176,7 +182,10 @@ CREATE TABLE IF NOT EXISTS openness_overrides (
     identifier_raw TEXT NOT NULL,
     openness_class TEXT NOT NULL,
     evidence_url_or_ref TEXT NOT NULL,
-    commit_sha TEXT CHECK (commit_sha IS NULL OR length(commit_sha) = 40),
+    commit_sha TEXT CHECK (
+        commit_sha IS NULL
+        OR (length(commit_sha) = 40 AND lower(commit_sha) NOT GLOB '*[^0-9a-f]*')
+    ),
     file_path TEXT,
     line_range TEXT,
     compatible_string TEXT,
@@ -197,15 +206,11 @@ def normalize_identifier(identifier: str) -> str:
 
 
 def _build_fts_query(query: str) -> str | None:
-    """Build a safe unicode61-compatible FTS5 MATCH expression with prefix matching."""
+    """Build a safe unicode61-compatible exact-token FTS5 MATCH expression."""
     tokens = _FTS_TOKEN_RE.findall(query)
     if not tokens:
         return None
     parts = [f'"{tok}"' for tok in tokens]
-    # Use prefix match on single-token part queries (e.g., "wcn3990"*, "qcm6490"*)
-    # so suffix variants match while bm25() ranks exact compatible_string hits first.
-    if len(parts) == 1:
-        return f"{parts[0]}*"
     return " ".join(parts)
 
 

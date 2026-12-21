@@ -1,6 +1,6 @@
 """Silicon openness and upstream driver-availability verification (M4)."""
 
-from epf.openness.gate import check_openness, evaluate_for_search
+from epf.openness.gate import check_openness, evaluate_for_search, evaluate_part_openness
 from epf.openness.indexers import (
     DEFAULT_UPSTREAM_URLS,
     LINUX_DEFAULT_SPARSE_SUBTREES,
@@ -50,6 +50,7 @@ __all__ = [
     "WhenceRedistributableClass",
     "check_openness",
     "evaluate_for_search",
+    "evaluate_part_openness",
     "get_policy",
     "index_coreboot_tree",
     "index_libcamera_tree",

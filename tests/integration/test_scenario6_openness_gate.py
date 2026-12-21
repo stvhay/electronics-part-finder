@@ -223,10 +223,11 @@ def test_scenario6_open_phone_openness_gate_and_latency(tmp_path: Path) -> None:
         assert nda_part.verdict == ConstraintVerdict.FAIL
         assert OpennessRiskFlag.NDA_LOCKED_SILICON in nda_part.risk_flags
 
-        # 7. Unknown part -> UNKNOWN_OPENNESS
-        unknown = check_openness("unindexed-ic-777", store=store, policy="open-phone-strict")
-        assert unknown.verdict == ConstraintVerdict.UNKNOWN_OPENNESS
-        assert OpennessRiskFlag.UNKNOWN_OPENNESS in unknown.risk_flags
+        # 7. Unknown part & bogus prefix/vendor/generic queries -> UNKNOWN_OPENNESS
+        for probe in ("unindexed-ic-777", "imx", "imx2", "s6e3", "panel", "drivers", "qcom"):
+            unknown = check_openness(probe, store=store, policy="open-phone-strict")
+            assert unknown.verdict == ConstraintVerdict.UNKNOWN_OPENNESS
+            assert OpennessRiskFlag.UNKNOWN_OPENNESS in unknown.risk_flags
 
         # 8. Latency benchmark: < 20 ms per lookup (median and P95)
         probes = ["imx219", "s6e3fa7", "wcn3990", "qcm6490", "unindexed-ic-777"]

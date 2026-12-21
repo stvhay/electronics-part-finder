@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from epf.core.models import ConstraintVerdict, OpennessClass
+import re
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Literal
+
+from epf.core.models import CanonicalPart, ConstraintVerdict, OpennessClass
 from epf.openness.models import (
     BusOrMatchType,
     OpennessCheckResult,
@@ -19,37 +24,312 @@ from epf.openness.store import OpennessStore, resolve_openness_db_path
 _CAMERA_CATEGORY_TOKENS = ("camera", "image_sensor", "cmos_sensor", "v4l2", "mipi_csi")
 _DISPLAY_CATEGORY_TOKENS = ("display", "panel", "oled", "amoled", "lcd")
 
+_CAMERA_DESC_RE = re.compile(
+    r"\b(?:cameras?|image[\s_-]+sensors?|cmos|mipi[\s_-]+csi(?:[-_]?\d)?|v4l2)\b",
+    re.IGNORECASE,
+)
+_DISPLAY_DESC_RE = re.compile(
+    r"\b(?:oled|amoled|lcd|displays?|panels?|mipi[\s_-]+dsi(?:[-_]?\d)?)\b",
+    re.IGNORECASE,
+)
+
+_IDENT_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+_GENERIC_NON_PART_TOKENS: frozenset[str] = frozenset(
+    {
+        "driver",
+        "drivers",
+        "panel",
+        "panels",
+        "display",
+        "displays",
+        "camera",
+        "cameras",
+        "sensor",
+        "sensors",
+        "wifi",
+        "wlan",
+        "bt",
+        "bluetooth",
+        "pmu",
+        "pmic",
+        "codec",
+        "audio",
+        "touch",
+        "touchscreen",
+        "soc",
+        "chip",
+        "board",
+        "idp",
+        "qrd",
+        "evk",
+        "evm",
+        "dk",
+        "dt",
+        "i2c",
+        "spi",
+        "usb",
+        "pci",
+        "pcie",
+        "drm",
+        "v4l2",
+        "mipi",
+        "dsi",
+        "csi",
+        "gpio",
+        "clk",
+        "clock",
+        "regulator",
+        "power",
+        "supply",
+        "common",
+        "core",
+        "base",
+        "generic",
+        "simple",
+        "of",
+        "match",
+        "ids",
+        "dev",
+        "device",
+        "module",
+        "firmware",
+        "bin",
+        "mbn",
+        "fw",
+        "hw",
+        "rev",
+        "data",
+        "media",
+        "net",
+        "wireless",
+        "gpu",
+        "arm",
+        "arm64",
+        "x86",
+        "src",
+        "include",
+        "linux",
+        "zephyr",
+        "coreboot",
+        "uboot",
+        "libcamera",
+        "documentation",
+        "devicetree",
+        "bindings",
+    }
+)
+
 
 def _dedup_flags(flags: list[OpennessRiskFlag]) -> list[OpennessRiskFlag]:
     return list(dict.fromkeys(flags))
 
 
-def _is_camera_category(category: str | None) -> bool:
-    if not category:
-        return False
-    low = category.strip().lower()
-    return any(tok in low for tok in _CAMERA_CATEGORY_TOKENS)
+def _ident_tokens(text: str) -> list[str]:
+    return _IDENT_TOKEN_RE.findall(text.lower())
 
 
-def _is_display_category(category: str | None) -> bool:
-    if not category:
+def _has_non_generic_tokens(tokens: Sequence[str]) -> bool:
+    return any(tok not in _GENERIC_NON_PART_TOKENS for tok in tokens)
+
+
+def _split_compatible(entry: UpstreamDriverEntry) -> tuple[str, str]:
+    compat = entry.compatible_string.strip().lower()
+    if "," in compat:
+        vendor_part, model_part = compat.split(",", 1)
+        return vendor_part.strip(), model_part.strip()
+    if entry.bus_or_match_type == BusOrMatchType.ZEPHYR_DRV_COMPAT and "_" in compat:
+        vendor_part, model_part = compat.split("_", 1)
+        return vendor_part.strip(), model_part.strip()
+    return "", compat
+
+
+def _matches_driver_identity(ident: str, entry: UpstreamDriverEntry) -> bool:
+    """Return True only when ``entry`` genuinely identifies the queried part/compatible."""
+    q = ident.strip().lower()
+    q_tokens = _ident_tokens(q)
+    if not q_tokens or not _has_non_generic_tokens(q_tokens):
         return False
-    low = category.strip().lower()
-    return any(tok in low for tok in _DISPLAY_CATEGORY_TOKENS)
+
+    compat = entry.compatible_string.strip().lower()
+    vendor_part, model_part = _split_compatible(entry)
+    model_tokens = set(_ident_tokens(model_part))
+    vendor_tokens = set(_ident_tokens(vendor_part))
+    non_generic_model = model_tokens - _GENERIC_NON_PART_TOKENS
+
+    if "," in q:
+        q_vendor, q_model = (part.strip() for part in q.split(",", 1))
+        q_model_tokens = _ident_tokens(q_model)
+        if not q_model_tokens or not _has_non_generic_tokens(q_model_tokens):
+            return False
+        if compat == q:
+            return True
+        q_model_set = set(q_model_tokens)
+        model_matches = q_model == model_part or (
+            q_model_set <= model_tokens and bool(q_model_set & non_generic_model)
+        )
+        if entry.repo == UpstreamRepoName.LIBCAMERA and model_matches:
+            return True
+        return q_vendor == vendor_part and model_matches
+
+    q_token_set = set(q_tokens)
+    if q == model_part:
+        return True
+    if q_token_set <= model_tokens and bool(q_token_set & non_generic_model):
+        return True
+
+    if len(q_tokens) >= 2:
+        all_compat_tokens = vendor_tokens | model_tokens
+        if q_token_set <= all_compat_tokens and bool(q_token_set & non_generic_model):
+            return True
+
+    if entry.driver_symbol:
+        sym = entry.driver_symbol.strip().lower()
+        if q == sym:
+            return True
+        if entry.bus_or_match_type == BusOrMatchType.COREBOOT_DRIVER:
+            sym_tokens = set(_ident_tokens(sym))
+            non_generic_sym = sym_tokens - _GENERIC_NON_PART_TOKENS
+            if q_token_set <= sym_tokens and bool(q_token_set & non_generic_sym):
+                return True
+
+    return False
+
+
+def _matches_whence_identity(ident: str, entry: WhenceEntry) -> bool:
+    """Return True only when a WHENCE stanza matches the queried driver or chip scope/path."""
+    q = ident.strip().lower()
+    q_tokens = _ident_tokens(q)
+    if not q_tokens or not _has_non_generic_tokens(q_tokens):
+        return False
+
+    if "," in q:
+        _, q_model = (part.strip() for part in q.split(",", 1))
+        match_q = q_model
+        match_tokens = _ident_tokens(q_model)
+        if not match_tokens or not _has_non_generic_tokens(match_tokens):
+            return False
+    else:
+        match_q = q
+        match_tokens = q_tokens
+
+    match_token_set = set(match_tokens)
+    drv_low = entry.driver_name.strip().lower()
+    if q == drv_low or match_q == drv_low:
+        return True
+
+    for scope in entry.soc_scopes:
+        scope_norm = scope.strip().strip("/").lower()
+        if "/" not in scope_norm:
+            continue
+        chip_part = scope_norm.split("/", 1)[1]
+        if not chip_part:
+            continue
+        chip_tokens = set(_ident_tokens(chip_part))
+        non_generic_chip = chip_tokens - _GENERIC_NON_PART_TOKENS
+        if match_q == chip_part or (
+            match_token_set <= chip_tokens and bool(match_token_set & non_generic_chip)
+        ):
+            return True
+        if len(match_tokens) >= 2:
+            scope_tokens = set(_ident_tokens(scope_norm))
+            if match_token_set <= scope_tokens and bool(match_token_set & non_generic_chip):
+                return True
+
+    for fw_path in entry.firmware_files:
+        norm_path = fw_path.strip().lstrip("./").lower()
+        parts = [p for p in norm_path.split("/") if p]
+        if len(parts) < 2:
+            continue
+        path_tokens = set(_ident_tokens(norm_path))
+        for seg in parts[1:]:
+            stem = Path(seg).stem if "." in seg else seg
+            for candidate in (seg, stem):
+                cand_tokens = set(_ident_tokens(candidate))
+                non_generic_cand = cand_tokens - _GENERIC_NON_PART_TOKENS
+                if match_q == candidate or (
+                    match_token_set <= cand_tokens and bool(match_token_set & non_generic_cand)
+                ):
+                    return True
+                if (
+                    len(match_tokens) >= 2
+                    and match_token_set <= path_tokens
+                    and bool(match_token_set & non_generic_cand)
+                ):
+                    return True
+
+    return False
+
+
+def _resolve_media_role(
+    category: str | None,
+    *,
+    description: str | None = None,
+    driver_hits: Sequence[UpstreamDriverEntry] = (),
+) -> Literal["camera", "display"] | None:
+    """Resolve whether a part plays a camera or display role for media policy checks."""
+    cat_low = category.strip().lower() if category else ""
+    cat_cam = bool(cat_low) and any(tok in cat_low for tok in _CAMERA_CATEGORY_TOKENS)
+    cat_disp = bool(cat_low) and any(tok in cat_low for tok in _DISPLAY_CATEGORY_TOKENS)
+
+    if cat_cam and not cat_disp:
+        return "camera"
+    if cat_disp and not cat_cam:
+        return "display"
+    if cat_low and not (cat_cam and cat_disp):
+        return None
+
+    # Composite/ambiguous category (e.g., "sensors_cameras_displays") or category is None.
+    if description:
+        desc_cam = bool(_CAMERA_DESC_RE.search(description))
+        desc_disp = bool(_DISPLAY_DESC_RE.search(description))
+        if desc_cam and not desc_disp:
+            return "camera"
+        if desc_disp and not desc_cam:
+            return "display"
+
+    has_cam_hit = any(
+        h.bus_or_match_type
+        in (
+            BusOrMatchType.V4L2_SENSOR,
+            BusOrMatchType.LIBCAMERA_SENSOR,
+            BusOrMatchType.LIBCAMERA_IPA,
+        )
+        or "media/i2c" in h.file_path
+        for h in driver_hits
+    )
+    has_disp_hit = any(
+        h.bus_or_match_type == BusOrMatchType.DRM_PANEL or "drm/panel" in h.file_path
+        for h in driver_hits
+    )
+    if has_cam_hit and not has_disp_hit:
+        return "camera"
+    if has_disp_hit and not has_cam_hit:
+        return "display"
+    return None
 
 
 def _lookup_drivers(store: OpennessStore, identifier: str) -> list[UpstreamDriverEntry]:
+    if not _has_non_generic_tokens(_ident_tokens(identifier)):
+        return []
     hits = store.search_drivers(identifier)
     if "," in identifier:
         suffix = identifier.split(",", 1)[1].strip()
-        if suffix:
+        if suffix and _has_non_generic_tokens(_ident_tokens(suffix)):
             seen = {(h.repo, h.file_path, h.line_start, h.compatible_string) for h in hits}
             for lc_hit in store.search_drivers(suffix, repo=UpstreamRepoName.LIBCAMERA):
                 key = (lc_hit.repo, lc_hit.file_path, lc_hit.line_start, lc_hit.compatible_string)
                 if key not in seen:
                     hits.append(lc_hit)
                     seen.add(key)
-    return hits
+    return [h for h in hits if _matches_driver_identity(identifier, h)]
+
+
+def _lookup_whence(store: OpennessStore, identifier: str) -> list[WhenceEntry]:
+    if not _has_non_generic_tokens(_ident_tokens(identifier)):
+        return []
+    hits = store.search_whence(identifier)
+    return [w for w in hits if _matches_whence_identity(identifier, w)]
 
 
 def _classify_from_hits(
@@ -100,7 +380,7 @@ def _evaluate_override(
         return None
 
     driver_hits = _lookup_drivers(store, identifier)
-    whence_hits = store.search_whence(identifier)
+    whence_hits = _lookup_whence(store, identifier)
     oclass = override.openness_class
     risk_flags: list[OpennessRiskFlag] = []
     warnings: list[str] = []
@@ -146,6 +426,7 @@ def check_openness(
     *,
     store: OpennessStore,
     category: str | None = None,
+    description: str | None = None,
     policy: str | OpennessPolicy = "open-phone-strict",
 ) -> OpennessCheckResult:
     """Evaluate silicon openness deterministically against overrides and local FTS5 indexes."""
@@ -157,7 +438,7 @@ def check_openness(
         return override_result
 
     driver_hits = _lookup_drivers(store, ident)
-    whence_hits = store.search_whence(ident)
+    whence_hits = _lookup_whence(store, ident)
 
     if not driver_hits and not whence_hits:
         return OpennessCheckResult(
@@ -181,6 +462,7 @@ def check_openness(
         and (h.bus_or_match_type == BusOrMatchType.DRM_PANEL or "drm/panel" in h.file_path)
         for h in driver_hits
     )
+    media_role = _resolve_media_role(category, description=description, driver_hits=driver_hits)
 
     risk_flags: list[OpennessRiskFlag] = []
     if policy_obj.require_mainline_linux and not has_linux:
@@ -191,21 +473,21 @@ def check_openness(
         verdict = ConstraintVerdict.FAIL
         risk_flags.append(OpennessRiskFlag.NO_MAINLINE_DRIVER)
         warnings.append(f"Policy '{policy_obj.name}' requires a Zephyr driver or DT binding match.")
-    elif (
-        policy_obj.require_camera_libcamera and _is_camera_category(category) and not has_libcamera
-    ):
+    elif policy_obj.require_camera_libcamera and media_role == "camera" and not has_libcamera:
         verdict = ConstraintVerdict.FAIL
         risk_flags.append(OpennessRiskFlag.NO_MAINLINE_DRIVER)
+        role_label = category or media_role
         warnings.append(
             f"Policy '{policy_obj.name}' requires libcamera support for camera category "
-            f"'{category}'."
+            f"'{role_label}'."
         )
-    elif policy_obj.require_display_drm and _is_display_category(category) and not has_drm:
+    elif policy_obj.require_display_drm and media_role == "display" and not has_drm:
         verdict = ConstraintVerdict.FAIL
         risk_flags.append(OpennessRiskFlag.NO_MAINLINE_DRIVER)
+        role_label = category or media_role
         warnings.append(
             f"Policy '{policy_obj.name}' requires a mainline DRM panel driver for display "
-            f"category '{category}'."
+            f"category '{role_label}'."
         )
     elif oclass == OpennessClass.UNKNOWN:
         verdict = ConstraintVerdict.UNKNOWN_OPENNESS
@@ -242,17 +524,74 @@ def evaluate_for_search(
     category: str | None = None,
     policy: str = "open-phone-strict",
     *,
+    description: str | None = None,
     store: OpennessStore | None = None,
+    db_path: Path | None = None,
 ) -> tuple[str, list[str]]:
     """Callback matching M1's ``openness_checker`` signature: ``(verdict_str, risk_flags)``."""
+    policy_obj = get_policy(policy)
     if store is not None:
-        result = check_openness(identifier, store=store, category=category, policy=policy)
+        result = check_openness(
+            identifier,
+            store=store,
+            category=category,
+            description=description,
+            policy=policy_obj,
+        )
         return result.verdict.value, [flag.value for flag in result.risk_flags]
 
-    db_path = resolve_openness_db_path()
-    if not db_path.is_file():
+    target_db = db_path if db_path is not None else resolve_openness_db_path()
+    if not target_db.is_file():
         return ConstraintVerdict.UNKNOWN_OPENNESS.value, [OpennessRiskFlag.UNKNOWN_OPENNESS.value]
 
-    with OpennessStore(db_path, read_only=True) as local_store:
-        result = check_openness(identifier, store=local_store, category=category, policy=policy)
+    with OpennessStore(target_db, read_only=True) as local_store:
+        result = check_openness(
+            identifier,
+            store=local_store,
+            category=category,
+            description=description,
+            policy=policy_obj,
+        )
         return result.verdict.value, [flag.value for flag in result.risk_flags]
+
+
+def evaluate_part_openness(
+    part: CanonicalPart,
+    policy: str = "open-phone-strict",
+    *,
+    store: OpennessStore | None = None,
+    db_path: Path | None = None,
+) -> tuple[str, list[str]]:
+    """Evaluate openness for a ``CanonicalPart`` using M1's verdict/risk-flag tuple shape."""
+    policy_obj = get_policy(policy)
+
+    def _eval_with(active_store: OpennessStore) -> tuple[str, list[str]]:
+        primary = part.mpn_norm.strip()
+        result = check_openness(
+            primary,
+            store=active_store,
+            category=part.category,
+            description=part.description,
+            policy=policy_obj,
+        )
+        if result.verdict == ConstraintVerdict.UNKNOWN_OPENNESS:
+            fallback = part.mpn_display.strip()
+            if fallback and fallback.lower() != primary.lower():
+                result = check_openness(
+                    fallback,
+                    store=active_store,
+                    category=part.category,
+                    description=part.description,
+                    policy=policy_obj,
+                )
+        return result.verdict.value, [flag.value for flag in result.risk_flags]
+
+    if store is not None:
+        return _eval_with(store)
+
+    target_db = db_path if db_path is not None else resolve_openness_db_path()
+    if not target_db.is_file():
+        return ConstraintVerdict.UNKNOWN_OPENNESS.value, [OpennessRiskFlag.UNKNOWN_OPENNESS.value]
+
+    with OpennessStore(target_db, read_only=True) as local_store:
+        return _eval_with(local_store)

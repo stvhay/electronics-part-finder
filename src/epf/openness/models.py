@@ -227,11 +227,19 @@ POLICY_PRESETS: dict[str, OpennessPolicy] = {
 }
 
 
+_POLICY_ALIASES: dict[str, str] = {
+    "strict": OpennessPolicyName.OPEN_PHONE_STRICT.value,
+    "pragmatic": OpennessPolicyName.OPEN_PHONE_PRAGMATIC.value,
+    "zephyr": OpennessPolicyName.EMBEDDED_ZEPHYR.value,
+}
+
+
 def get_policy(policy: str | OpennessPolicy) -> OpennessPolicy:
-    """Resolve a named policy preset or return an explicit ``OpennessPolicy``."""
+    """Resolve a policy preset (or shorthand alias) or return an ``OpennessPolicy``."""
     if isinstance(policy, OpennessPolicy):
         return policy
     key = policy.strip().lower()
+    key = _POLICY_ALIASES.get(key, key)
     if key not in POLICY_PRESETS:
         valid = ", ".join(sorted(POLICY_PRESETS))
         raise ValueError(f"Unknown openness policy {policy!r}; expected one of: {valid}")

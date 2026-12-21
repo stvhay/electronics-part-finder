@@ -458,3 +458,70 @@ Licence: Redistributable GPLv2
 
     assert by_name["multi_a"].firmware_files == ["multi/shared.bin"]
     assert by_name["multi_b"].firmware_files == ["multi/shared.bin"]
+
+
+def test_parse_whence_negated_and_substring_licenses_f3() -> None:
+    whence = """\
+--------------------------------------------------------------------------
+Driver: no_perm_drv
+File: vendor/noperm.bin
+Licence: Redistribution not permitted without written consent.
+--------------------------------------------------------------------------
+Driver: may_not_drv
+File: vendor/maynot.bin
+License: Firmware may not be redistributed.
+--------------------------------------------------------------------------
+Driver: limited_dist_drv
+File: vendor/limited.bin
+Licence: Distribution limited to licensed OEM partners.
+--------------------------------------------------------------------------
+Driver: prohibited_drv
+File: vendor/prohib.bin
+Licence: Redistribution prohibited.
+--------------------------------------------------------------------------
+Driver: restricted_drv
+File: vendor/restr.bin
+Licence: Restricted proprietary firmware.
+--------------------------------------------------------------------------
+Driver: substring_mit_drv
+File: vendor/nda.bin
+Licence: Use permitted under NDA; limited warranty applies.
+--------------------------------------------------------------------------
+Driver: no_src_restricted_drv
+File: vendor/nosrc.bin
+Licence: No source visible; redistribution not permitted.
+--------------------------------------------------------------------------
+Driver: true_mit_drv
+File: vendor/open.bin
+Licence: Licensed under the MIT license.
+"""
+    entries = parse_whence_text(whence, FW_SHA)
+    by_name = {e.driver_name: e for e in entries}
+
+    for drv in (
+        "no_perm_drv",
+        "may_not_drv",
+        "limited_dist_drv",
+        "prohibited_drv",
+        "restricted_drv",
+    ):
+        assert (
+            by_name[drv].redistributable_class
+            == WhenceRedistributableClass.OPEN_DRIVER_VENDOR_BLOB
+        ), f"{drv} should be OPEN_DRIVER_VENDOR_BLOB"
+        assert by_name[drv].no_source_visible is False
+
+    # "permitted" / "limited" must NOT false-match "mit"
+    assert by_name["substring_mit_drv"].redistributable_class == WhenceRedistributableClass.UNKNOWN
+    assert by_name["substring_mit_drv"].no_source_visible is False
+
+    assert (
+        by_name["no_src_restricted_drv"].redistributable_class
+        == WhenceRedistributableClass.OPEN_DRIVER_VENDOR_BLOB
+    )
+    assert by_name["no_src_restricted_drv"].no_source_visible is True
+
+    assert (
+        by_name["true_mit_drv"].redistributable_class
+        == WhenceRedistributableClass.OPEN_DRIVER_REDISTRIBUTABLE_BLOB
+    )

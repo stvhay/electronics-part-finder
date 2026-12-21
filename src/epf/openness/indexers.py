@@ -805,6 +805,31 @@ def index_coreboot_tree(
     return entries
 
 
+_WHENCE_RESTRICTED_RE = re.compile(
+    r"(?:"
+    r"\bnon-redistribut\w*"
+    r"|\bnot\s+redistribut\w*"
+    r"|\bno\s+redistribution\b"
+    r"|\bnot\s+permitted\b"
+    r"|\bmay\s+not\s+be\s+redistributed\b"
+    r"|\bprohibited\b"
+    r"|\bdistribution\s+limited\b"
+    r"|\brestricted\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_WHENCE_REDIST_RE = re.compile(
+    r"(?:\bmit\b|\bbsd\b|\bgpl(?:v\d+)?\b|\bapache\b|\bredistribut\w*\b|\bfree\s+software\b)",
+    re.IGNORECASE,
+)
+
+_WHENCE_SPDX_REDIST_RE = re.compile(
+    r"(?:\bmit\b|\bbsd\b|\bgpl(?:v\d+)?\b|\bapache\b|licenseref-license\.)",
+    re.IGNORECASE,
+)
+
+
 def _classify_whence_license(
     lic_text: str,
     spdx_ids: Sequence[str],
@@ -812,15 +837,15 @@ def _classify_whence_license(
     low = lic_text.lower()
     spdx_low = " ".join(spdx_ids).lower()
     no_source_visible = "no source visible" in low or "allegedly gpl" in low
-    if no_source_visible:
-        return WhenceRedistributableClass.UNKNOWN, True
     if not low and not spdx_low:
         return WhenceRedistributableClass.UNKNOWN, False
-    if "non-redistribut" in low or "not redistribut" in low or "no redistribution" in low:
-        return WhenceRedistributableClass.OPEN_DRIVER_VENDOR_BLOB, False
-    if any(tok in low for tok in ("redistribut", "free software", "gpl", "bsd", "mit")):
+    if _WHENCE_RESTRICTED_RE.search(low):
+        return WhenceRedistributableClass.OPEN_DRIVER_VENDOR_BLOB, no_source_visible
+    if no_source_visible:
+        return WhenceRedistributableClass.UNKNOWN, True
+    if _WHENCE_REDIST_RE.search(low):
         return WhenceRedistributableClass.OPEN_DRIVER_REDISTRIBUTABLE_BLOB, False
-    if any(tok in spdx_low for tok in ("gpl", "bsd", "mit", "apache", "licenseref-license.")):
+    if _WHENCE_SPDX_REDIST_RE.search(spdx_low):
         return WhenceRedistributableClass.OPEN_DRIVER_REDISTRIBUTABLE_BLOB, False
     return WhenceRedistributableClass.UNKNOWN, False
 

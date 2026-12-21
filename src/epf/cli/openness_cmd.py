@@ -15,10 +15,16 @@ from pydantic import ValidationError
 
 from epf.cli.output import emit_envelope, should_emit_json
 from epf.core.db import resolve_epf_home
-from epf.core.models import ConstraintVerdict, EnvelopeMeta, ExitCode
+from epf.core.models import ConstraintVerdict, EnvelopeMeta, ExitCode, OpennessClass
 from epf.openness.gate import check_openness
 from epf.openness.indexers import sync_upstream_repos
-from epf.openness.models import OpennessOverride, UpstreamRepoName, get_policy
+from epf.openness.models import (
+    OpennessCheckResult,
+    OpennessOverride,
+    OpennessRiskFlag,
+    UpstreamRepoName,
+    get_policy,
+)
 from epf.openness.store import OpennessStore, resolve_openness_db_path
 
 openness_app = typer.Typer(
@@ -220,39 +226,52 @@ def openness_check(
     results_payload: list[dict[str, object]] = []
     gate_failed = False
 
-    try:
-        read_only = target_db.is_file()
-        with OpennessStore(target_db, read_only=read_only) as store:
-            if not read_only:
-                warnings.append(
-                    f"Openness index not found at {target_db}; run `epf openness sync`."
-                )
-            for ident in identifiers:
-                res = check_openness(
-                    ident,
-                    store=store,
-                    category=category,
-                    policy=policy_obj,
-                )
-                results_payload.append(res.model_dump(mode="json"))
-                warnings.extend(res.warnings)
-                if res.verdict == ConstraintVerdict.FAIL or (
-                    strict and res.verdict == ConstraintVerdict.UNKNOWN_OPENNESS
-                ):
-                    gate_failed = True
-    except sqlite3.DatabaseError as exc:
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        msg = f"Openness database error: {exc}"
-        emit_envelope(
-            {"error": msg, "db_path": str(target_db)},
-            ok=False,
-            warnings=[msg],
-            meta=EnvelopeMeta(timing_ms=elapsed_ms),
-            json_output=json_out,
-            title="epf openness check",
-            exit_code=ExitCode.CONFIG_ERROR,
-        )
-        return
+    if not target_db.is_file():
+        warnings.append(f"Openness index not found at {target_db}; run `epf openness sync`.")
+        for ident in identifiers:
+            res = OpennessCheckResult(
+                identifier=ident.strip(),
+                verdict=ConstraintVerdict.UNKNOWN_OPENNESS,
+                openness_class=OpennessClass.UNKNOWN,
+                policy=policy_obj.name,
+                risk_flags=[OpennessRiskFlag.UNKNOWN_OPENNESS],
+                warnings=[],
+                driver_hits=[],
+                whence_hits=[],
+                override_used=None,
+            )
+            results_payload.append(res.model_dump(mode="json"))
+            if strict:
+                gate_failed = True
+    else:
+        try:
+            with OpennessStore(target_db, read_only=True) as store:
+                for ident in identifiers:
+                    res = check_openness(
+                        ident,
+                        store=store,
+                        category=category,
+                        policy=policy_obj,
+                    )
+                    results_payload.append(res.model_dump(mode="json"))
+                    warnings.extend(res.warnings)
+                    if res.verdict == ConstraintVerdict.FAIL or (
+                        strict and res.verdict == ConstraintVerdict.UNKNOWN_OPENNESS
+                    ):
+                        gate_failed = True
+        except sqlite3.DatabaseError as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            msg = f"Openness database error: {exc}"
+            emit_envelope(
+                {"error": msg, "db_path": str(target_db)},
+                ok=False,
+                warnings=[msg],
+                meta=EnvelopeMeta(timing_ms=elapsed_ms),
+                json_output=json_out,
+                title="epf openness check",
+                exit_code=ExitCode.CONFIG_ERROR,
+            )
+            return
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     exit_code = ExitCode.GATE_FAIL if gate_failed else ExitCode.OK
