@@ -84,7 +84,7 @@ All Python imports (`epf`), SQLite table names, config directories (`~/.config/e
 | CLI framework | **`typer`** | Clean subcommand tree, typed options, generated help; **primary interface** for coding agents and shell pipelines. |
 | MCP server | Official Python **`mcp` SDK** (`stdio` default; optional Streamable HTTP) | Thin wrapper over the exact core service layer; parity-tested against CLI `--json`. |
 | PDF indexing & slicing | **`PyMuPDF`** (`fitz`) + **`pdfplumber`** (optional **`Docling`** plugin) | `PyMuPDF` provides fast C-backed text/TOC/rendering; `pdfplumber` handles coordinate-tuned table grids; optional `Docling` handles complex borderless multi-column specs. |
-| Machine-readable silicon files | **`bsdl-parser` / `pybis`** (or clean focused native parsers validated in Spike S2) | Deterministic extraction of IEEE 1149.1 BSDL and IBIS `[Pin]` / `[Diff Pin]` tables without OCR/LLM error. |
+| Machine-readable silicon files | **`ecdtools>=0.7.0`** (IBIS) + **native pure-Python IEEE 1149.1 BSDL parser** + stdlib `xml.etree.ElementTree`/`csv` (pinmux) | Validated in Spike S2 across real vendor files: `bsdl-parser` crashes on Python 3.12 (`grako` `collections.Mapping` import error) and PyPI `pybis` collides with `openBIS`; `ecdtools` + native BSDL cover `[Pin]`/`[Diff_pin]`/`[Diff Pin]` and BGA ballmaps deterministically. |
 | JSON serialization | **`orjson`** | Fast, deterministic canonical JSON output for CLI envelopes and lockfiles. |
 | Testing & QA | **`pytest`**, **`ruff`**, **`mypy`** (strict) | Deterministic fixture replay, type safety, and lint hygiene. |
 
@@ -206,7 +206,7 @@ Before promoting any claim to `datasheet_verified`, the core validator runs thre
    - Unique physical `pin_number` / `ball_coord` within a `PinMap`
    - Matching `P` and `N` halves for every `diff_pair_group`
    - `abs_max_min_v < abs_max_max_v`
-3. **Quote-on-page verification:** Normalizes whitespace, Unicode dashes/micro signs (`µ`/`μ`/`u`, `Ω`/`ω`), and hyphenated line wraps on the cited `page_num` of `source_doc_sha256`, verifying that `verbatim_quote` exists verbatim on that exact page. Failure blocks `datasheet_verified` promotion and records the claim as `datasheet_llm_unverified` (or rejects with exit code `2` under `--require-verified`).
+3. **Quote-on-page verification:** Normalizes whitespace, Unicode dashes/micro signs (`µ`/`μ`/`u`, `Ω`/`ω`), Windows Symbol PUA glyphs, and hyphenated line wraps on the cited `page_num` of `source_doc_sha256`, verifying that `verbatim_quote` exists verbatim on that exact page. Failure blocks `datasheet_verified` promotion and records the claim as `datasheet_llm_unverified` (or rejects with exit code `2` under `--require-verified`). When a PDF exhibits broken `ToUnicode` CMap control bytes (`CORRUPTED_PDF_CMAP`, observed in Spike S2), affected claims route to high-DPI PNG crop verification (`epf datasheet slice --dpi 200`).
 
 ### 5.4 Conflict Detection & Resolution
 When a new claim arrives for the same `(subject_key, attr_key, conditions_json)` and disagrees with an existing active claim beyond attribute tolerance (e.g., DigiKey reports `Cj = 0.3 pF` while the datasheet states `0.65 pF`, or BSDL disagrees with a PDF pin table):
@@ -303,8 +303,8 @@ Models rail bring-up and shutdown dependencies as an ordered DAG per `(base_elec
 
 ### 7.3 Preferred Machine-Readable Ingestion Order
 Whenever machine-readable vendor files exist, deterministic parsers take precedence over PDF table scraping:
-1. **BSDL** (IEEE 1149.1 `.bsd`/`.bsdl`) → deterministic physical pin/ball map, port names, directions, JTAG/boundary-scan attributes.
-2. **IBIS** (`.ibs`) → deterministic `[Pin]` list, signal names, `[Diff Pin]` polarity pairs, package RLC parasitics.
+1. **BSDL** (IEEE 1149.1 `.bsd`/`.bsdl`/`.bsm`) → native pure-Python parser producing deterministic physical pin/ball map, port names, directions, JTAG/boundary-scan attributes, and `DESIGN_WARNING` notes.
+2. **IBIS** (`.ibs`) → **`ecdtools>=0.7.0`** parser producing deterministic `[Pin]` list, signal names, `[Diff Pin]`/`[Diff_pin]`/`[Diff_Pin]` polarity pairs, and package RLC parasitics.
 3. **Vendor pinmux CSV/XML** (STM32 CubeMX XML, TI SysConfig/pinmux CSV, NXP/Rockchip/Espressif pinout CSVs) → deterministic pin/ball mapping, `alt_functions`, `power_domain`.
 4. **Citation-backed PDF pin tables** (via Section 8's 3-tier hybrid pipeline) → populates remaining gaps (`abs_max_*`, `strapping_role`, `power_sequence_group`, `errata_notes`) with verbatim-quote page verification.
 

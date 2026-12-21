@@ -262,7 +262,7 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 
 ### 6.1 Assumptions
 - Operator holds (or registers) personal BYO API credentials for DigiKey v4 and Mouser; no hosted shared keys exist.
-- Local workstation has Python 3.12+, `uv`, and sufficient disk for optional offline JLCPCB SQLite (`~1 GB`), compact upstream openness metadata (`< 50 MB` after indexing), and cached datasheets.
+- Local workstation has Python 3.12+, `uv`, and sufficient disk for optional offline JLCPCB SQLite (`~265 MB` lean SI-indexed; `~515 MB` raw CDFER download uncompressed), compact upstream openness metadata (`< 50 MB` after indexing), and cached datasheets.
 - Most modern silicon datasheets are digital-native PDFs with selectable text; vendor BSDL/IBIS/pinmux exports are used whenever publicly available.
 - Canonical naming and filesystem paths follow [SPEC.md Appendix A](SPEC.md#appendix-a--naming--path-conventions) (`electronics-part-finder`, `epf`, `epf-mcp`, `src/epf/`, `EPF_*`, `~/.local/share/epf/`, `.epf/`).
 
