@@ -6,13 +6,15 @@ and SpecClaims never leak into the global KB unless promoted with ``confirm_publ
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import orjson
-from pydantic import Field
+from pydantic import Field, ValidationError
 
-from epf.core.blobs import BlobStore
+from epf.core.blobs import BlobError, BlobStore, validate_sha256
 from epf.core.categories import get_attr_tolerances
 from epf.core.db import (
     Database,
@@ -248,6 +250,61 @@ def load_merged_part(
     return None
 
 
+_EMBEDDED_SHA256_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+
+
+def _assert_no_nda_leak_for_promote(
+    *,
+    label: str,
+    payload: Any,
+    allowed_promoted_shas: set[str],
+    project_db: Database,
+    project_blobs: BlobStore,
+    global_blobs: BlobStore,
+) -> None:
+    """Reject private filesystem paths and non-promoted project-only SHA-256 digests."""
+    from epf.bom.models import contains_private_path
+    from epf.silicon_truth.service import is_digest_project_only
+
+    seen: set[int] = set()
+    stack: list[Any] = [payload]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if contains_private_path(node):
+                raise PermissionError(
+                    f"Refusing to promote {label} containing a private/NDA filesystem path."
+                )
+            for match in _EMBEDDED_SHA256_RE.finditer(node):
+                digest = match.group(0).lower()
+                if digest in allowed_promoted_shas:
+                    continue
+                if is_digest_project_only(
+                    digest,
+                    project_db=project_db,
+                    project_blobs=project_blobs,
+                    global_blobs=global_blobs,
+                ):
+                    raise PermissionError(
+                        f"Refusing to promote {label} referencing unrelated project-only "
+                        f"NDA blob digest {digest}."
+                    )
+        elif isinstance(node, dict):
+            nid = id(node)
+            if nid in seen:
+                continue
+            seen.add(nid)
+            for k, v in node.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(node, (list, tuple, set)):
+            nid = id(node)
+            if nid in seen:
+                continue
+            seen.add(nid)
+            stack.extend(node)
+
+
 def promote_part(
     mpn_or_key: str,
     *,
@@ -258,6 +315,15 @@ def promote_part(
     confirm_public: bool = False,
 ) -> PromotePartResult:
     """Explicitly promote a project-scoped/NDA part and its artifacts into the global KB."""
+    from epf.silicon_truth.curves import (
+        BehavioralCurve,
+        CurveError,
+        SimulationModelLink,
+        SimulationModelType,
+        _row_to_curve,
+        _row_to_sim_model,
+    )
+
     if not confirm_public:
         raise PermissionError(
             "Refusing to promote project-scoped/NDA part to the global KB without "
@@ -275,9 +341,9 @@ def promote_part(
             "updated_at": utc_now(),
         }
     )
-    persisted_global = global_db.upsert_part(promoted)
 
-    # Identify all datasheet documents and claims associated with this part.
+    # Identify all datasheet documents, claims, curves, and models associated with this part
+    # BEFORE writing any global file or DB row.
     subject_keys = {src_part.base_electrical_key, src_part.mpn_norm}
     doc_rows = project_db.connection.execute(
         """
@@ -326,56 +392,156 @@ def promote_part(
             (src_part.base_electrical_key, src_part.mpn_norm),
         ).fetchall()
 
-    # Gather every referenced blob SHA-256 (primary datasheet, indexed docs, claim refs,
-    # behavioral curves, and simulation models).
+    # Preflight 1: Decode and validate ALL selected curve_rows and model_rows.
+    validated_curves: list[BehavioralCurve] = []
+    for cvrow in curve_rows:
+        try:
+            curve = _row_to_curve(cvrow)
+            curve = BehavioralCurve.model_validate(curve.model_dump())
+        except (
+            CurveError,
+            ValidationError,
+            BlobError,
+            ValueError,
+            KeyError,
+            TypeError,
+            orjson.JSONDecodeError,
+        ) as exc:
+            raise CurveError(
+                f"Cannot promote invalid behavioral curve {cvrow['curve_id']!r}: {exc}"
+            ) from exc
+        validated_curves.append(curve)
+
+    validated_models: list[SimulationModelLink] = []
+    for mrow in model_rows:
+        try:
+            model = _row_to_sim_model(mrow)
+            model = SimulationModelLink.model_validate(model.model_dump())
+        except (
+            CurveError,
+            ValidationError,
+            BlobError,
+            ValueError,
+            KeyError,
+            TypeError,
+            orjson.JSONDecodeError,
+        ) as exc:
+            raise CurveError(
+                f"Cannot promote invalid simulation model {mrow['model_id']!r}: {exc}"
+            ) from exc
+        validated_models.append(model)
+
+    # Preflight 2: Gather and validate EVERY required referenced blob SHA-256.
     blob_shas: set[str] = set()
     default_media_types: dict[str, str] = {}
     if src_part.primary_datasheet_sha256:
-        blob_shas.add(src_part.primary_datasheet_sha256)
+        blob_shas.add(validate_sha256(src_part.primary_datasheet_sha256))
     for drow in doc_rows:
-        blob_shas.add(str(drow["sha256"]))
+        blob_shas.add(validate_sha256(str(drow["sha256"])))
     for crow in claim_rows:
-        ref_data = orjson.loads(crow["source_ref_json"])
-        ref_sha = ref_data.get("source_doc_sha256")
-        if isinstance(ref_sha, str) and ref_sha:
-            blob_shas.add(ref_sha)
-    for cvrow in curve_rows:
-        curve_sha = cvrow["source_blob_sha256"]
-        if isinstance(curve_sha, str) and curve_sha:
-            blob_shas.add(curve_sha)
-            default_media_types.setdefault(curve_sha, "text/csv")
-    for mrow in model_rows:
-        model_sha = mrow["blob_sha256"]
-        if isinstance(model_sha, str) and model_sha:
-            blob_shas.add(model_sha)
-            default_media_types.setdefault(
-                model_sha,
-                "application/octet-stream" if mrow["model_type"] == "other" else "text/plain",
+        try:
+            ref_data = orjson.loads(crow["source_ref_json"])
+        except orjson.JSONDecodeError as exc:
+            raise ValueError(
+                f"Cannot promote spec claim {crow['claim_id']!r} with invalid "
+                f"source_ref_json: {exc}"
+            ) from exc
+        if not isinstance(ref_data, dict):
+            raise ValueError(
+                f"Cannot promote spec claim {crow['claim_id']!r}: "
+                "source_ref_json must be a JSON object."
             )
+        ref_sha = ref_data.get("source_doc_sha256")
+        if isinstance(ref_sha, str) and ref_sha.strip():
+            blob_shas.add(validate_sha256(ref_sha))
+    for curve in validated_curves:
+        if curve.source_blob_sha256 is not None:
+            blob_shas.add(curve.source_blob_sha256)
+            default_media_types.setdefault(curve.source_blob_sha256, "text/csv")
+    for model in validated_models:
+        blob_shas.add(model.blob_sha256)
+        default_media_types.setdefault(
+            model.blob_sha256,
+            "application/octet-stream"
+            if model.model_type == SimulationModelType.OTHER
+            else "text/plain",
+        )
 
-    copied_blobs: list[str] = []
+    # Preflight 3: Read and hash-verify EVERY required blob before any global write.
+    verified_blobs: dict[str, bytes] = {}
+    blob_meta_map: dict[str, tuple[str, str | None]] = {}
     for sha in sorted(blob_shas):
-        if not project_blobs.exists(sha):
-            continue
+        if project_blobs.exists(sha):
+            data = project_blobs.read_bytes(sha)
+            if global_blobs.exists(sha):
+                global_blobs.read_bytes(sha)
+        elif global_blobs.exists(sha):
+            data = global_blobs.read_bytes(sha)
+        else:
+            raise BlobError(
+                f"Cannot promote part {src_part.base_electrical_key!r}: required blob {sha} "
+                "is missing from both project and global blob stores."
+            )
+        verified_blobs[sha] = data
+
         blob_meta = project_db.connection.execute(
             "SELECT media_type, source_url FROM blobs WHERE sha256 = ?",
             (sha,),
         ).fetchone()
-        data = project_blobs.read_bytes(sha)
-        rec = global_blobs.put_bytes(data)
-        global_db.register_blob(
-            sha256=rec.sha256,
-            size_bytes=rec.size_bytes,
-            rel_path=rec.rel_path,
-            media_type=str(blob_meta["media_type"])
+        media_type = (
+            str(blob_meta["media_type"])
             if blob_meta is not None and blob_meta["media_type"] is not None
-            else default_media_types.get(sha, "application/pdf"),
-            source_url=str(blob_meta["source_url"])
-            if blob_meta is not None and blob_meta["source_url"] is not None
-            else None,
-            scope=Scope.GLOBAL,
+            else default_media_types.get(sha, "application/pdf")
         )
-        copied_blobs.append(rec.sha256)
+        source_url = (
+            str(blob_meta["source_url"])
+            if blob_meta is not None and blob_meta["source_url"] is not None
+            else None
+        )
+        blob_meta_map[sha] = (media_type, source_url)
+
+    # Preflight 4: NDA payload guards across all promoted curves and models.
+    allowed_promoted_shas = set(blob_shas)
+    for curve in validated_curves:
+        curve_payload: dict[str, Any] = {
+            "conditions_json": curve.conditions_json,
+            "metadata_json": curve.metadata_json,
+            "source_vendor": curve.source_vendor,
+        }
+        if curve.source_blob_sha256 is not None:
+            curve_payload["raw_csv"] = verified_blobs[curve.source_blob_sha256].decode(
+                "utf-8", errors="replace"
+            )
+        _assert_no_nda_leak_for_promote(
+            label=f"BehavioralCurve {curve.curve_id!r}",
+            payload=curve_payload,
+            allowed_promoted_shas=allowed_promoted_shas,
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        )
+
+    for model in validated_models:
+        model_payload: dict[str, Any] = {
+            "filename": model.filename,
+            "source_url": model.source_url,
+            "conditions_json": model.conditions_json,
+            "metadata_json": model.metadata_json,
+            "raw_model": verified_blobs[model.blob_sha256].decode("utf-8", errors="replace"),
+        }
+        _assert_no_nda_leak_for_promote(
+            label=f"SimulationModelLink {model.model_id!r}",
+            payload=model_payload,
+            allowed_promoted_shas=allowed_promoted_shas,
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        )
+
+    # Snapshot preexisting global blobs so rollback ONLY unlinks newly written blobs.
+    preexisting_global_blobs = {sha for sha in blob_shas if global_blobs.exists(sha)}
+    newly_written_shas: list[str] = []
+    blob_records: dict[str, tuple[int, str]] = {}
 
     copied_docs: list[str] = []
     copied_tables = 0
@@ -384,11 +550,131 @@ def promote_part(
     copied_models = 0
 
     gconn = global_db.connection
-    gconn.execute("BEGIN IMMEDIATE")
     try:
+        for sha in sorted(blob_shas):
+            if sha in preexisting_global_blobs:
+                blob_records[sha] = (len(verified_blobs[sha]), f"sha256/{sha[:2]}/{sha}")
+            else:
+                rec = global_blobs.put_bytes(verified_blobs[sha])
+                if not rec.existed:
+                    newly_written_shas.append(rec.sha256)
+                blob_records[sha] = (rec.size_bytes, rec.rel_path)
+
+        has_global_curves_table = _has_table(global_db, "behavioral_curves")
+        has_global_models_table = _has_table(global_db, "simulation_models")
+
+        gconn.execute("BEGIN IMMEDIATE")
+
+        # 0. Upsert part and register all referenced blobs inside ONE atomic transaction.
+        part_row = gconn.execute(
+            """
+            INSERT INTO parts (
+                part_id, manufacturer_norm, manufacturer_display, mpn_norm, mpn_display,
+                base_electrical_key, family_id, category, is_custom_nda, scope,
+                lifecycle_status, rohs_status, reach_status, aec_q_grade, msl_level,
+                package_code, length_m, width_m, max_height_m, temp_min_c, temp_max_c,
+                primary_datasheet_sha256, primary_datasheet_url,
+                ecad_readiness_summary, pinmap_status_summary, openness_class_summary,
+                description, created_at, updated_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
+            ON CONFLICT(manufacturer_norm, mpn_norm) DO UPDATE SET
+                manufacturer_display = excluded.manufacturer_display,
+                mpn_display = excluded.mpn_display,
+                base_electrical_key = excluded.base_electrical_key,
+                family_id = excluded.family_id,
+                category = excluded.category,
+                is_custom_nda = excluded.is_custom_nda,
+                scope = excluded.scope,
+                lifecycle_status = excluded.lifecycle_status,
+                rohs_status = excluded.rohs_status,
+                reach_status = excluded.reach_status,
+                aec_q_grade = excluded.aec_q_grade,
+                msl_level = excluded.msl_level,
+                package_code = excluded.package_code,
+                length_m = excluded.length_m,
+                width_m = excluded.width_m,
+                max_height_m = excluded.max_height_m,
+                temp_min_c = excluded.temp_min_c,
+                temp_max_c = excluded.temp_max_c,
+                primary_datasheet_sha256 = excluded.primary_datasheet_sha256,
+                primary_datasheet_url = excluded.primary_datasheet_url,
+                ecad_readiness_summary = excluded.ecad_readiness_summary,
+                pinmap_status_summary = excluded.pinmap_status_summary,
+                openness_class_summary = excluded.openness_class_summary,
+                description = excluded.description,
+                updated_at = excluded.updated_at
+            RETURNING part_id
+            """,
+            (
+                promoted.part_id,
+                promoted.manufacturer_norm,
+                promoted.manufacturer_display,
+                promoted.mpn_norm,
+                promoted.mpn_display,
+                promoted.base_electrical_key,
+                promoted.family_id,
+                promoted.category,
+                int(promoted.is_custom_nda),
+                promoted.scope.value,
+                promoted.lifecycle_status.value,
+                promoted.rohs_status,
+                promoted.reach_status,
+                promoted.aec_q_grade,
+                promoted.msl_level,
+                promoted.package_code,
+                promoted.length_m,
+                promoted.width_m,
+                promoted.max_height_m,
+                promoted.temp_min_c,
+                promoted.temp_max_c,
+                promoted.primary_datasheet_sha256,
+                promoted.primary_datasheet_url,
+                promoted.ecad_readiness_summary,
+                promoted.pinmap_status_summary,
+                promoted.openness_class_summary.value,
+                promoted.description,
+                promoted.created_at.isoformat(),
+                promoted.updated_at.isoformat(),
+            ),
+        ).fetchone()
+        assert part_row is not None
+        persisted_part_id = str(part_row["part_id"])
+        persisted_global = (
+            promoted.model_copy(update={"part_id": persisted_part_id})
+            if persisted_part_id != promoted.part_id
+            else promoted
+        )
+
+        blob_registered_at = utc_now().isoformat()
+        for sha in sorted(blob_shas):
+            size_bytes, rel_path = blob_records[sha]
+            media_type, source_url = blob_meta_map[sha]
+            gconn.execute(
+                """
+                INSERT INTO blobs(
+                    sha256, size_bytes, media_type, source_url, scope, rel_path, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sha256) DO NOTHING
+                """,
+                (
+                    sha,
+                    size_bytes,
+                    media_type,
+                    source_url,
+                    Scope.GLOBAL.value,
+                    rel_path,
+                    blob_registered_at,
+                ),
+            )
+
         # 1. Copy indexed documents, pages (triggers FTS5), and extracted tables.
         for drow in doc_rows:
-            doc_sha = str(drow["sha256"])
+            raw_doc_sha = str(drow["sha256"])
+            doc_sha = validate_sha256(raw_doc_sha)
             gconn.execute(
                 """
                 INSERT INTO datasheet_documents (
@@ -418,7 +704,7 @@ def promote_part(
 
             page_rows = project_db.connection.execute(
                 "SELECT * FROM datasheet_pages WHERE doc_sha256 = ? ORDER BY page_num ASC",
-                (doc_sha,),
+                (raw_doc_sha,),
             ).fetchall()
             for prow in page_rows:
                 gconn.execute(
@@ -442,7 +728,7 @@ def promote_part(
                 WHERE doc_sha256 = ?
                 ORDER BY page_num, table_index
                 """,
-                (doc_sha,),
+                (raw_doc_sha,),
             ).fetchall()
             for trow in table_rows:
                 cur = gconn.execute(
@@ -549,8 +835,8 @@ def promote_part(
                 )
 
         # 3. Copy Layer-C behavioral curves and simulation models.
-        if curve_rows and _has_table(global_db, "behavioral_curves"):
-            for cvrow in curve_rows:
+        if curve_rows and has_global_curves_table:
+            for cvrow, curve in zip(curve_rows, validated_curves, strict=True):
                 cur = gconn.execute(
                     """
                     INSERT OR IGNORE INTO behavioral_curves (
@@ -574,7 +860,7 @@ def promote_part(
                         cvrow["points_json"],
                         cvrow["source_tier"],
                         cvrow["source_vendor"],
-                        cvrow["source_blob_sha256"],
+                        curve.source_blob_sha256,
                         cvrow["metadata_json"],
                         cvrow["created_at"],
                         cvrow["updated_at"],
@@ -582,8 +868,8 @@ def promote_part(
                 )
                 copied_curves += cur.rowcount
 
-        if model_rows and _has_table(global_db, "simulation_models"):
-            for mrow in model_rows:
+        if model_rows and has_global_models_table:
+            for mrow, model in zip(model_rows, validated_models, strict=True):
                 cur = gconn.execute(
                     """
                     INSERT OR IGNORE INTO simulation_models (
@@ -598,7 +884,7 @@ def promote_part(
                         mrow["base_electrical_key"],
                         mrow["package_code"],
                         mrow["model_type"],
-                        mrow["blob_sha256"],
+                        model.blob_sha256,
                         mrow["filename"],
                         mrow["source_url"],
                         mrow["source_tier"],
@@ -613,11 +899,13 @@ def promote_part(
     except BaseException:
         if gconn.in_transaction:
             gconn.execute("ROLLBACK")
+        for sha in newly_written_shas:
+            global_blobs.get_path(sha).unlink(missing_ok=True)
         raise
 
     return PromotePartResult(
         part=persisted_global,
-        copied_blobs=copied_blobs,
+        copied_blobs=list(newly_written_shas),
         copied_docs=copied_docs,
         copied_tables=copied_tables,
         copied_claims=copied_claims,

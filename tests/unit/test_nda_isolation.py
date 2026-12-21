@@ -439,8 +439,554 @@ def test_promote_part_copies_curves_sim_models_and_blobs(tmp_path: Path) -> None
             )
             assert repromoted.copied_curves == 0
             assert repromoted.copied_models == 0
+            assert repromoted.copied_blobs == []
             assert _count_rows(global_db, "behavioral_curves") == 1
             assert _count_rows(global_db, "simulation_models") == 1
+        finally:
+            proj_db.close()
+    finally:
+        global_db.close()
+
+
+# ---------------------------------------------------------------------------
+# Verify-BL-A R1 Closure Tests: P1-1 (NDA payload guards) & P1-2 (Atomicity)
+# ---------------------------------------------------------------------------
+
+
+def _all_blob_files(blobs: BlobStore) -> set[str]:
+    if not blobs.root.exists():
+        return set()
+    return {p.name for p in blobs.root.rglob("*") if p.is_file()}
+
+
+def _snapshot_global_counts(db: Database) -> dict[str, int]:
+    return {
+        table: _count_rows(db, table)
+        for table in (
+            "parts",
+            "blobs",
+            "datasheet_documents",
+            "datasheet_pages",
+            "datasheet_tables",
+            "spec_claims",
+            "behavioral_curves",
+            "simulation_models",
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    "leak_kind",
+    [
+        "curve_csv_private_path",
+        "curve_metadata_nested_key_private_path",
+        "curve_metadata_nested_val_private_path",
+        "curve_conditions_nested_private_path",
+        "curve_source_vendor_private_path",
+        "curve_csv_unrelated_project_digest",
+        "curve_metadata_unrelated_project_digest",
+        "model_blob_private_path",
+        "model_filename_private_path",
+        "model_source_url_private_path",
+        "model_conditions_nested_private_path",
+        "model_metadata_nested_key_private_path",
+        "model_blob_unrelated_project_digest",
+        "model_metadata_unrelated_project_digest",
+    ],
+)
+def test_p1_1_promote_part_blocks_nda_paths_and_unrelated_project_digests(
+    tmp_path: Path,
+    leak_kind: str,
+) -> None:
+    """P1-1: promote_part rejects private paths and unrelated project digests before any write."""
+    import orjson
+
+    from epf.silicon_truth.curves import (
+        CurveType,
+        SimulationModelType,
+        import_curve_csv,
+        link_simulation_model,
+    )
+
+    global_db = Database(tmp_path / "global" / "kb.sqlite")
+    global_db.migrate()
+    global_blobs = BlobStore(tmp_path / "global" / "blobs")
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    nda_pdf = _make_nda_pdf(tmp_path / "target_nda.pdf")
+    other_pdf = _make_nda_pdf(tmp_path / "other_nda.pdf")
+    # Make other_pdf distinct bytes so its SHA-256 differs from target_nda.pdf
+    other_pdf.write_bytes(other_pdf.read_bytes() + b"\n%other-nda-part\n")
+
+    try:
+        other = add_custom_part(
+            project_root,
+            manufacturer="OtherSecret",
+            mpn="OTHER-NDA-999",
+            datasheet_path=other_pdf,
+            scope=Scope.PROJECT,
+        )
+        other_sha = other.part.primary_datasheet_sha256
+        assert other_sha is not None
+
+        target = add_custom_part(
+            project_root,
+            manufacturer="Acme Silicon",
+            mpn="ACME-LEAK-TEST",
+            datasheet_path=nda_pdf,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        proj_db = Database(resolve_project_db_path(project_root))
+        proj_blobs = BlobStore(resolve_project_blobs_dir(project_root))
+        try:
+            csv_body = "Freq [Hz],PSRR [dB]\n100,82.0\n10000,62.0\n"
+            if leak_kind == "curve_csv_private_path":
+                csv_body = "# Exported from /Users/alice/secret_nda/bench.csv\n" + csv_body
+            elif leak_kind == "curve_csv_unrelated_project_digest":
+                csv_body = f"# Derived from {other_sha}\n" + csv_body
+            csv_path = tmp_path / "psrr.csv"
+            csv_path.write_text(csv_body, encoding="utf-8")
+
+            curve = import_curve_csv(
+                proj_db,
+                proj_blobs,
+                target.part.base_electrical_key,
+                csv_path,
+                curve_type=CurveType.PSRR_VS_FREQ,
+                package_code="QFN-24",
+                source_vendor=(
+                    "/Users/alice/secret_vendor"
+                    if leak_kind == "curve_source_vendor_private_path"
+                    else "acme"
+                ),
+                scope=Scope.PROJECT,
+            )
+
+            spice_body = ".SUBCKT ACME_LEAK 1 2\nR1 1 2 10\n.ENDS\n"
+            if leak_kind == "model_blob_private_path":
+                spice_body = "* Source: /Users/alice/nda_models/secret.lib\n" + spice_body
+            elif leak_kind == "model_blob_unrelated_project_digest":
+                spice_body = f"* See NDA doc {other_sha}\n" + spice_body
+            spice_path = tmp_path / "acme_leak.lib"
+            spice_path.write_text(spice_body, encoding="utf-8")
+
+            model = link_simulation_model(
+                proj_db,
+                proj_blobs,
+                target.part.base_electrical_key,
+                SimulationModelType.SPICE,
+                spice_path,
+                package_code="QFN-24",
+                source_url=(
+                    "file:///Users/alice/nda/secret.lib"
+                    if leak_kind == "model_source_url_private_path"
+                    else "https://vendor.example/models/acme.lib"
+                ),
+                scope=Scope.PROJECT,
+            )
+
+            # Inject nested metadata/condition/filename leaks directly into project_db
+            pconn = proj_db.connection
+            if leak_kind == "curve_metadata_nested_key_private_path":
+                pconn.execute(
+                    "UPDATE behavioral_curves SET metadata_json = ? WHERE curve_id = ?",
+                    (
+                        orjson.dumps({"outer": {"/Users/alice/nda/key.csv": "ok"}}).decode(),
+                        curve.curve_id,
+                    ),
+                )
+            elif leak_kind == "curve_metadata_nested_val_private_path":
+                pconn.execute(
+                    "UPDATE behavioral_curves SET metadata_json = ? WHERE curve_id = ?",
+                    (
+                        orjson.dumps({"outer": {"note": "~/nda/private.csv"}}).decode(),
+                        curve.curve_id,
+                    ),
+                )
+            elif leak_kind == "curve_conditions_nested_private_path":
+                pconn.execute(
+                    "UPDATE behavioral_curves SET conditions_json = ? WHERE curve_id = ?",
+                    (
+                        orjson.dumps({"nested": {"bench": "../nda_bench/run1"}}).decode(),
+                        curve.curve_id,
+                    ),
+                )
+            elif leak_kind == "curve_metadata_unrelated_project_digest":
+                pconn.execute(
+                    "UPDATE behavioral_curves SET metadata_json = ? WHERE curve_id = ?",
+                    (
+                        orjson.dumps({"refs": [{"doc": other_sha}]}).decode(),
+                        curve.curve_id,
+                    ),
+                )
+            elif leak_kind == "model_filename_private_path":
+                pconn.execute(
+                    "UPDATE simulation_models SET filename = ? WHERE model_id = ?",
+                    ("/Users/alice/nda/model.lib", model.model_id),
+                )
+            elif leak_kind == "model_conditions_nested_private_path":
+                pconn.execute(
+                    "UPDATE simulation_models SET conditions_json = ? WHERE model_id = ?",
+                    (
+                        orjson.dumps({"env": {"cfg": ".epf/secret.cfg"}}).decode(),
+                        model.model_id,
+                    ),
+                )
+            elif leak_kind == "model_metadata_nested_key_private_path":
+                pconn.execute(
+                    "UPDATE simulation_models SET metadata_json = ? WHERE model_id = ?",
+                    (
+                        orjson.dumps({"meta": {"/tmp/private_nda/path": 1}}).decode(),
+                        model.model_id,
+                    ),
+                )
+            elif leak_kind == "model_metadata_unrelated_project_digest":
+                pconn.execute(
+                    "UPDATE simulation_models SET metadata_json = ? WHERE model_id = ?",
+                    (
+                        orjson.dumps({"links": {other_sha: "sibling"}}).decode(),
+                        model.model_id,
+                    ),
+                )
+            pconn.commit()
+
+            before_counts = _snapshot_global_counts(global_db)
+            before_blobs = _all_blob_files(global_blobs)
+
+            with pytest.raises(PermissionError):
+                promote_part(
+                    "ACME-LEAK-TEST",
+                    project_db=proj_db,
+                    project_blobs=proj_blobs,
+                    global_db=global_db,
+                    global_blobs=global_blobs,
+                    confirm_public=True,
+                )
+
+            # Zero writes to global DB or global blobs!
+            assert _snapshot_global_counts(global_db) == before_counts
+            assert _all_blob_files(global_blobs) == before_blobs
+        finally:
+            proj_db.close()
+    finally:
+        global_db.close()
+
+
+def test_p1_1_promote_part_allows_self_linked_promoted_digest(tmp_path: Path) -> None:
+    """P1-1: curves/models citing the promoted part's OWN linked digest succeed on promote."""
+    from epf.silicon_truth.curves import (
+        CurveType,
+        SimulationModelType,
+        import_curve_csv,
+        link_simulation_model,
+    )
+
+    global_db = Database(tmp_path / "global" / "kb.sqlite")
+    global_db.migrate()
+    global_blobs = BlobStore(tmp_path / "global" / "blobs")
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    nda_pdf = _make_nda_pdf(tmp_path / "self_nda.pdf")
+
+    try:
+        target = add_custom_part(
+            project_root,
+            manufacturer="Acme Silicon",
+            mpn="ACME-SELF-REF",
+            datasheet_path=nda_pdf,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        own_sha = target.part.primary_datasheet_sha256
+        assert own_sha is not None
+
+        proj_db = Database(resolve_project_db_path(project_root))
+        proj_blobs = BlobStore(resolve_project_blobs_dir(project_root))
+        try:
+            csv_path = tmp_path / "self_ref.csv"
+            csv_path.write_text(
+                f"# Datasheet {own_sha}\nFreq [Hz],PSRR [dB]\n100,80.0\n10000,60.0\n",
+                encoding="utf-8",
+            )
+            import_curve_csv(
+                proj_db,
+                proj_blobs,
+                target.part.base_electrical_key,
+                csv_path,
+                curve_type=CurveType.PSRR_VS_FREQ,
+                package_code="QFN-24",
+                source_vendor="acme",
+                scope=Scope.PROJECT,
+            )
+            spice_path = tmp_path / "self_ref.lib"
+            spice_path.write_text(
+                f"* Matches datasheet {own_sha}\n.SUBCKT ACME_SELF 1 2\nR1 1 2 10\n.ENDS\n",
+                encoding="utf-8",
+            )
+            link_simulation_model(
+                proj_db,
+                proj_blobs,
+                target.part.base_electrical_key,
+                SimulationModelType.SPICE,
+                spice_path,
+                package_code="QFN-24",
+                metadata_json={"datasheet_sha": own_sha},
+                scope=Scope.PROJECT,
+            )
+
+            res = promote_part(
+                "ACME-SELF-REF",
+                project_db=proj_db,
+                project_blobs=proj_blobs,
+                global_db=global_db,
+                global_blobs=global_blobs,
+                confirm_public=True,
+            )
+            assert res.copied_curves == 1
+            assert res.copied_models == 1
+            assert own_sha in res.copied_blobs
+        finally:
+            proj_db.close()
+    finally:
+        global_db.close()
+
+
+@pytest.mark.parametrize("prepopulated", [False, True])
+@pytest.mark.parametrize(
+    "probe",
+    [
+        "invalid_curve_row",
+        "invalid_model_row",
+        "missing_curve_blob",
+        "corrupt_model_blob",
+        "mid_tx_sqlite_failure",
+    ],
+)
+def test_p1_2_promote_part_integrity_validation_and_full_atomicity(
+    tmp_path: Path,
+    prepopulated: bool,
+    probe: str,
+) -> None:
+    """P1-2: all 5 failure probes leave global DB & global blobs completely unchanged."""
+    import sqlite3
+
+    from epf.core.blobs import BlobError
+    from epf.silicon_truth.curves import (
+        CurveError,
+        CurveType,
+        SimulationModelType,
+        import_curve_csv,
+        link_simulation_model,
+    )
+
+    global_db = Database(tmp_path / "global" / "kb.sqlite")
+    global_db.migrate()
+    global_blobs = BlobStore(tmp_path / "global" / "blobs")
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    nda_pdf = _make_nda_pdf(tmp_path / "atomic_nda.pdf")
+
+    csv_path = tmp_path / "atomic_psrr.csv"
+    csv_path.write_text("Freq [Hz],PSRR [dB]\n100,82.0\n10000,62.0\n", encoding="utf-8")
+    spice_path = tmp_path / "atomic_model.lib"
+    spice_path.write_text(".SUBCKT ATOMIC_IC 1 2\nR1 1 2 10\n.ENDS\n", encoding="utf-8")
+
+    shared_bytes = b"shared-existing-global-blob-payload"
+    shared_sha: str | None = None
+
+    try:
+        if prepopulated:
+            # Pre-populate global store with an existing part AND a shared blob that will
+            # also be referenced by the promoted part's datasheet/model when applicable.
+            global_db.upsert_part(
+                CanonicalPart(
+                    manufacturer_norm="existing_co",
+                    manufacturer_display="Existing Co",
+                    mpn_norm="EXIST-001",
+                    mpn_display="EXIST-001",
+                    base_electrical_key="existing_co:EXIST-001",
+                    scope=Scope.GLOBAL,
+                    is_custom_nda=False,
+                )
+            )
+            # Pre-store the exact SPICE bytes in global_blobs when not testing corrupt_model_blob,
+            # or a separate shared blob so preexisting_global_blobs preservation is always tested!
+            pre_rec = global_blobs.put_bytes(shared_bytes)
+            shared_sha = pre_rec.sha256
+            global_db.register_blob(
+                sha256=pre_rec.sha256,
+                size_bytes=pre_rec.size_bytes,
+                rel_path=pre_rec.rel_path,
+                media_type="text/plain",
+                scope=Scope.GLOBAL,
+            )
+            if probe == "mid_tx_sqlite_failure":
+                # Also pre-store the CSV blob in global_blobs to verify rollback NEVER unlinks
+                # preexisting shared blobs while unlinking newly written ones (PDF & SPICE)!
+                csv_rec = global_blobs.put_bytes(csv_path.read_bytes())
+                global_db.register_blob(
+                    sha256=csv_rec.sha256,
+                    size_bytes=csv_rec.size_bytes,
+                    rel_path=csv_rec.rel_path,
+                    media_type="text/csv",
+                    scope=Scope.GLOBAL,
+                )
+
+        target = add_custom_part(
+            project_root,
+            manufacturer="Acme Silicon",
+            mpn="ACME-ATOMIC-1",
+            datasheet_path=nda_pdf,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        proj_db = Database(resolve_project_db_path(project_root))
+        proj_blobs = BlobStore(resolve_project_blobs_dir(project_root))
+        try:
+            curve = import_curve_csv(
+                proj_db,
+                proj_blobs,
+                target.part.base_electrical_key,
+                csv_path,
+                curve_type=CurveType.PSRR_VS_FREQ,
+                package_code="QFN-24",
+                source_vendor="acme",
+                scope=Scope.PROJECT,
+            )
+            model = link_simulation_model(
+                proj_db,
+                proj_blobs,
+                target.part.base_electrical_key,
+                SimulationModelType.SPICE,
+                spice_path,
+                package_code="QFN-24",
+                scope=Scope.PROJECT,
+            )
+            assert curve.source_blob_sha256 is not None
+
+            expected_exc: type[BaseException]
+            if probe == "invalid_curve_row":
+                proj_db.connection.execute(
+                    "UPDATE behavioral_curves SET x_unit = 'kHz' WHERE curve_id = ?",
+                    (curve.curve_id,),
+                )
+                proj_db.connection.commit()
+                expected_exc = CurveError
+            elif probe == "invalid_model_row":
+                proj_db.connection.execute(
+                    "UPDATE simulation_models SET blob_sha256 = 'not-a-sha' WHERE model_id = ?",
+                    (model.model_id,),
+                )
+                proj_db.connection.commit()
+                expected_exc = CurveError
+            elif probe == "missing_curve_blob":
+                proj_blobs.get_path(curve.source_blob_sha256).unlink()
+                expected_exc = BlobError
+            elif probe == "corrupt_model_blob":
+                proj_blobs.get_path(model.blob_sha256).write_bytes(b"corrupted-spice-bytes")
+                expected_exc = BlobError
+            elif probe == "mid_tx_sqlite_failure":
+                # Fail inside the SQLite transaction AFTER parts, blobs, docs, and curves
+                # have already been inserted inside BEGIN IMMEDIATE!
+                global_db.connection.execute(
+                    """
+                    CREATE TRIGGER fail_sim_model_insert
+                    BEFORE INSERT ON simulation_models
+                    BEGIN
+                        SELECT RAISE(ABORT, 'injected mid-tx failure');
+                    END;
+                    """
+                )
+                expected_exc = sqlite3.IntegrityError
+            else:
+                raise AssertionError(f"Unknown probe {probe}")
+
+            before_counts = _snapshot_global_counts(global_db)
+            before_blobs = _all_blob_files(global_blobs)
+
+            with pytest.raises(expected_exc):
+                promote_part(
+                    "ACME-ATOMIC-1",
+                    project_db=proj_db,
+                    project_blobs=proj_blobs,
+                    global_db=global_db,
+                    global_blobs=global_blobs,
+                    confirm_public=True,
+                )
+
+            assert _snapshot_global_counts(global_db) == before_counts
+            assert _all_blob_files(global_blobs) == before_blobs
+            assert global_db.find_part_by_mpn("acme_silicon", "ACME-ATOMIC-1") is None
+            if shared_sha is not None:
+                assert global_blobs.verify_blob(shared_sha) is True
+            if prepopulated and probe == "mid_tx_sqlite_failure":
+                assert global_blobs.verify_blob(curve.source_blob_sha256) is True
+                assert not global_blobs.exists(model.blob_sha256)
+                assert target.part.primary_datasheet_sha256 is not None
+                assert not global_blobs.exists(target.part.primary_datasheet_sha256)
+        finally:
+            proj_db.close()
+    finally:
+        global_db.close()
+
+
+def test_p1_2_promote_part_accepts_blob_already_verified_in_global_store(tmp_path: Path) -> None:
+    """P1-2: if a referenced blob is absent from project_blobs but verified in global_blobs, OK."""
+    from epf.silicon_truth.curves import CurveType, import_curve_csv
+
+    global_db = Database(tmp_path / "global" / "kb.sqlite")
+    global_db.migrate()
+    global_blobs = BlobStore(tmp_path / "global" / "blobs")
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    nda_pdf = _make_nda_pdf(tmp_path / "shared_ds.pdf")
+    csv_path = tmp_path / "shared_psrr.csv"
+    csv_path.write_text("Freq [Hz],PSRR [dB]\n100,82.0\n10000,62.0\n", encoding="utf-8")
+
+    try:
+        target = add_custom_part(
+            project_root,
+            manufacturer="Acme Silicon",
+            mpn="ACME-SHARED-BLOB",
+            datasheet_path=nda_pdf,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        proj_db = Database(resolve_project_db_path(project_root))
+        proj_blobs = BlobStore(resolve_project_blobs_dir(project_root))
+        try:
+            curve = import_curve_csv(
+                proj_db,
+                proj_blobs,
+                target.part.base_electrical_key,
+                csv_path,
+                curve_type=CurveType.PSRR_VS_FREQ,
+                package_code="QFN-24",
+                source_vendor="acme",
+                scope=Scope.PROJECT,
+            )
+            assert curve.source_blob_sha256 is not None
+            # Move curve blob into global_blobs only (remove from project_blobs)
+            global_blobs.put_bytes(proj_blobs.read_bytes(curve.source_blob_sha256))
+            proj_blobs.get_path(curve.source_blob_sha256).unlink()
+
+            res = promote_part(
+                "ACME-SHARED-BLOB",
+                project_db=proj_db,
+                project_blobs=proj_blobs,
+                global_db=global_db,
+                global_blobs=global_blobs,
+                confirm_public=True,
+            )
+            assert res.copied_curves == 1
+            assert curve.source_blob_sha256 not in res.copied_blobs
+            assert target.part.primary_datasheet_sha256 in res.copied_blobs
+            assert global_blobs.verify_blob(curve.source_blob_sha256) is True
         finally:
             proj_db.close()
     finally:

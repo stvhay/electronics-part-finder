@@ -2522,3 +2522,132 @@ def test_fu021_cli_scope_project_resolves_global_mpn_without_leaking_global_arti
         ],
     )
     assert r_tdk_eval.exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+# Verify-BL-A R1 Closure Tests: P1-3 (Malformed Legacy Digest BlobError Guard)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_3_malformed_legacy_source_blob_sha256_isolated_in_model_store_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P1-3: source_blob_sha256='bad' wraps into ValidationError/CurveError and skips cleanly."""
+    import logging
+    import sqlite3
+
+    from pydantic import ValidationError
+
+    # 1. BehavioralCurve validator converts BlobError to ValueError -> Pydantic ValidationError
+    with pytest.raises(ValidationError, match="Invalid SHA-256"):
+        BehavioralCurve(
+            base_electrical_key="murata:BAD_SHA_TEST",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            x_key="vdc_v",
+            x_unit="V",
+            y_key="capacitance_eff_f",
+            y_unit="F",
+            points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=5.0, y=5e-6)],
+            source_blob_sha256="bad",
+        )
+
+    epf_home = tmp_path / "epf_home"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no_cfg.toml"))
+
+    db_path = epf_home / "kb.sqlite"
+    with Database(db_path) as db:
+        db.migrate()
+        valid = upsert_curve(
+            db,
+            BehavioralCurve(
+                base_electrical_key="murata:BAD_SHA_TEST",
+                package_code="0402",
+                curve_type=CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=5.0, y=5e-6)],
+            ),
+        )
+        # Insert a legacy malformed row with source_blob_sha256='bad'
+        bad_id = "curve-legacy-bad-sha"
+        db.connection.execute(
+            """
+            INSERT INTO behavioral_curves (
+                curve_id, scope, base_electrical_key, package_code, curve_type,
+                x_key, x_unit, y_key, y_unit, conditions_json, points_json,
+                source_tier, source_vendor, source_blob_sha256, metadata_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                bad_id,
+                "global",
+                "murata:BAD_SHA_TEST",
+                "0402",
+                "dc_bias_cap_vs_v",
+                "vdc_v",
+                "V",
+                "capacitance_eff_f",
+                "F",
+                "{}",
+                '[{"x": 0.0, "y": 1e-5}, {"x": 5.0, "y": 4e-6}]',
+                "manufacturer_structured",
+                "murata",
+                "bad",
+                "{}",
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        db.connection.commit()
+
+        # 2. list_curves skips malformed row with warning & preserves valid sibling
+        with caplog.at_level(logging.WARNING, logger="epf.silicon_truth.curves"):
+            listed = list_curves(db, "murata:BAD_SHA_TEST")
+        assert [c.curve_id for c in listed] == [valid.curve_id]
+        assert any(bad_id in rec.message for rec in caplog.records)
+
+        # 3. get_curve raises typed CurveError (NOT raw BlobError)
+        with pytest.raises(CurveError, match="invalid"):
+            get_curve(db, bad_id)
+
+        # 4. Genuine sqlite3.Error still propagates (never swallowed)
+        db.close()
+        with pytest.raises(sqlite3.Error):
+            list_curves(db, "murata:BAD_SHA_TEST")
+
+    # 5. CLI `epf curve get` returns JSON envelope with ExitCode.USAGE_ERROR (exit 2)
+    #    and `epf curve eval` evaluates valid sibling cleanly despite bad legacy row.
+    app = _make_cli_app()
+    runner = CliRunner()
+    res_get = runner.invoke(app, ["curve", "get", bad_id, "--json"])
+    assert res_get.exit_code == 2, res_get.output
+    get_payload = json.loads(res_get.output)
+    assert get_payload["ok"] is False
+    assert bad_id in get_payload["data"]["error"]
+
+    res_eval = runner.invoke(
+        app,
+        [
+            "curve",
+            "eval",
+            "murata:BAD_SHA_TEST",
+            "--type",
+            "dc_bias_cap_vs_v",
+            "--package",
+            "0402",
+            "--at",
+            "2.5V",
+            "--json",
+        ],
+    )
+    assert res_eval.exit_code == 0, res_eval.output
+    eval_payload = json.loads(res_eval.output)
+    assert eval_payload["ok"] is True
+    assert eval_payload["data"]["curve_id"] == valid.curve_id
+    assert eval_payload["data"]["value"] == pytest.approx(7.5e-6)

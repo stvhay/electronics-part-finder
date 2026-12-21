@@ -30,11 +30,12 @@ from epf.core.units import canonicalize_manufacturer, normalize_mpn
 from epf.silicon_truth.parsers.kicad_sym import (
     KicadSymParseError,
     SExpr,
+    extract_kicad_symbol_properties,
     list_kicad_symbols,
     parse_kicad_sym_text,
     parse_sexpr,
 )
-from epf.silicon_truth.pinmap_models import PinMap
+from epf.silicon_truth.pinmap_models import OpenSymbolV1, PinMap
 from epf.silicon_truth.pinmap_store import (
     get_pinmap,
     list_pinmaps,
@@ -44,6 +45,30 @@ from epf.silicon_truth.pinmap_store import (
 _EASYEDA_ID_RE = re.compile(r"^C[0-9]+$")
 _EXPOSED_PAD_NAME_RE = re.compile(
     r"^(?:EP\d*|EPAD\d*|PAD\d*|THERMAL\d*|EXP\d*|EXPOSED(?:_?PAD)?\d*|TPAD\d*|SLUG|HEATSINK)$",
+    re.IGNORECASE,
+)
+_EXPOSED_PAD_PIN_NAME_EXACT: frozenset[str] = frozenset(
+    {
+        "EP",
+        "EPAD",
+        "EXPOSED_PAD",
+        "THERMAL_PAD",
+        "THERMAL",
+        "THERMALPAD",
+        "DAP",
+        "TAB",
+        "HEATSINK",
+        "SLUG",
+        "EP_GND",
+        "GND_EP",
+        "PGND_EP",
+        "EXP_PAD",
+        "EXP",
+        "TPAD",
+    }
+)
+_EXPOSED_PAD_PIN_NAME_TOKEN_RE = re.compile(
+    r"^(?:EP\d*|EPAD\d*|TPAD\d*|EXPOSED\d*|THERMAL\d*|THERMALPAD\d*|DAP\d*|TAB\d*|HEATSINK\d*|SLUG\d*)$",
     re.IGNORECASE,
 )
 _FOOTPRINT_EP_NAME_RE = re.compile(r"(?:[-_]1?EP(?:[-_]|$)|THERMALPAD)", re.IGNORECASE)
@@ -192,6 +217,7 @@ class FootprintInfo(EpfModel):
     name: str = Field(min_length=1)
     pad_count: int = Field(ge=0)
     unique_pad_numbers: list[str] = Field(default_factory=list)
+    exposed_pad_numbers: list[str] = Field(default_factory=list)
     total_pad_count: int = Field(default=0, ge=0)
     mechanical_pad_count: int = Field(default=0, ge=0)
     mount_type: MountType = MountType.UNKNOWN
@@ -466,10 +492,13 @@ def parse_kicad_mod_text(text: str) -> FootprintInfo:
                 seen_models.add(ref)
                 model_refs.append(ref)
 
+    ordered_exposed_pads = [pad_num for pad_num in unique_pads if pad_num in exposed_pad_numbers]
+
     return FootprintInfo(
         name=fp_name,
         pad_count=len(unique_pads),
         unique_pad_numbers=unique_pads,
+        exposed_pad_numbers=ordered_exposed_pads,
         total_pad_count=total_pad_count,
         mechanical_pad_count=mechanical_pad_count,
         mount_type=mount_type,
@@ -1082,6 +1111,90 @@ def ecad_gate_passed(report: EcadReadinessReport, *, strict: bool = False) -> bo
     return True
 
 
+def _is_exposed_pad_pin_number(pin_number: str) -> bool:
+    num = pin_number.strip()
+    return num == "0" or bool(_EXPOSED_PAD_NAME_RE.match(num))
+
+
+def _is_exposed_pad_pin_name(pin_name: str) -> bool:
+    norm = re.sub(r"[^A-Z0-9]+", "_", pin_name.strip().upper()).strip("_")
+    if not norm:
+        return False
+    if norm in _EXPOSED_PAD_PIN_NAME_EXACT:
+        return True
+    tokens = [tok for tok in norm.split("_") if tok]
+    if any(_EXPOSED_PAD_PIN_NAME_TOKEN_RE.match(tok) for tok in tokens):
+        return True
+    return "EXP" in tokens and "PAD" in tokens
+
+
+def _pinmap_has_exposed_pad_pin(pinmap: PinMap) -> bool:
+    """Return True iff ``pinmap`` already includes an exposed/thermal pad pin."""
+    return any(
+        _is_exposed_pad_pin_number(pin.pin_number) or _is_exposed_pad_pin_name(pin.pin_name)
+        for pin in pinmap.pins
+    )
+
+
+def _is_exposed_pad_tolerance_eligible(
+    *,
+    has_exposed_pad: bool,
+    smaller_count: int,
+    larger_count: int,
+    smaller_already_has_ep: bool = False,
+    smaller_nums: set[str] | None = None,
+    larger_nums: set[str] | None = None,
+    allowed_extra_nums: set[str] | None = None,
+) -> bool:
+    """Return True iff a +1 count delta is legitimately explained by an omitted exposed pad."""
+    if not has_exposed_pad or larger_count != smaller_count + 1:
+        return False
+    if smaller_already_has_ep:
+        return False
+    if smaller_nums is not None and larger_nums is not None:
+        if smaller_nums - larger_nums:
+            return False
+        extra = larger_nums - smaller_nums
+        if len(extra) != 1:
+            return False
+        extra_num = next(iter(extra))
+        if allowed_extra_nums is not None and extra_num not in allowed_extra_nums:
+            return False
+    return True
+
+
+def _try_parse_local_symbol_for_ref(ecad_ref: EcadRef | None) -> OpenSymbolV1 | None:
+    if ecad_ref is None or not ecad_ref.kicad_symbol_path:
+        return None
+    sym_path_obj = Path(ecad_ref.kicad_symbol_path)
+    if not sym_path_obj.is_file():
+        return None
+    try:
+        sym_text = sym_path_obj.read_text(encoding="utf-8", errors="replace")
+        sym_target_name: str | None = None
+        if ecad_ref.kicad_symbol_ref and ":" in ecad_ref.kicad_symbol_ref:
+            sym_target_name = ecad_ref.kicad_symbol_ref.rsplit(":", 1)[1].strip() or None
+        if sym_target_name is None:
+            avail = list_kicad_symbols(sym_text)
+            if len(avail) != 1:
+                return None
+        return parse_kicad_sym_text(sym_text, symbol_name=sym_target_name)
+    except (OSError, KicadSymParseError):
+        return None
+
+
+def _try_parse_local_footprint_for_ref(ecad_ref: EcadRef | None) -> FootprintInfo | None:
+    if ecad_ref is None or not ecad_ref.kicad_footprint_path:
+        return None
+    fp_path_obj = Path(ecad_ref.kicad_footprint_path)
+    if not fp_path_obj.is_file():
+        return None
+    try:
+        return parse_kicad_mod_file(fp_path_obj)
+    except (OSError, EcadError):
+        return None
+
+
 def check_ecad_readiness(
     mpn_or_key: str,
     *,
@@ -1196,12 +1309,70 @@ def check_ecad_readiness(
             )
         )
 
+    # Parse local symbol/footprint assets best-effort for exact pin/pad-set EP eligibility checks.
+    parsed_symbol = _try_parse_local_symbol_for_ref(ecad_ref)
+    parsed_footprint = _try_parse_local_footprint_for_ref(ecad_ref)
+
+    pinmap_nums: set[str] | None = (
+        {p.pin_number.strip().upper() for p in pinmap.pins} if pinmap is not None else None
+    )
+    symbol_nums: set[str] | None = (
+        {p.pin_number.strip().upper() for p in parsed_symbol.pins}
+        if parsed_symbol is not None
+        else None
+    )
+    symbol_ep_nums: set[str] = (
+        {
+            p.pin_number.strip().upper()
+            for p in parsed_symbol.pins
+            if _is_exposed_pad_pin_number(p.pin_number) or _is_exposed_pad_pin_name(p.name)
+        }
+        if parsed_symbol is not None
+        else set()
+    )
+    footprint_nums: set[str] | None = (
+        {n.strip().upper() for n in parsed_footprint.unique_pad_numbers}
+        if parsed_footprint is not None
+        else None
+    )
+    footprint_ep_nums: set[str] = (
+        {n.strip().upper() for n in parsed_footprint.exposed_pad_numbers}
+        if parsed_footprint is not None
+        else set()
+    )
+
+    pinmap_has_ep = bool(
+        pinmap is not None
+        and (
+            _pinmap_has_exposed_pad_pin(pinmap)
+            or bool(pinmap_nums and footprint_ep_nums and (pinmap_nums & footprint_ep_nums))
+        )
+    )
+    symbol_has_ep = bool(
+        parsed_symbol is not None
+        and (
+            bool(symbol_ep_nums)
+            or bool(symbol_nums and footprint_ep_nums and (symbol_nums & footprint_ep_nums))
+        )
+    )
+
     # Pin-count parity checks:
     # 1. Symbol pins vs PinMap.pin_count (with +1 exposed thermal pad tolerance)
     if symbol_pin_count is not None and pinmap_pin_count is not None:
+        sym_vs_pm_allowed_extra = (
+            (footprint_ep_nums | symbol_ep_nums) if footprint_ep_nums else None
+        )
         if symbol_pin_count == pinmap_pin_count:
             pass
-        elif has_exposed_pad and symbol_pin_count == pinmap_pin_count + 1:
+        elif _is_exposed_pad_tolerance_eligible(
+            has_exposed_pad=has_exposed_pad,
+            smaller_count=pinmap_pin_count,
+            larger_count=symbol_pin_count,
+            smaller_already_has_ep=pinmap_has_ep,
+            smaller_nums=pinmap_nums,
+            larger_nums=symbol_nums,
+            allowed_extra_nums=sym_vs_pm_allowed_extra,
+        ):
             findings.append(
                 EcadCheckFinding(
                     code=EcadFindingCode.EXPOSED_PAD_TOLERANCE,
@@ -1233,6 +1404,7 @@ def check_ecad_readiness(
                         "symbol_pin_count": symbol_pin_count,
                         "pinmap_pin_count": pinmap_pin_count,
                         "has_exposed_pad": has_exposed_pad,
+                        "pinmap_has_exposed_pad": pinmap_has_ep,
                     },
                 )
             )
@@ -1240,9 +1412,18 @@ def check_ecad_readiness(
     # 2. Footprint pads vs PinMap.pin_count (with +1 exposed thermal pad tolerance)
     ep_warned_against_pinmap = False
     if footprint_pad_count is not None and pinmap_pin_count is not None:
+        fp_allowed_extra = footprint_ep_nums if footprint_ep_nums else None
         if footprint_pad_count == pinmap_pin_count:
             pass
-        elif has_exposed_pad and footprint_pad_count == pinmap_pin_count + 1:
+        elif _is_exposed_pad_tolerance_eligible(
+            has_exposed_pad=has_exposed_pad,
+            smaller_count=pinmap_pin_count,
+            larger_count=footprint_pad_count,
+            smaller_already_has_ep=pinmap_has_ep,
+            smaller_nums=pinmap_nums,
+            larger_nums=footprint_nums,
+            allowed_extra_nums=fp_allowed_extra,
+        ):
             ep_warned_against_pinmap = True
             findings.append(
                 EcadCheckFinding(
@@ -1275,15 +1456,25 @@ def check_ecad_readiness(
                         "footprint_pad_count": footprint_pad_count,
                         "pinmap_pin_count": pinmap_pin_count,
                         "has_exposed_pad": has_exposed_pad,
+                        "pinmap_has_exposed_pad": pinmap_has_ep,
                     },
                 )
             )
 
     # 3. Symbol pins vs Footprint pads (with +1 exposed thermal pad tolerance)
     if symbol_pin_count is not None and footprint_pad_count is not None:
+        fp_allowed_extra = footprint_ep_nums if footprint_ep_nums else None
         if symbol_pin_count == footprint_pad_count:
             pass
-        elif has_exposed_pad and footprint_pad_count == symbol_pin_count + 1:
+        elif _is_exposed_pad_tolerance_eligible(
+            has_exposed_pad=has_exposed_pad,
+            smaller_count=symbol_pin_count,
+            larger_count=footprint_pad_count,
+            smaller_already_has_ep=symbol_has_ep,
+            smaller_nums=symbol_nums,
+            larger_nums=footprint_nums,
+            allowed_extra_nums=fp_allowed_extra,
+        ):
             if not (ep_warned_against_pinmap and pinmap_pin_count == symbol_pin_count):
                 findings.append(
                     EcadCheckFinding(
@@ -1316,6 +1507,7 @@ def check_ecad_readiness(
                         "symbol_pin_count": symbol_pin_count,
                         "footprint_pad_count": footprint_pad_count,
                         "has_exposed_pad": has_exposed_pad,
+                        "symbol_has_exposed_pad": symbol_has_ep,
                     },
                 )
             )
@@ -1421,17 +1613,51 @@ def _resolve_multi_symbol_selection(
                     f"Available symbols: {', '.join(avail_symbols)}"
                 )
 
-            # 4. Fallback: unique match against symbol MPN/Value property
-            prop_hits: list[str] = []
-            for sym_name in avail_symbols:
-                try:
-                    parsed = parse_kicad_sym_text(sym_text, symbol_name=sym_name)
-                except KicadSymParseError:
-                    continue
-                if parsed.mpn.lower() in candidates_lower or normalize_mpn(parsed.mpn) == norm_mpn:
-                    prop_hits.append(sym_name)
-            if len(prop_hits) == 1:
-                return prop_hits[0]
+        # 4. Single-pass property-only match against effective MPN and Value properties
+        # (never swallows broken competing candidates before uniqueness is established).
+        try:
+            props_by_symbol = extract_kicad_symbol_properties(sym_text)
+        except KicadSymParseError as exc:
+            raise EcadError(f"Failed to parse KiCad symbol {sym_path}: {exc}") from exc
+
+        def _prop_matches(val: str | None) -> bool:
+            if not val or not val.strip():
+                return False
+            cleaned = val.strip()
+            if cleaned.lower() in candidates_lower:
+                return True
+            return bool(norm_mpn and normalize_mpn(cleaned) == norm_mpn)
+
+        primary_prop_hits = [
+            sym_name
+            for sym_name in avail_symbols
+            if _prop_matches(
+                props_by_symbol.get(sym_name, {}).get("MPN")
+                or props_by_symbol.get(sym_name, {}).get("Value")
+            )
+        ]
+        if len(primary_prop_hits) == 1:
+            return primary_prop_hits[0]
+        if len(primary_prop_hits) > 1:
+            raise EcadError(
+                f"Ambiguous symbol match for {mpn_or_key!r} in multi-symbol KiCad library "
+                f"{sym_path}; specify ':SymbolName' or --symbol-name. "
+                f"Available symbols: {', '.join(avail_symbols)}"
+            )
+
+        value_prop_hits = [
+            sym_name
+            for sym_name in avail_symbols
+            if _prop_matches(props_by_symbol.get(sym_name, {}).get("Value"))
+        ]
+        if len(value_prop_hits) == 1:
+            return value_prop_hits[0]
+        if len(value_prop_hits) > 1:
+            raise EcadError(
+                f"Ambiguous symbol match for {mpn_or_key!r} in multi-symbol KiCad library "
+                f"{sym_path}; specify ':SymbolName' or --symbol-name. "
+                f"Available symbols: {', '.join(avail_symbols)}"
+            )
 
     raise EcadError(
         f"Multi-symbol KiCad library {sym_path} contains {len(avail_symbols)} symbols and no "

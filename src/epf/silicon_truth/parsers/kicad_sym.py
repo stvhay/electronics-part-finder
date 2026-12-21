@@ -154,6 +154,69 @@ def list_kicad_symbols(text: str) -> list[str]:
     return names
 
 
+def extract_kicad_symbol_properties(text: str) -> dict[str, dict[str, str]]:
+    """Extract effective top-level ``(property ...)`` maps for all symbols in a single pass.
+
+    Walks ``(extends ...)`` inheritance best-effort without failing when a non-selected
+    symbol has a missing, cyclic, or malformed parent declaration, and never parses
+    ``epf_pin_metadata`` JSON or ``(pin ...)`` nodes.
+    """
+    root_symbols = _extract_root_symbols(text)
+    ordered_names: list[str] = []
+    raw_props_by_name: dict[str, dict[str, str]] = {}
+    parent_by_name: dict[str, str | None] = {}
+    stripped_to_name: dict[str, str] = {}
+
+    for sym in root_symbols:
+        if len(sym) < 2 or not isinstance(sym[1], str):
+            continue
+        raw_name = sym[1]
+        if raw_name in raw_props_by_name:
+            continue
+        ordered_names.append(raw_name)
+        norm_name = raw_name.strip()
+        if norm_name and norm_name not in stripped_to_name:
+            stripped_to_name[norm_name] = raw_name
+
+        node_props: dict[str, str] = {}
+        for prop in _find_children(sym, "property"):
+            if len(prop) >= 3 and isinstance(prop[1], str) and isinstance(prop[2], str):
+                node_props[prop[1].strip()] = prop[2].strip()
+        raw_props_by_name[raw_name] = node_props
+
+        extends_nodes = _find_children(sym, "extends")
+        if (
+            len(extends_nodes) == 1
+            and len(extends_nodes[0]) == 2
+            and isinstance(extends_nodes[0][1], str)
+            and extends_nodes[0][1].strip()
+        ):
+            parent_by_name[raw_name] = extends_nodes[0][1].strip()
+        else:
+            parent_by_name[raw_name] = None
+
+    effective: dict[str, dict[str, str]] = {}
+    for sym_name in ordered_names:
+        chain_names: list[str] = []
+        visited: set[str] = set()
+        cur_key: str | None = sym_name
+        while cur_key is not None and cur_key not in visited and cur_key in raw_props_by_name:
+            visited.add(cur_key)
+            chain_names.append(cur_key)
+            parent_ref = parent_by_name.get(cur_key)
+            if parent_ref is None:
+                break
+            cur_key = (
+                parent_ref if parent_ref in raw_props_by_name else stripped_to_name.get(parent_ref)
+            )
+        merged: dict[str, str] = {}
+        for ancestor in reversed(chain_names):
+            merged.update(raw_props_by_name[ancestor])
+        effective[sym_name] = merged
+
+    return effective
+
+
 def _parse_diff_polarity(raw: Any, *, pin_number: str) -> DiffPolarity:
     if raw is None:
         return DiffPolarity.NA
@@ -260,7 +323,7 @@ def _extract_extends_parent(sym_node: list[SExpr], *, sym_name: str) -> str | No
     if len(extends_nodes) > 1:
         raise KicadSymParseError(f"Symbol {sym_name!r} has multiple (extends ...) declarations")
     ext = extends_nodes[0]
-    if len(ext) < 2 or not isinstance(ext[1], str) or not ext[1].strip():
+    if len(ext) != 2 or not isinstance(ext[1], str) or not ext[1].strip():
         raise KicadSymParseError(f"Malformed (extends ...) in symbol {sym_name!r}: {ext!r}")
     return ext[1].strip()
 
@@ -410,7 +473,8 @@ def parse_kicad_sym_text(
     power_seq_groups = [g.strip() for g in re.split(r"[;|,]+", seq_prop) if g.strip()]
 
     # Collect and merge pins/units from root ancestor down to target child.
-    # Child pins with matching pin_number override parent pins; new child pins are appended.
+    # Snapshot inherited pins before each child level so same-level child duplicates
+    # (same-unit or cross-unit) are preserved intact for verify_symbol to catch.
     pins: list[SymbolPin] = []
     all_units: set[int] = set()
     for idx, node in enumerate(chain):
@@ -421,17 +485,26 @@ def parse_kicad_sym_text(
             continue
         if not level_pins:
             continue
+        inherited_pins = list(pins)
+        level_by_num: dict[str, list[SymbolPin]] = {}
         for child_pin in level_pins:
-            matching_indices = [
-                i for i, existing in enumerate(pins) if existing.pin_number == child_pin.pin_number
-            ]
-            if matching_indices:
-                first_idx = matching_indices[0]
-                pins[first_idx] = child_pin
-                for dup_idx in reversed(matching_indices[1:]):
-                    del pins[dup_idx]
-            else:
-                pins.append(child_pin)
+            level_by_num.setdefault(child_pin.pin_number, []).append(child_pin)
+
+        merged_pins: list[SymbolPin] = []
+        emitted_override_nums: set[str] = set()
+        for existing in inherited_pins:
+            override_group = level_by_num.get(existing.pin_number)
+            if override_group is None:
+                merged_pins.append(existing)
+            elif existing.pin_number not in emitted_override_nums:
+                merged_pins.extend(override_group)
+                emitted_override_nums.add(existing.pin_number)
+
+        for child_pin in level_pins:
+            if child_pin.pin_number not in emitted_override_nums:
+                merged_pins.append(child_pin)
+
+        pins = merged_pins
 
     mpn = properties.get("MPN") or properties.get("Value") or sym_title
     package = properties.get("Package") or _extract_package_from_footprint(

@@ -1121,3 +1121,420 @@ def test_fu016_multi_symbol_kicad_lib_matches_unique_or_errors_with_available_li
     assert "TPS62840" in payload["data"]["error"]
     assert "TPS62842" in payload["data"]["error"]
     assert not epf_home.exists()
+
+
+# ---------------------------------------------------------------------------
+# 7. Verify-BL-A R1 Closure Tests: P1-4 (EP eligibility) & P1-6 (Multi-symbol)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("ep_pin_number", "ep_pin_name"),
+    [
+        ("EP", "GND"),
+        ("25", "EP"),
+        ("25", "THERMAL_PAD"),
+        ("25", "GND_EP"),
+        ("25", "DAP"),
+        ("25", "TAB"),
+        ("0", "GND"),
+    ],
+)
+def test_p1_4_exposed_pad_already_in_pinmap_rejects_plus_one_tolerance_and_fails_gates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ep_pin_number: str,
+    ep_pin_name: str,
+) -> None:
+    """P1-4: when PinMap already includes an EP pin, +1 mismatch emits SYMBOL_PIN_MISMATCH."""
+    from epf.bom.audit import audit_bom
+    from epf.bom.models import BomDocument, BomLine, RiskFlagCode, RiskSeverity
+
+    epf_home = tmp_path / "epf_home"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no-config.toml"))
+
+    db_path = epf_home / "kb.sqlite"
+    blobs = BlobStore(epf_home / "blobs")
+    key = "texas_instruments:QFN24_EP_IN_PM"
+
+    # PinMap has 25 pins: 1..24 + explicit EP pin (either named or numeric)
+    pins = [
+        PinRecord(
+            pin_number=str(i),
+            pin_name=f"P{i}",
+            direction=PinDirection.BIDIR,
+            source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        )
+        for i in range(1, 25)
+    ]
+    pins.append(
+        PinRecord(
+            pin_number=ep_pin_number,
+            pin_name=ep_pin_name,
+            direction=PinDirection.POWER_IN,
+            source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        )
+    )
+    pm_with_ep = PinMap(
+        scope=Scope.GLOBAL,
+        base_electrical_key=key,
+        package_code="QFN-24",
+        primary_source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        pins=pins,
+    )
+
+    sym_26 = tmp_path / "sym26.kicad_sym"
+    sym_26.write_text(
+        _build_kicad_sym(symbol_name="QFN24_EP_IN_PM", pin_count=26), encoding="utf-8"
+    )
+    mod_25_ep = tmp_path / "QFN-24-1EP.kicad_mod"
+    mod_25_ep.write_text(
+        _build_qfn_mod(name="QFN-24-1EP_4x4mm", perimeter_pins=24, include_ep=True, ep_name="25"),
+        encoding="utf-8",
+    )
+    step_file = tmp_path / "qfn24.step"
+    step_file.write_text(VALID_STEP_CONTENT, encoding="utf-8")
+
+    with Database(db_path) as db:
+        db.migrate()
+        upsert_pinmap(db, pm_with_ep)
+        res = link_ecad(
+            key,
+            package_code="QFN-24",
+            symbol_path=sym_26,
+            footprint=mod_25_ep,
+            step_path=step_file,
+            global_db=db,
+            global_blobs=blobs,
+        )
+        rep = res.readiness
+        assert rep.ready is False
+        assert ecad_gate_passed(rep, strict=False) is False
+        assert ecad_gate_passed(rep, strict=True) is False
+        assert not any(f.code == EcadFindingCode.EXPOSED_PAD_TOLERANCE for f in rep.findings)
+        assert any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH
+            and f.severity == "error"
+            and f.details.get("check") == "symbol_vs_pinmap"
+            for f in rep.findings
+        )
+
+        # Also test footprint_vs_pinmap: 26-pad footprint with EP vs 25-pin PinMap (already has EP)
+        upsert_ecad_ref(
+            db,
+            EcadRef(
+                scope=Scope.GLOBAL,
+                base_electrical_key=key,
+                package_code="QFN-24",
+                kicad_symbol_ref="Lib:QFN24_EP_IN_PM",
+                kicad_footprint_ref="Lib:QFN25_1EP",
+                kicad_pin_count=25,
+                kicad_pad_count=26,
+                has_exposed_pad=True,
+                step_blob_sha256=res.step_blob_sha256,
+            ),
+        )
+        rep_fp = check_ecad_readiness(key, package_code="QFN-24", global_db=db)
+        assert rep_fp.ready is False
+        assert ecad_gate_passed(rep_fp, strict=True) is False
+        assert any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH
+            and f.severity == "error"
+            and f.details.get("check") == "footprint_vs_pinmap"
+            for f in rep_fp.findings
+        )
+
+        # Restore symbol_vs_pinmap mismatch and verify BOM audit emits ERROR severity
+        upsert_ecad_ref(
+            db,
+            res.ecad_ref,
+        )
+        bom = BomDocument(
+            project_name="ep-check",
+            lines=[
+                BomLine(
+                    refdes=["U1"],
+                    manufacturer="Texas Instruments",
+                    mpn="QFN24_EP_IN_PM",
+                    package_code="QFN-24",
+                    qty_per_board=1,
+                )
+            ],
+        )
+        audit = audit_bom(bom, global_db=db)
+        sym_flags = [f for f in audit.all_flags if f.code == RiskFlagCode.SYMBOL_PIN_MISMATCH]
+        assert sym_flags
+        assert all(f.severity == RiskSeverity.ERROR for f in sym_flags)
+
+    # CLI `epf ecad check --strict` exits 3 (GATE_FAIL)
+    runner = CliRunner()
+    app = _make_cli_app()
+    chk = runner.invoke(
+        app,
+        ["ecad", "check", key, "--package", "QFN-24", "--strict", "--json"],
+    )
+    assert chk.exit_code == int(ExitCode.GATE_FAIL), chk.stdout
+    chk_payload = orjson.loads(chk.stdout)
+    assert chk_payload["ok"] is False
+    assert any(f["code"] == "SYMBOL_PIN_MISMATCH" for f in chk_payload["data"]["findings"])
+
+
+def test_p1_4_pin_set_consistency_rejects_disjoint_extra_signal_pin(tmp_path: Path) -> None:
+    """P1-4: local symbol/footprint pin-number set checks reject non-EP/disjoint +1 deltas."""
+    db = Database(tmp_path / "kb.sqlite")
+    db.migrate()
+    blobs = BlobStore(tmp_path / "blobs")
+    key = "texas_instruments:QFN24_SET"
+
+    upsert_pinmap(db, _make_pinmap(key=key, pkg="QFN-24", pin_count=24))
+    mod_24_ep = tmp_path / "QFN-24-1EP.kicad_mod"
+    mod_24_ep.write_text(
+        _build_qfn_mod(name="QFN-24-1EP", perimeter_pins=24, include_ep=True, ep_name="25"),
+        encoding="utf-8",
+    )
+    step_file = tmp_path / "qfn24.step"
+    step_file.write_text(VALID_STEP_CONTENT, encoding="utf-8")
+
+    # Symbol has 25 pins: 1..23, 25, 26 (MISSING pin 24!) -> pinmap_nums - symbol_nums non-empty!
+    bad_sym_lines = [
+        "(kicad_symbol_lib (version 20231120)",
+        '  (symbol "QFN24_SET"',
+        '    (property "Value" "QFN24_SET" (at 0 0 0))',
+        '    (symbol "QFN24_SET_1_1"',
+    ]
+    for pnum in [*range(1, 24), 25, 26]:
+        bad_sym_lines.append(
+            f"      (pin bidirectional line (at 0 0 0) (length 2.54) "
+            f'(name "P{pnum}") (number "{pnum}"))'
+        )
+    bad_sym_lines.extend(["    )", "  )", ")"])
+    bad_sym = tmp_path / "bad_set.kicad_sym"
+    bad_sym.write_text("\n".join(bad_sym_lines) + "\n", encoding="utf-8")
+
+    # Symbol has 25 pins: 1..24 + pin 26 ("CLK", NOT footprint EP pad 25 and NOT EP-named!)
+    wrong_extra_lines = [
+        "(kicad_symbol_lib (version 20231120)",
+        '  (symbol "QFN24_SET"',
+        '    (property "Value" "QFN24_SET" (at 0 0 0))',
+        '    (symbol "QFN24_SET_1_1"',
+    ]
+    for pnum in range(1, 25):
+        wrong_extra_lines.append(
+            f"      (pin bidirectional line (at 0 0 0) (length 2.54) "
+            f'(name "P{pnum}") (number "{pnum}"))'
+        )
+    wrong_extra_lines.append(
+        '      (pin input line (at 0 0 0) (length 2.54) (name "CLK") (number "26"))'
+    )
+    wrong_extra_lines.extend(["    )", "  )", ")"])
+    wrong_extra_sym = tmp_path / "wrong_extra.kicad_sym"
+    wrong_extra_sym.write_text("\n".join(wrong_extra_lines) + "\n", encoding="utf-8")
+
+    try:
+        r_disjoint = link_ecad(
+            key,
+            package_code="QFN-24",
+            symbol_path=bad_sym,
+            footprint=mod_24_ep,
+            step_path=step_file,
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert r_disjoint.readiness.ready is False
+        assert any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH
+            and f.details.get("check") == "symbol_vs_pinmap"
+            for f in r_disjoint.readiness.findings
+        )
+
+        r_wrong_extra = link_ecad(
+            key,
+            package_code="QFN-24",
+            symbol_path=wrong_extra_sym,
+            footprint=mod_24_ep,
+            step_path=step_file,
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert r_wrong_extra.readiness.ready is False
+        assert any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH
+            and f.details.get("check") == "symbol_vs_pinmap"
+            for f in r_wrong_extra.readiness.findings
+        )
+
+        # -1 delta (23-pin symbol vs 24-pin PinMap) with EP still fails cleanly
+        sym_23 = tmp_path / "sym23.kicad_sym"
+        sym_23.write_text(_build_kicad_sym(symbol_name="QFN24_SET", pin_count=23), encoding="utf-8")
+        r_minus1 = link_ecad(
+            key,
+            package_code="QFN-24",
+            symbol_path=sym_23,
+            footprint=mod_24_ep,
+            step_path=step_file,
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert r_minus1.readiness.ready is False
+        assert any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH
+            and f.details.get("check") == "symbol_vs_pinmap"
+            for f in r_minus1.readiness.findings
+        )
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    "broken_competitor_kind",
+    [
+        "malformed_epf_pin_metadata",
+        "unsupported_pin_type",
+        "missing_extends_parent",
+    ],
+)
+def test_p1_6_multi_symbol_does_not_drop_broken_competing_candidates(
+    tmp_path: Path,
+    broken_competitor_kind: str,
+) -> None:
+    """P1-6: single-pass property matching retains broken competitors and raises ambiguity."""
+    db = Database(tmp_path / "kb.sqlite")
+    db.migrate()
+    blobs = BlobStore(tmp_path / "blobs")
+
+    if broken_competitor_kind == "malformed_epf_pin_metadata":
+        competitor = """
+  (symbol "ALT_VARIANT"
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "TPS62840" (at 0 0 0))
+    (property "epf_pin_metadata" "{not valid json" (at 0 0 0))
+    (symbol "ALT_VARIANT_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "IN") (number "1"))
+    )
+  )"""
+    elif broken_competitor_kind == "unsupported_pin_type":
+        competitor = """
+  (symbol "ALT_VARIANT"
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "TPS62840" (at 0 0 0))
+    (symbol "ALT_VARIANT_1_1"
+      (pin bogus_elec_type line (at 0 0 0) (length 2.54) (name "IN") (number "1"))
+    )
+  )"""
+    else:
+        competitor = """
+  (symbol "ALT_VARIANT"
+    (extends "MISSING_BASE_SYMBOL")
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "TPS62840" (at 0 0 0))
+  )"""
+
+    sym_text = f"""(kicad_symbol_lib (version 20231120)
+  (symbol "GOOD_VARIANT"
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "TPS62840" (at 0 0 0))
+    (symbol "GOOD_VARIANT_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "IN") (number "1"))
+      (pin output line (at 0 0 0) (length 2.54) (name "OUT") (number "2"))
+    )
+  )
+{competitor}
+)
+"""
+    sym_file = tmp_path / f"multi_{broken_competitor_kind}.kicad_sym"
+    sym_file.write_text(sym_text, encoding="utf-8")
+
+    try:
+        with pytest.raises(EcadError, match="Ambiguous") as exc_info:
+            link_ecad(
+                "texas_instruments:TPS62840",
+                package_code="WLCSP-6",
+                kicad_lib=str(sym_file),
+                global_db=db,
+                global_blobs=blobs,
+            )
+        msg = str(exc_info.value)
+        assert "GOOD_VARIANT" in msg
+        assert "ALT_VARIANT" in msg
+        assert get_ecad_ref(db, "texas_instruments:TPS62840", "WLCSP-6") is None
+    finally:
+        db.close()
+
+
+def test_p1_6_multi_symbol_unique_value_match_and_selected_parse_failure(tmp_path: Path) -> None:
+    """P1-6: unique Value/inherited match works, and broken selected symbol fails cleanly."""
+    db = Database(tmp_path / "kb.sqlite")
+    db.migrate()
+    blobs = BlobStore(tmp_path / "blobs")
+
+    # Unique Value match even when MPN property differs and sibling has broken metadata
+    sym_val_match = tmp_path / "value_match.kicad_sym"
+    sym_val_match.write_text(
+        """(kicad_symbol_lib (version 20231120)
+  (symbol "BASE_REG"
+    (property "Reference" "U" (at 0 0 0))
+    (property "MPN" "BASE-MPN" (at 0 0 0))
+    (property "Value" "BASE-REG" (at 0 0 0))
+    (symbol "BASE_REG_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "VIN") (number "1"))
+      (pin output line (at 0 0 0) (length 2.54) (name "VOUT") (number "2"))
+    )
+  )
+  (symbol "VARIANT_A"
+    (extends "BASE_REG")
+    (property "Value" "TARGET-VALUE-99" (at 0 0 0))
+  )
+  (symbol "BROKEN_OTHER"
+    (property "Value" "UNRELATED" (at 0 0 0))
+    (property "epf_pin_metadata" "{broken json" (at 0 0 0))
+  )
+)
+""",
+        encoding="utf-8",
+    )
+
+    # Selected symbol itself has malformed metadata -> MUST still fail with EcadError & 0 writes!
+    sym_selected_broken = tmp_path / "selected_broken.kicad_sym"
+    sym_selected_broken.write_text(
+        """(kicad_symbol_lib (version 20231120)
+  (symbol "OTHER_OK"
+    (property "Value" "OTHER-PART" (at 0 0 0))
+    (symbol "OTHER_OK_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "IN") (number "1"))
+    )
+  )
+  (symbol "TARGET_BROKEN"
+    (property "Value" "BROKEN-SELECTED-1" (at 0 0 0))
+    (property "epf_pin_metadata" "{broken json" (at 0 0 0))
+    (symbol "TARGET_BROKEN_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "IN") (number "1"))
+    )
+  )
+)
+""",
+        encoding="utf-8",
+    )
+
+    try:
+        res_ok = link_ecad(
+            "acme:TARGET-VALUE-99",
+            package_code="SOT23-2",
+            kicad_lib=str(sym_val_match),
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert res_ok.ecad_ref.kicad_symbol_ref == "value_match:VARIANT_A"
+        assert res_ok.ecad_ref.kicad_pin_count == 2
+
+        with pytest.raises(EcadError, match="Failed to parse KiCad symbol"):
+            link_ecad(
+                "acme:BROKEN-SELECTED-1",
+                package_code="SOT23-2",
+                kicad_lib=str(sym_selected_broken),
+                global_db=db,
+                global_blobs=blobs,
+            )
+        assert get_ecad_ref(db, "acme:BROKEN-SELECTED-1", "SOT23-2") is None
+    finally:
+        db.close()

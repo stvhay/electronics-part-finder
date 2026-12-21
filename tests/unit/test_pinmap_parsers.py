@@ -489,3 +489,193 @@ def test_parse_kicad_sym_extends_rejects_missing_parent_and_cycles() -> None:
 """
     with pytest.raises(KicadSymParseError, match="Circular"):
         parse_kicad_sym_text(three_cycle, symbol_name="A")
+
+
+# ---------------------------------------------------------------------------
+# Verify-BL-A R1 Closure Tests: P1-5 (Child duplicate pin merge + extends arity)
+# and P1-6 (Single-pass property extraction)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_5_extends_child_duplicate_pins_preserved_and_rejected_by_verify_symbol() -> None:
+    """P1-5: same-unit & cross-unit child duplicates remain intact for verify_symbol to catch."""
+    from epf.silicon_truth.pinmap_models import PinMap, PinRecord, SymbolDefectCode
+    from epf.silicon_truth.verify_symbol import verify_symbol
+
+    pm = PinMap(
+        base_electrical_key="vendor:REG4",
+        package_code="SOIC-4",
+        primary_source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        pins=[
+            PinRecord(
+                pin_number="1",
+                pin_name="VIN",
+                direction=PinDirection.POWER_IN,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            ),
+            PinRecord(
+                pin_number="2",
+                pin_name="EN",
+                direction=PinDirection.IN,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            ),
+            PinRecord(
+                pin_number="3",
+                pin_name="VOUT",
+                direction=PinDirection.POWER_OUT,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            ),
+            PinRecord(
+                pin_number="4",
+                pin_name="GND",
+                direction=PinDirection.POWER_IN,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            ),
+        ],
+    )
+
+    # 1. Same-unit child duplicate overriding inherited pin 2
+    same_unit_dup = """
+(kicad_symbol_lib (version 20231120)
+  (symbol "REG_BASE"
+    (property "Value" "REG_BASE" (at 0 0 0))
+    (symbol "REG_BASE_1_1"
+      (pin power_in line (at 0 0 0) (length 2.54) (name "VIN") (number "1"))
+      (pin input line (at 0 0 0) (length 2.54) (name "EN") (number "2"))
+      (pin power_out line (at 0 0 0) (length 2.54) (name "VOUT") (number "3"))
+      (pin power_in line (at 0 0 0) (length 2.54) (name "GND") (number "4"))
+    )
+  )
+  (symbol "REG_DUP_SAME"
+    (extends "REG_BASE")
+    (property "Value" "REG_DUP_SAME" (at 0 0 0))
+    (symbol "REG_DUP_SAME_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "EN") (number "2"))
+      (pin output line (at 0 0 0) (length 2.54) (name "PG_CONFLICT") (number "2"))
+    )
+  )
+)
+"""
+    sym_same = parse_kicad_sym_text(same_unit_dup, symbol_name="REG_DUP_SAME")
+    assert [p.pin_number for p in sym_same.pins] == ["1", "2", "2", "3", "4"]
+    rep_same = verify_symbol(pm, sym_same)
+    assert rep_same.ok is False
+    codes_same = {d.code for d in rep_same.defects}
+    assert SymbolDefectCode.PIN_COUNT_MISMATCH in codes_same
+    assert SymbolDefectCode.UNKNOWN_PIN_OR_BALL in codes_same
+
+    # 2. Cross-unit child duplicate overriding inherited pin 2
+    cross_unit_dup = """
+(kicad_symbol_lib (version 20231120)
+  (symbol "REG_BASE"
+    (property "Value" "REG_BASE" (at 0 0 0))
+    (symbol "REG_BASE_1_1"
+      (pin power_in line (at 0 0 0) (length 2.54) (name "VIN") (number "1"))
+      (pin input line (at 0 0 0) (length 2.54) (name "EN") (number "2"))
+      (pin power_out line (at 0 0 0) (length 2.54) (name "VOUT") (number "3"))
+      (pin power_in line (at 0 0 0) (length 2.54) (name "GND") (number "4"))
+    )
+  )
+  (symbol "REG_DUP_CROSS"
+    (extends "REG_BASE")
+    (property "Value" "REG_DUP_CROSS" (at 0 0 0))
+    (symbol "REG_DUP_CROSS_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "EN") (number "2"))
+    )
+    (symbol "REG_DUP_CROSS_2_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "EN_DUP") (number "2"))
+    )
+  )
+)
+"""
+    sym_cross = parse_kicad_sym_text(cross_unit_dup, symbol_name="REG_DUP_CROSS")
+    assert [p.pin_number for p in sym_cross.pins] == ["1", "2", "2", "3", "4"]
+    rep_cross = verify_symbol(pm, sym_cross)
+    assert rep_cross.ok is False
+    assert any(d.code == SymbolDefectCode.UNKNOWN_PIN_OR_BALL for d in rep_cross.defects)
+
+    # 3. Child adds NEW duplicate pin 5 (not present in parent)
+    new_pin_dup = """
+(kicad_symbol_lib (version 20231120)
+  (symbol "REG_BASE"
+    (property "Value" "REG_BASE" (at 0 0 0))
+    (symbol "REG_BASE_1_1"
+      (pin power_in line (at 0 0 0) (length 2.54) (name "VIN") (number "1"))
+    )
+  )
+  (symbol "REG_DUP_NEW"
+    (extends "REG_BASE")
+    (property "Value" "REG_DUP_NEW" (at 0 0 0))
+    (symbol "REG_DUP_NEW_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "NEW_A") (number "5"))
+      (pin output line (at 0 0 0) (length 2.54) (name "NEW_B") (number "5"))
+    )
+  )
+)
+"""
+    sym_new = parse_kicad_sym_text(new_pin_dup, symbol_name="REG_DUP_NEW")
+    assert [p.pin_number for p in sym_new.pins] == ["1", "5", "5"]
+
+
+@pytest.mark.parametrize(
+    "bad_extends",
+    [
+        '(extends "A" "B")',
+        '(extends "A" (bogus))',
+        "(extends)",
+        '(extends "")',
+    ],
+)
+def test_p1_5_malformed_extends_arity_raises(bad_extends: str) -> None:
+    """P1-5: malformed (extends ...) arity raises KicadSymParseError."""
+    src = f"""
+(kicad_symbol_lib (version 20231120)
+  (symbol "A" (property "Value" "A" (at 0 0 0)))
+  (symbol "CHILD"
+    {bad_extends}
+    (property "Value" "CHILD" (at 0 0 0))
+  )
+)
+"""
+    with pytest.raises(KicadSymParseError, match="Malformed"):
+        parse_kicad_sym_text(src, symbol_name="CHILD")
+
+
+def test_p1_6_extract_kicad_symbol_properties_single_pass_ignores_unrelated_faults() -> None:
+    """P1-6: extract_kicad_symbol_properties resolves inherited props without failing on faults."""
+    from epf.silicon_truth.parsers.kicad_sym import extract_kicad_symbol_properties
+
+    src = """
+(kicad_symbol_lib (version 20231120)
+  (symbol "BASE"
+    (property "MPN" "BASE-100" (at 0 0 0))
+    (property "Value" "BASE" (at 0 0 0))
+    (property "Footprint" "Pkg:SOIC-8" (at 0 0 0))
+  )
+  (symbol "CHILD"
+    (extends "BASE")
+    (property "Value" "CHILD-100" (at 0 0 0))
+  )
+  (symbol "BROKEN_META"
+    (property "Value" "CHILD-100" (at 0 0 0))
+    (property "epf_pin_metadata" "{not-json" (at 0 0 0))
+    (symbol "BROKEN_META_1_1"
+      (pin invalid_type line (at 0 0 0) (length 2.54) (name "P1") (number "1"))
+    )
+  )
+  (symbol "ORPHAN"
+    (extends "NO_SUCH_PARENT")
+    (property "Value" "ORPHAN-VAL" (at 0 0 0))
+  )
+  (symbol "CYC_A" (extends "CYC_B") (property "Value" "CYC_A" (at 0 0 0)))
+  (symbol "CYC_B" (extends "CYC_A") (property "Value" "CYC_B" (at 0 0 0)))
+)
+"""
+    props = extract_kicad_symbol_properties(src)
+    assert props["CHILD"]["MPN"] == "BASE-100"
+    assert props["CHILD"]["Value"] == "CHILD-100"
+    assert props["CHILD"]["Footprint"] == "Pkg:SOIC-8"
+    assert props["BROKEN_META"]["Value"] == "CHILD-100"
+    assert props["ORPHAN"]["Value"] == "ORPHAN-VAL"
+    assert props["CYC_A"]["Value"] == "CYC_A"
+    assert props["CYC_B"]["Value"] == "CYC_B"

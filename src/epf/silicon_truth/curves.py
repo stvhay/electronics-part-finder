@@ -21,7 +21,7 @@ from typing import Any
 import orjson
 from pydantic import Field, ValidationError, field_validator, model_validator
 
-from epf.core.blobs import BlobStore, validate_sha256
+from epf.core.blobs import BlobError, BlobStore, validate_sha256
 from epf.core.db import Database
 from epf.core.models import (
     EpfModel,
@@ -318,7 +318,10 @@ class BehavioralCurve(EpfModel):
     def _validate_blob_sha(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
-        return validate_sha256(value)
+        try:
+            return validate_sha256(value)
+        except BlobError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="after")
     def _normalize_and_validate(self) -> BehavioralCurve:
@@ -381,7 +384,10 @@ class SimulationModelLink(EpfModel):
     @field_validator("blob_sha256")
     @classmethod
     def _validate_sha(cls, value: str) -> str:
-        return validate_sha256(value)
+        try:
+            return validate_sha256(value)
+        except BlobError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="after")
     def _norm_conds(self) -> SimulationModelLink:
@@ -565,7 +571,15 @@ def _assert_no_nda_leak_for_global_write(
 
 def _row_to_curve(row: sqlite3.Row) -> BehavioralCurve:
     raw_pts = orjson.loads(row["points_json"])
+    if not isinstance(raw_pts, list):
+        raise ValueError("points_json must be a JSON array")
     points = [CurvePoint(x=float(item["x"]), y=float(item["y"])) for item in raw_pts]
+    raw_conds = orjson.loads(row["conditions_json"])
+    if not isinstance(raw_conds, dict):
+        raise ValueError("conditions_json must be a JSON object")
+    raw_meta = orjson.loads(row["metadata_json"])
+    if not isinstance(raw_meta, dict):
+        raise ValueError("metadata_json must be a JSON object")
     return BehavioralCurve(
         curve_id=str(row["curve_id"]),
         scope=Scope(row["scope"]),
@@ -576,18 +590,24 @@ def _row_to_curve(row: sqlite3.Row) -> BehavioralCurve:
         x_unit=str(row["x_unit"] or ""),
         y_key=str(row["y_key"]),
         y_unit=str(row["y_unit"] or ""),
-        conditions_json=dict(orjson.loads(row["conditions_json"])),
+        conditions_json=dict(raw_conds),
         points=points,
         source_tier=SourceTier(row["source_tier"]),
         source_vendor=row["source_vendor"],
         source_blob_sha256=row["source_blob_sha256"],
-        metadata_json=dict(orjson.loads(row["metadata_json"])),
+        metadata_json=dict(raw_meta),
         created_at=datetime.fromisoformat(str(row["created_at"])),
         updated_at=datetime.fromisoformat(str(row["updated_at"])),
     )
 
 
 def _row_to_sim_model(row: sqlite3.Row) -> SimulationModelLink:
+    raw_conds = orjson.loads(row["conditions_json"])
+    if not isinstance(raw_conds, dict):
+        raise ValueError("conditions_json must be a JSON object")
+    raw_meta = orjson.loads(row["metadata_json"])
+    if not isinstance(raw_meta, dict):
+        raise ValueError("metadata_json must be a JSON object")
     return SimulationModelLink(
         model_id=str(row["model_id"]),
         scope=Scope(row["scope"]),
@@ -598,8 +618,8 @@ def _row_to_sim_model(row: sqlite3.Row) -> SimulationModelLink:
         filename=row["filename"],
         source_url=row["source_url"],
         source_tier=SourceTier(row["source_tier"]),
-        conditions_json=dict(orjson.loads(row["conditions_json"])),
-        metadata_json=dict(orjson.loads(row["metadata_json"])),
+        conditions_json=dict(raw_conds),
+        metadata_json=dict(raw_meta),
         created_at=datetime.fromisoformat(str(row["created_at"])),
     )
 
@@ -716,7 +736,14 @@ def get_curve(
             return None
         try:
             return _row_to_curve(row)
-        except (ValidationError, ValueError, KeyError, TypeError, orjson.JSONDecodeError) as exc:
+        except (
+            BlobError,
+            ValidationError,
+            ValueError,
+            KeyError,
+            TypeError,
+            orjson.JSONDecodeError,
+        ) as exc:
             raise CurveError(f"Stored behavioral curve {cid!r} is invalid: {exc}") from exc
 
     if scope == Scope.PROJECT:
@@ -769,7 +796,14 @@ def _query_curves_single_db(
     for r in rows:
         try:
             curves.append(_row_to_curve(r))
-        except (ValidationError, ValueError, KeyError, TypeError, orjson.JSONDecodeError) as exc:
+        except (
+            BlobError,
+            ValidationError,
+            ValueError,
+            KeyError,
+            TypeError,
+            orjson.JSONDecodeError,
+        ) as exc:
             _LOGGER.warning(
                 "Skipping invalid legacy behavioral_curves row %r for %r: %s",
                 r["curve_id"],
