@@ -31,7 +31,8 @@ _I2C_HEX_RE = re.compile(r"^(?:0[xX])?([0-9A-Fa-f]{1,2})[hH]?(?:\s*\([^)]*\))?$"
 _I2C_DEC_RE = re.compile(r"^([0-9]{1,3})(?:\s*\([^)]*\))?$")
 
 _URL_SAFE_CHAR = (
-    r"(?:(?!,(?:/|~[/\\]|\.\.?[/\\]|[^\s,'\"`<>]*\.epf[/\\]|[A-Za-z]:[/\\]|\\\\|file:/))"
+    r"(?:(?!,(?:/|~[/\\]|\.\.?[/\\]|[^\s,'\"`<>]*\.epf[/\\]|"
+    r"[^\s,'\"`<>]*:[/\\]|[A-Za-z]:[/\\]|\\\\|file:/))"
     r"[^\s'\"`<>|;\[\]\(\)])"
 )
 _HTTP_URL_RE = re.compile(
@@ -44,19 +45,18 @@ _HTTP_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Deterministic O(N) building blocks for embedded POSIX absolute paths (spaces, Unicode, parens).
+_POSIX_SEG_TOKEN = r"(?:[^\s/\\'\"`<>|;,()]+|\([^)\r\n/\\'\"`<>|;,]+\))+"
+_POSIX_DIR = rf"{_POSIX_SEG_TOKEN}(?: +{_POSIX_SEG_TOKEN})*"
+
 # Pattern matching private local paths (POSIX/Windows absolute, ~/, ../, UNC, file:/, .epf/).
 _PRIVATE_PATH_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_])file:/+[^\s'\"`<>]+|"
     r"(?<![A-Za-z0-9_])~[/\\][^\s'\"`<>]+|"
     r"(?<![A-Za-z0-9._-])\.\.[/\\][^\s'\"`<>]+|"
     r"\\\\[^\s'\"`<>\\]+\\[^\s'\"`<>]+|"
-    r"(?<![A-Za-z0-9._:/\\-])(?:/[A-Za-z0-9._-]+){2,}|"
-    r"(?<![A-Za-z0-9._:/\\-])"
-    r"/(?:Users|home|Volumes|private|tmp|var|etc|opt|mnt|srv|root)/[^\r\n'\"`<>|;]+|"
-    r"(?<![A-Za-z0-9._:/\\-])"
-    r"(?:/[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+){0,3})+"
-    r"/[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+){0,3}\.[A-Za-z0-9_]{1,12}(?![A-Za-z0-9_])|"
-    r"(?<=['\"`])/[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*/[A-Za-z0-9._ -]+(?=['\"`])|"
+    rf"(?<![\w./\\-])/{_POSIX_DIR}/{_POSIX_SEG_TOKEN}|"
+    r"(?<=['\"`])/[^\r\n/\\'\"`<>]+/[^\r\n'\"`<>]+(?=['\"`])|"
     r"(?<![A-Za-z0-9_])[A-Za-z]:[/\\][^\s'\"`<>]+|"
     r"(?<![A-Za-z0-9_])\.epf[/\\][^\s'\"`<>]+)",
     re.IGNORECASE,

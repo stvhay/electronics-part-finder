@@ -3093,6 +3093,36 @@ def test_r9_embedded_space_absolute_paths_rejected_globally(
             '<Mcu Package="QFN"><Pin Name="PA0" Position="1" Type="I/O" '
             'vendor_link="Source: /NDA Files/private.pdf"/></Mcu>\n',
         ),
+        (
+            "pinmux_csv",
+            "r10_colon.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source:/Users/Alice Smith/private.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r10_noext.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /NDA Files/noext\n",
+        ),
+        (
+            "pinmux_csv",
+            "r10_parens.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /NDA Files (Rev A)/private.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r10_long.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /NDA Files/private pin map revision A.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r10_unicode.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /NDA Files/設計.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r10_nested.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /NDA Files/private/secret\n",
+        ),
     ]
     for fmt, fname, content in cases:
         fpath = tmp_path / fname

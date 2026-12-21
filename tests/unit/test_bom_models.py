@@ -201,6 +201,7 @@ def test_private_path_regex_avoids_https_and_embedded_substring_false_positives(
         '=HYPERLINK("http://evil.example","click")',
         "use /reset or /enable pin",
         "Active low /CS and /RST signals",
+        "Active low /CS (I/O)",
     ):
         assert contains_private_path(allowed) is False, allowed
     assert contains_private_path("see https://example.com and /Users/alice/secret") is True
@@ -220,5 +221,13 @@ def test_private_path_regex_avoids_https_and_embedded_substring_false_positives(
         'Source: "/NDA Files/noext"',
         "<!-- Source: /NDA Files/private.pdf -->",
         "Source: /Users/Alice Smith/noext",
+        "Source:/Users/Alice Smith/private.pdf",
+        "Source: /NDA Files/noext",
+        "Source: /NDA Files (Rev A)/private.pdf",
+        "Source: /NDA Files/private pin map revision A.pdf",
+        "Source: /NDA Files/設計.pdf",
+        "Source: /NDA Files/private/secret",
+        'Source: "/NDA, Inc/private.pdf"',
+        "https://example.org/pinout.pdf,Source:/Users/Alice Smith/private.pdf",
     ):
         assert contains_private_path(leaked) is True, leaked
