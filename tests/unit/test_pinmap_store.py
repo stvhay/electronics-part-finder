@@ -1,0 +1,399 @@
+"""Unit tests for PinMap models, SQLite persistence, overlay merge, and PinMap diffing."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from epf.core.db import Database
+from epf.core.models import Scope, SourceTier, VerificationStatus
+from epf.silicon_truth.pinmap_models import (
+    DiffPolarity,
+    PinCompatibilityClass,
+    PinDirection,
+    PinMap,
+    PinRecord,
+    PowerPhase,
+    PowerSequenceRule,
+)
+from epf.silicon_truth.pinmap_store import (
+    get_pinmap,
+    get_pinmap_by_id,
+    list_pinmaps,
+    merge_pinmap_overlay,
+    upsert_pinmap,
+    verify_pinmap,
+)
+from epf.silicon_truth.verify_symbol import diff_pinmaps
+
+
+def _sample_pinmap(
+    *,
+    base_key: str = "texas_instruments:TPS62840",
+    pkg: str = "WLCSP-16",
+    scope: Scope = Scope.GLOBAL,
+    pins: list[PinRecord] | None = None,
+) -> PinMap:
+    return PinMap(
+        scope=scope,
+        base_electrical_key=base_key,
+        package_code=pkg,
+        primary_source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        pins=pins
+        if pins is not None
+        else [
+            PinRecord(
+                pin_number="A1",
+                ball_coord="A1",
+                pin_name="VIN",
+                direction=PinDirection.POWER_IN,
+                power_domain="VBAT_3V8",
+                power_sequence_group="SEQ_VIN",
+            ),
+            PinRecord(
+                pin_number="A2",
+                ball_coord="A2",
+                pin_name="EN",
+                direction=PinDirection.IN,
+                power_domain="VDDIO_1V8",
+                abs_max_min_v=-0.3,
+                abs_max_max_v=6.5,
+            ),
+            PinRecord(
+                pin_number="B1",
+                ball_coord="B1",
+                pin_name="SW",
+                direction=PinDirection.POWER_OUT,
+            ),
+            PinRecord(
+                pin_number="B2",
+                ball_coord="B2",
+                pin_name="GND",
+                direction=PinDirection.POWER_IN,
+            ),
+        ],
+        power_sequencing=[
+            PowerSequenceRule(
+                rail_name="SEQ_VIN",
+                nominal_v=3.8,
+                min_v=2.7,
+                max_v=5.5,
+                direction_phase=PowerPhase.POWER_UP,
+                order_index=0,
+                monotonic_required=True,
+            )
+        ],
+    )
+
+
+def test_pin_record_and_pinmap_validation_invariants() -> None:
+    # abs_max_min_v must be strictly less than abs_max_max_v
+    with pytest.raises(ValidationError):
+        PinRecord(pin_number="1", pin_name="IO", abs_max_min_v=3.6, abs_max_max_v=3.6)
+
+    # diff_pair_group requires diff_polarity P or N
+    with pytest.raises(ValidationError):
+        PinRecord(pin_number="1", pin_name="D0_P", diff_pair_group="CSI0_D0")
+
+    # diff_polarity P/N requires diff_pair_group
+    with pytest.raises(ValidationError):
+        PinRecord(pin_number="1", pin_name="D0_P", diff_polarity=DiffPolarity.P)
+
+    # Duplicate physical pin_number rejected
+    with pytest.raises(ValidationError):
+        PinMap(
+            base_electrical_key="demo:X",
+            package_code="QFN-4",
+            pins=[
+                PinRecord(pin_number="1", pin_name="A"),
+                PinRecord(pin_number="1", pin_name="B"),
+            ],
+        )
+
+    # Duplicate ball_coord (case-insensitive) rejected
+    with pytest.raises(ValidationError):
+        PinMap(
+            base_electrical_key="demo:X",
+            package_code="BGA-4",
+            pins=[
+                PinRecord(pin_number="1", ball_coord="A1", pin_name="A"),
+                PinRecord(pin_number="2", ball_coord="a1", pin_name="B"),
+            ],
+        )
+
+    # Unpaired diff_pair_group rejected
+    with pytest.raises(ValidationError):
+        PinMap(
+            base_electrical_key="demo:X",
+            package_code="BGA-4",
+            pins=[
+                PinRecord(
+                    pin_number="1",
+                    ball_coord="A1",
+                    pin_name="D0_P",
+                    diff_pair_group="MIPI_D0",
+                    diff_polarity=DiffPolarity.P,
+                ),
+            ],
+        )
+
+
+def test_content_hash_determinism_independent_of_pin_order() -> None:
+    p1 = PinRecord(pin_number="1", ball_coord="A1", pin_name="VIN", direction=PinDirection.POWER_IN)
+    p2 = PinRecord(pin_number="2", ball_coord="A2", pin_name="GND", direction=PinDirection.POWER_IN)
+    pm_a = PinMap(base_electrical_key="ti:PART", package_code="WLCSP-2", pins=[p1, p2])
+    pm_b = PinMap(base_electrical_key="ti:PART", package_code="WLCSP-2", pins=[p2, p1])
+
+    assert len(pm_a.content_hash) == 64
+    assert pm_a.content_hash == pm_b.content_hash
+    assert pm_a.pinmap_id != pm_b.pinmap_id
+
+
+def test_pinmap_persistence_and_package_isolation(tmp_db: Database) -> None:
+    wlcsp = _sample_pinmap(pkg="WLCSP-16")
+    qfn = _sample_pinmap(
+        pkg="QFN-24",
+        pins=[
+            PinRecord(pin_number="1", pin_name="VIN", direction=PinDirection.POWER_IN),
+            PinRecord(pin_number="2", pin_name="GND", direction=PinDirection.POWER_IN),
+        ],
+    )
+
+    saved_wlcsp = upsert_pinmap(tmp_db, wlcsp)
+    saved_qfn = upsert_pinmap(tmp_db, qfn)
+
+    loaded_wlcsp = get_pinmap(tmp_db, "texas_instruments:TPS62840", "WLCSP-16")
+    loaded_qfn = get_pinmap(tmp_db, "texas_instruments:TPS62840", "QFN-24")
+
+    assert loaded_wlcsp is not None and loaded_qfn is not None
+    assert loaded_wlcsp.pinmap_id == saved_wlcsp.pinmap_id
+    assert loaded_qfn.pinmap_id == saved_qfn.pinmap_id
+    assert loaded_wlcsp.pin_count == 4
+    assert loaded_qfn.pin_count == 2
+    assert len(loaded_wlcsp.power_sequencing) == 1
+    assert loaded_wlcsp.power_sequencing[0].monotonic_required is True
+    assert loaded_wlcsp.content_hash == saved_wlcsp.content_hash
+
+    all_pms = list_pinmaps(tmp_db, base_electrical_key="texas_instruments:TPS62840")
+    assert {pm.package_code for pm in all_pms} == {"QFN-24", "WLCSP-16"}
+
+
+def test_project_local_db_overlay_without_global_leakage(tmp_path: Path) -> None:
+    global_db = Database(tmp_path / "global.sqlite")
+    project_db = Database(tmp_path / "project.sqlite")
+    global_db.migrate()
+    project_db.migrate()
+    try:
+        global_pm = _sample_pinmap(base_key="modem:NDA_5G", pkg="BGA-196", scope=Scope.GLOBAL)
+        upsert_pinmap(global_db, global_pm)
+
+        nda_pm = _sample_pinmap(
+            base_key="modem:NDA_5G",
+            pkg="BGA-196",
+            scope=Scope.PROJECT,
+            pins=[
+                PinRecord(
+                    pin_number="A1",
+                    ball_coord="A1",
+                    pin_name="NDA_RF_TX",
+                    direction=PinDirection.OUT,
+                ),
+                PinRecord(
+                    pin_number="A2",
+                    ball_coord="A2",
+                    pin_name="NDA_GND",
+                    direction=PinDirection.POWER_IN,
+                ),
+            ],
+        )
+        upsert_pinmap(project_db, nda_pm)
+
+        # Transparent overlay prefers project_db over global_db
+        overlay_hit = get_pinmap(global_db, "modem:NDA_5G", "BGA-196", project_db=project_db)
+        assert overlay_hit is not None
+        assert overlay_hit.scope == Scope.PROJECT
+        assert overlay_hit.pins[0].pin_name == "NDA_RF_TX"
+
+        # Global DB remains strictly isolated
+        global_only = get_pinmap(global_db, "modem:NDA_5G", "BGA-196", scope=Scope.GLOBAL)
+        assert global_only is not None
+        assert global_only.scope == Scope.GLOBAL
+        assert global_only.pins[0].pin_name == "VIN"
+    finally:
+        global_db.close()
+        project_db.close()
+
+
+def test_mixed_source_overlay_merge_and_verify_pinmap(tmp_db: Database) -> None:
+    bsdl_pm = PinMap(
+        base_electrical_key="soc:PHONE_AP",
+        package_code="BGA-196",
+        primary_source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        pins=[
+            PinRecord(
+                pin_number="A1",
+                ball_coord="A1",
+                pin_name="CSI0_D0_P",
+                direction=PinDirection.IN,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            ),
+            PinRecord(
+                pin_number="A2",
+                ball_coord="A2",
+                pin_name="CSI0_D0_N",
+                direction=PinDirection.IN,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            ),
+            PinRecord(
+                pin_number="C1",
+                ball_coord="C1",
+                pin_name="BOOT_CFG0",
+                direction=PinDirection.IN,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            ),
+        ],
+    )
+    pdf_overlay = PinMap(
+        base_electrical_key="soc:PHONE_AP",
+        package_code="BGA-196",
+        primary_source_tier=SourceTier.DATASHEET_VERIFIED,
+        pins=[
+            PinRecord(
+                pin_number="A1",
+                ball_coord="A1",
+                pin_name="CSI0_D0_P_PDF_ALIAS",
+                direction=PinDirection.BIDIR,
+                power_domain="VDDA_1V8",
+                abs_max_min_v=-0.3,
+                abs_max_max_v=2.1,
+                diff_pair_group="MIPI_CSI0_D0",
+                diff_polarity=DiffPolarity.P,
+                power_sequence_group="SEQ_ANALOG_1V8",
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+                pdf_page=42,
+                verbatim_quote="A1 CSI0_D0_P VDDA_1V8",
+            ),
+            PinRecord(
+                pin_number="A2",
+                ball_coord="A2",
+                pin_name="CSI0_D0_N",
+                direction=PinDirection.IN,
+                power_domain="VDDA_1V8",
+                diff_pair_group="MIPI_CSI0_D0",
+                diff_polarity=DiffPolarity.N,
+                power_sequence_group="SEQ_ANALOG_1V8",
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+                pdf_page=42,
+                verbatim_quote="A2 CSI0_D0_N VDDA_1V8",
+            ),
+            PinRecord(
+                pin_number="C1",
+                ball_coord="C1",
+                pin_name="BOOT_CFG0",
+                direction=PinDirection.IN,
+                strapping_role="10k pull-down to GND for eMMC boot",
+                errata_notes=["ERR-104: requires 100ns hold after PORz"],
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+                pdf_page=45,
+                verbatim_quote="BOOT_CFG0 sampled on PORz rising edge",
+            ),
+        ],
+        power_sequencing=[
+            PowerSequenceRule(
+                rail_name="SEQ_ANALOG_1V8",
+                nominal_v=1.8,
+                direction_phase=PowerPhase.POWER_UP,
+                order_index=1,
+                dependency_rule="after VDD_CORE >= 90%",
+                min_delay_s=0.001,
+                monotonic_required=True,
+                pdf_page=58,
+                verbatim_quote="VDDA_1V8 ramps >= 1 ms after VDD_CORE",
+            )
+        ],
+    )
+
+    merged = merge_pinmap_overlay(bsdl_pm, pdf_overlay)
+    saved = upsert_pinmap(tmp_db, merged)
+
+    # Higher-trust BSDL wins for pin_name/direction on A1, while PDF fills gaps cleanly.
+    by_ball = {p.ball_coord: p for p in saved.pins}
+    assert by_ball["A1"].pin_name == "CSI0_D0_P"
+    assert by_ball["A1"].direction == PinDirection.IN
+    assert by_ball["A1"].source_tier == SourceTier.MANUFACTURER_STRUCTURED
+    assert by_ball["A1"].power_domain == "VDDA_1V8"
+    assert by_ball["A1"].abs_max_max_v == 2.1
+    assert by_ball["A1"].diff_pair_group == "MIPI_CSI0_D0"
+    assert by_ball["A1"].diff_polarity == DiffPolarity.P
+    assert by_ball["A1"].pdf_page == 42
+    assert by_ball["C1"].strapping_role == "10k pull-down to GND for eMMC boot"
+    assert by_ball["C1"].errata_notes == ["ERR-104: requires 100ns hold after PORz"]
+    assert len(saved.power_sequencing) == 1
+
+    # Verify updates status and content_hash
+    old_hash = saved.content_hash
+    verified = verify_pinmap(
+        tmp_db,
+        saved.pinmap_id,
+        status=VerificationStatus.HUMAN_VERIFIED,
+        note="Cross-checked against Rev C datasheet",
+    )
+    assert verified.verification_status == VerificationStatus.HUMAN_VERIFIED
+    assert verified.content_hash != old_hash
+    reloaded = get_pinmap_by_id(tmp_db, saved.pinmap_id)
+    assert reloaded is not None
+    assert reloaded.verification_status == VerificationStatus.HUMAN_VERIFIED
+    assert reloaded.metadata["verification_note"] == "Cross-checked against Rev C datasheet"
+
+
+def test_diff_pinmaps_classifications() -> None:
+    base = _sample_pinmap(base_key="vendor:A", pkg="WLCSP-16")
+    identical = _sample_pinmap(base_key="vendor:B", pkg="WLCSP-16")
+
+    r_drop_in = diff_pinmaps(base, identical)
+    assert r_drop_in.compatibility == PinCompatibilityClass.DROP_IN_PIN_COMPATIBLE
+    assert r_drop_in.differences == []
+    assert r_drop_in.matched_pins == 4
+
+    repin = _sample_pinmap(
+        base_key="vendor:C",
+        pkg="WLCSP-16",
+        pins=[
+            PinRecord(
+                pin_number="A1",
+                ball_coord="A1",
+                pin_name="VIN",
+                direction=PinDirection.POWER_IN,
+                power_domain="VBAT_3V8",
+            ),
+            PinRecord(
+                pin_number="A2",
+                ball_coord="A2",
+                pin_name="MODE_SEL",
+                direction=PinDirection.IN,
+                power_domain="VDDIO_3V3",
+            ),
+            PinRecord(
+                pin_number="B1",
+                ball_coord="B1",
+                pin_name="SW",
+                direction=PinDirection.POWER_OUT,
+            ),
+            PinRecord(
+                pin_number="B2",
+                ball_coord="B2",
+                pin_name="GND",
+                direction=PinDirection.POWER_IN,
+            ),
+        ],
+    )
+    r_repin = diff_pinmaps(base, repin)
+    assert r_repin.compatibility == PinCompatibilityClass.FOOTPRINT_COMPATIBLE_REPIN
+    kinds = {d.kind for d in r_repin.differences}
+    assert {"renamed", "power_domain_changed"}.issubset(kinds)
+
+    different_pkg = _sample_pinmap(base_key="vendor:D", pkg="QFN-24")
+    r_relayout = diff_pinmaps(base, different_pkg)
+    assert r_relayout.compatibility == PinCompatibilityClass.RE_LAYOUT
