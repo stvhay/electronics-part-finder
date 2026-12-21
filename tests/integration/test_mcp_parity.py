@@ -2508,3 +2508,186 @@ def test_r4_findings_1_to_4_punctuated_short_ids_backtick_paths_pinmap_target_an
     assert get_col["ok"] is True
     assert set(get_col["data"]["metadata"].values()) == {"literal", "preview"}
     assert "data:image/" not in orjson.dumps(get_col).decode("utf-8").lower()
+
+
+def test_r5_pinmap_import_nda_and_pre_persistence_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    proj_root: Path = ctx["proj_root"]
+    global_blobs = BlobStore(ctx["home"] / "blobs")
+
+    with Database(ctx["proj_db_path"], read_only=True) as pdb:
+        nda_part = pdb.find_part_by_mpn("qualcommnda", "NDA-MODEM-9000")
+        assert nda_part is not None
+        nda_sha = nda_part.primary_datasheet_sha256
+        assert nda_sha is not None
+        nda_key = nda_part.base_electrical_key
+    nda_pdf_path = BlobStore(proj_root / ".epf" / "blobs").get_path(nda_sha)
+
+    valid_csv_text = (
+        "pin_number,pin_name,direction,power_domain\n1,VDD,power_in,VDD_1V8\n2,GND,power_in,GND\n"
+    )
+    valid_csv = tmp_path / "valid_pinmux.csv"
+    valid_csv.write_text(valid_csv_text, encoding="utf-8")
+    csv_sha = hashlib.sha256(valid_csv.read_bytes()).hexdigest()
+
+    # Copy valid CSV as a separate project-only blob (outside global storage).
+    proj_csv_bytes = (valid_csv_text + "3,IO0,bidir,VDD_1V8\n").encode("utf-8")
+    proj_csv_rec = BlobStore(proj_root / ".epf" / "blobs").put_bytes(proj_csv_bytes)
+    proj_csv_copy = tmp_path / "proj_only_copy.csv"
+    proj_csv_copy.write_bytes(proj_csv_bytes)
+
+    bad_csv = tmp_path / "bad_pinmux.csv"
+    bad_csv.write_text("not,a,valid,pinmux\n", encoding="utf-8")
+    bad_csv_sha = hashlib.sha256(bad_csv.read_bytes()).hexdigest()
+
+    with Database(ctx["global_db_path"], read_only=True) as gdb:
+        before_blobs = int(gdb.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+        before_pinmaps = int(gdb.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0])
+
+    # 1. Valid CSV with private path or unrelated project-only digest as mpn or package.
+    for bad_mpn, bad_pkg in (
+        (".epf/nda/private.pdf", "QFN"),
+        ("BSS138W", ".epf/nda/private.pdf"),
+        (f"sha256:{nda_sha}", "QFN"),
+        ("BSS138W", f"sha256:{nda_sha}"),
+    ):
+        res = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "pinmap",
+                    "import",
+                    bad_mpn,
+                    "--package",
+                    bad_pkg,
+                    "--format",
+                    "pinmux_csv",
+                    "--file",
+                    str(valid_csv),
+                    "--scope",
+                    "global",
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            ).output
+        )
+        assert res["ok"] is False
+
+    # 2. Project-only CSV (both via .epf/blobs path and external copy matching project digest).
+    for src_path, pkg in (
+        (BlobStore(proj_root / ".epf" / "blobs").get_path(proj_csv_rec.sha256), "QFN"),
+        (proj_csv_copy, f"sha256:{proj_csv_rec.sha256}"),
+        (proj_csv_copy, "QFN"),
+    ):
+        res = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "pinmap",
+                    "import",
+                    "BSS138W",
+                    "--package",
+                    pkg,
+                    "--format",
+                    "pinmux_csv",
+                    "--file",
+                    str(src_path),
+                    "--scope",
+                    "global",
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            ).output
+        )
+        assert res["ok"] is False
+
+    # 3. Project-only PDF and invalid CSV fail BEFORE persisting any global blob.
+    for bad_file in (nda_pdf_path, bad_csv):
+        res = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "pinmap",
+                    "import",
+                    "BSS138W",
+                    "--package",
+                    "QFN",
+                    "--format",
+                    "pinmux_csv",
+                    "--file",
+                    str(bad_file),
+                    "--scope",
+                    "global",
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            ).output
+        )
+        assert res["ok"] is False
+
+    # 4. Project-owned target NDA-MODEM-9000 rejects --scope global.
+    res_nda_glob = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "pinmap",
+                "import",
+                "NDA-MODEM-9000",
+                "--package",
+                "QFN",
+                "--format",
+                "pinmux_csv",
+                "--file",
+                str(valid_csv),
+                "--scope",
+                "global",
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert res_nda_glob["ok"] is False
+
+    # Assert zero global blob files or DB rows were created by any rejected import.
+    assert not global_blobs.exists(nda_sha)
+    assert not global_blobs.exists(proj_csv_rec.sha256)
+    assert not global_blobs.exists(csv_sha)
+    assert not global_blobs.exists(bad_csv_sha)
+    with Database(ctx["global_db_path"], read_only=True) as gdb:
+        after_blobs = int(gdb.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+        after_pinmaps = int(gdb.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0])
+    assert after_blobs == before_blobs
+    assert after_pinmaps == before_pinmaps
+
+    # Omitted --scope on project-owned target routes strictly to project scope.
+    res_nda_auto = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "pinmap",
+                "import",
+                "NDA-MODEM-9000",
+                "--package",
+                "QFN",
+                "--format",
+                "pinmux_csv",
+                "--file",
+                str(valid_csv),
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert res_nda_auto["ok"] is True
+    assert res_nda_auto["data"]["pinmap"]["scope"] == "project"
+    assert res_nda_auto["data"]["pinmap"]["base_electrical_key"] == nda_key
+    assert not global_blobs.exists(csv_sha)
