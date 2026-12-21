@@ -313,6 +313,33 @@ def assert_global_pinmap_non_nda(
             project_db.close()
 
 
+def assert_global_object_non_nda(
+    obj: Any,
+    *,
+    label: str,
+    project_db_path: Path,
+    project_blobs_dir: Path,
+    global_blobs_dir: Path,
+) -> None:
+    """Validate any object (strings, rows, nested dicts) carries no private paths or NDA digests."""
+    project_db: Database | None = None
+    try:
+        if project_db_path.is_file():
+            project_db = Database(project_db_path, read_only=True)
+        proj_blobs = BlobStore(project_blobs_dir) if project_blobs_dir.is_dir() else None
+        glob_blobs = BlobStore(global_blobs_dir) if global_blobs_dir.is_dir() else None
+        _assert_no_nda_leak_in_object(
+            obj,
+            label=label,
+            project_db=project_db,
+            project_blobs=proj_blobs,
+            global_blobs=glob_blobs,
+        )
+    finally:
+        if project_db is not None:
+            project_db.close()
+
+
 def assert_global_text_non_nda(
     text: str,
     *,
@@ -322,22 +349,13 @@ def assert_global_text_non_nda(
     global_blobs_dir: Path,
 ) -> None:
     """Validate raw imported text carries no private paths or project-only digests."""
-    project_db: Database | None = None
-    try:
-        if project_db_path.is_file():
-            project_db = Database(project_db_path, read_only=True)
-        proj_blobs = BlobStore(project_blobs_dir) if project_blobs_dir.is_dir() else None
-        glob_blobs = BlobStore(global_blobs_dir) if global_blobs_dir.is_dir() else None
-        _assert_no_nda_leak_in_object(
-            text,
-            label=label,
-            project_db=project_db,
-            project_blobs=proj_blobs,
-            global_blobs=glob_blobs,
-        )
-    finally:
-        if project_db is not None:
-            project_db.close()
+    assert_global_object_non_nda(
+        text,
+        label=label,
+        project_db_path=project_db_path,
+        project_blobs_dir=project_blobs_dir,
+        global_blobs_dir=global_blobs_dir,
+    )
 
 
 def validate_spec_put_claims(

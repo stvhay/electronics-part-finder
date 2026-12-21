@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import sqlite3
 import sys
 import time
@@ -47,6 +49,7 @@ from epf.silicon_truth.pinmap_store import (
     verify_pinmap,
 )
 from epf.silicon_truth.service import (
+    assert_global_object_non_nda,
     assert_global_pinmap_non_nda,
     assert_global_text_non_nda,
     is_digest_project_only,
@@ -375,6 +378,18 @@ def pinmap_import(
                 project_blobs_dir=project_blobs_dir,
                 global_blobs_dir=global_blobs_dir,
             )
+            if fmt_norm == "pinmux_csv":
+                try:
+                    csv_rows = list(csv.reader(io.StringIO(raw_text)))
+                except csv.Error as exc:
+                    raise ValueError(f"Malformed CSV input: {exc}") from exc
+                assert_global_object_non_nda(
+                    csv_rows,
+                    label="PinMap CSV cell",
+                    project_db_path=project_db_path,
+                    project_blobs_dir=project_blobs_dir,
+                    global_blobs_dir=global_blobs_dir,
+                )
     except (ValueError, sqlite3.DatabaseError, OSError) as exc:
         code = (
             ExitCode.CONFIG_ERROR

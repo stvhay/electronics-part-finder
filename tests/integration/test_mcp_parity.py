@@ -2864,3 +2864,101 @@ def test_r6_pinmap_import_missing_blob_file_unrecognized_columns_and_single_snap
     assert global_blobs.exists(pub_csv_sha)
     assert global_blobs.get_path(pub_csv_sha).read_bytes() == pub_csv_bytes
     assert not global_blobs.exists(proj_csv_sha)
+
+
+def test_r7_pinmap_import_adjacent_url_csv_cell_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    proj_root: Path = ctx["proj_root"]
+    global_blobs = BlobStore(ctx["home"] / "blobs")
+
+    with Database(ctx["proj_db_path"], read_only=True) as pdb:
+        nda_part = pdb.find_part_by_mpn("qualcommnda", "NDA-MODEM-9000")
+        assert nda_part is not None
+        nda_sha = nda_part.primary_datasheet_sha256
+        assert nda_sha is not None
+
+    with Database(ctx["global_db_path"], read_only=True) as gdb:
+        before_blobs = int(gdb.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+        before_pinmaps = int(gdb.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0])
+
+    for idx, bad_csv_text in enumerate(
+        (
+            "pin_number,pin_name,url,vendor_link\n"
+            "1,VDD,https://example.org/pinout.pdf,./.epf/nda/private.pdf\n",
+            "pin_number,pin_name,url,vendor_link\n"
+            "1,VDD,https://example.org/pinout.pdf,subdir/.epf/nda/private.pdf\n",
+            f"pin_number,pin_name,url,vendor_link\n"
+            f"1,VDD,https://example.org/pinout.pdf,sha256:{nda_sha}\n",
+        )
+    ):
+        bad_path = tmp_path / f"r7_adj_{idx}.csv"
+        bad_path.write_text(bad_csv_text, encoding="utf-8")
+        bad_sha = hashlib.sha256(bad_path.read_bytes()).hexdigest()
+        res = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "pinmap",
+                    "import",
+                    "BSS138W",
+                    "--scope",
+                    "global",
+                    "--package",
+                    "QFN",
+                    "--format",
+                    "pinmux_csv",
+                    "--file",
+                    str(bad_path),
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            ).output
+        )
+        assert res["ok"] is False
+        assert not global_blobs.exists(bad_sha)
+
+    with Database(ctx["global_db_path"], read_only=True) as gdb:
+        assert int(gdb.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == (
+            before_blobs
+        )
+        assert int(gdb.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0]) == (
+            before_pinmaps
+        )
+
+    # Public URL CSV control imports cleanly.
+    ok_csv = tmp_path / "r7_public_url.csv"
+    ok_csv.write_text(
+        "pin_number,pin_name,url,vendor_link\n"
+        "1,VDD,https://example.org/pinout.pdf,https://example.org/vendor\n",
+        encoding="utf-8",
+    )
+    ok_sha = hashlib.sha256(ok_csv.read_bytes()).hexdigest()
+    ok_res = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "pinmap",
+                "import",
+                "BSS138W",
+                "--scope",
+                "global",
+                "--package",
+                "QFN",
+                "--format",
+                "pinmux_csv",
+                "--file",
+                str(ok_csv),
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["data"]["blob_sha256"] == ok_sha
+    assert global_blobs.exists(ok_sha)

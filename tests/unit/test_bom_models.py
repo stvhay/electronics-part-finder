@@ -211,5 +211,7 @@ def test_private_path_regex_avoids_https_and_embedded_substring_false_positives(
         "https://docs.example.com/page,/Users/alice/nda/drawing.pdf",
         "https://docs.example.com/spec?a=1,/Users/alice/nda/drawing.pdf",
         "https://docs.example.com/spec?a=1,file:///Users/alice/x",
+        "https://example.org/pinout.pdf,./.epf/nda/private.pdf",
+        "https://example.org/pinout.pdf,subdir/.epf/nda/private.pdf",
     ):
         assert contains_private_path(leaked) is True, leaked
