@@ -194,7 +194,10 @@ def search_command(
         str,
         typer.Option(
             "--source",
-            help="Search source: auto, local, jlcpcb, lcsc, digikey, or mouser.",
+            help=(
+                "Search source: auto, local, jlcpcb, lcsc, digikey, mouser, "
+                "arrow, nexar, or farnell."
+            ),
         ),
     ] = "auto",
     in_stock: Annotated[
@@ -257,7 +260,7 @@ def search_command(
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         msg = (
             f"Invalid --source {source!r}; expected one of: "
-            "auto, local, jlcpcb, lcsc, digikey, mouser."
+            "auto, local, jlcpcb, lcsc, digikey, mouser, arrow, nexar, farnell."
         )
         emit_envelope(
             {"error": msg},
@@ -374,7 +377,10 @@ def part_get_command(
         str,
         typer.Option(
             "--source",
-            help="Lookup source: auto, local, jlcpcb, lcsc, digikey, or mouser.",
+            help=(
+                "Lookup source: auto, local, jlcpcb, lcsc, digikey, mouser, "
+                "arrow, nexar, or farnell."
+            ),
         ),
     ] = "auto",
     fields: Annotated[
@@ -404,7 +410,7 @@ def part_get_command(
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         msg = (
             f"Invalid --source {source!r}; expected one of: "
-            "auto, local, jlcpcb, lcsc, digikey, mouser."
+            "auto, local, jlcpcb, lcsc, digikey, mouser, arrow, nexar, farnell."
         )
         emit_envelope(
             {"error": msg},
@@ -455,7 +461,10 @@ def part_compare_command(
         str,
         typer.Option(
             "--source",
-            help="Lookup source: auto, local, jlcpcb, lcsc, digikey, or mouser.",
+            help=(
+                "Lookup source: auto, local, jlcpcb, lcsc, digikey, mouser, "
+                "arrow, nexar, or farnell."
+            ),
         ),
     ] = "auto",
     json_flag: Annotated[
@@ -491,7 +500,7 @@ def part_compare_command(
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         msg = (
             f"Invalid --source {source!r}; expected one of: "
-            "auto, local, jlcpcb, lcsc, digikey, mouser."
+            "auto, local, jlcpcb, lcsc, digikey, mouser, arrow, nexar, farnell."
         )
         emit_envelope(
             {"error": msg},

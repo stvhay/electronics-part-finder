@@ -1,0 +1,11 @@
+# Murata SimSurfing Percent-Change Only Export (Sanitized Fixture)
+Part Number,GRM155R60J106ME05D
+Nominal Capacitance,10 uF
+Temperature,25 C
+DC Bias [V],Capacitance Change [%]
+0.0,0.0
+1.0,-15.0
+2.0,-42.0
+3.0,-60.0
+4.0,-70.0
+6.3,-82.0

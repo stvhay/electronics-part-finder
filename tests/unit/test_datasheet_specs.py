@@ -754,3 +754,62 @@ def test_scope_mismatch_and_no_global_kb_creation_on_readonly_or_project_ops(
         assert exc_scope.value.code == "SCOPE_MISMATCH"
     finally:
         g_db.close()
+
+
+def test_analytical_estimate_quote_citation_promotion_contract(
+    tmp_path: Path, tmp_db: Database, tmp_blobs: BlobStore
+) -> None:
+    """FU-010: analytical_estimate promotes iff cited datasheet quote verifies cleanly."""
+    pdf_path = _create_spec_pdf(
+        tmp_path / "fu010.pdf",
+        ["Electrical Characteristics\nRDS(on) VGS = 1.8 V 18 mohm max"],
+    )
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha)
+
+    # 1. Without source_doc_sha256: stays analytical_estimate / unverified.
+    plain_est = SpecClaim(
+        subject_key="vishay:FU010A",
+        attr_key="rds_on_ohm",
+        value_type=ValueType.SCALAR,
+        value_json={"value": 0.020, "unit": "ohm"},
+        source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+        source_ref=SourceRef(provider="estimate"),
+        extractor_id="fu010-test",
+    )
+    res_plain = SpecService.put_specs([plain_est], db=tmp_db, blobs=tmp_blobs)
+    assert res_plain.items[0].promoted_to_verified is False
+    assert res_plain.items[0].downgraded is False
+    assert res_plain.items[0].claim.source_tier == SourceTier.ANALYTICAL_ESTIMATE
+    assert res_plain.items[0].claim.verification_status == VerificationStatus.UNVERIFIED
+
+    # 2. With valid source_doc_sha256 + matching verbatim quote: promotes to datasheet_verified.
+    cited_ok = _make_datasheet_claim(
+        subject_key="vishay:FU010B",
+        attr_key="rds_on_ohm",
+        value_json={"value": 0.018, "unit": "ohm"},
+        doc_sha256=sha,
+        page_num=1,
+        verbatim_quote="RDS(on) VGS = 1.8 V 18 mohm max",
+        source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+    )
+    res_ok = SpecService.put_specs([cited_ok], db=tmp_db, blobs=tmp_blobs, require_verified=True)
+    assert res_ok.items[0].promoted_to_verified is True
+    assert res_ok.items[0].claim.source_tier == SourceTier.DATASHEET_VERIFIED
+    assert res_ok.items[0].claim.verification_status == VerificationStatus.CROSS_CHECKED
+
+    # 3. With source_doc_sha256 + non-matching quote: downgrades to datasheet_llm_unverified.
+    cited_bad = _make_datasheet_claim(
+        subject_key="vishay:FU010C",
+        attr_key="rds_on_ohm",
+        value_json={"value": 0.018, "unit": "ohm"},
+        doc_sha256=sha,
+        page_num=1,
+        verbatim_quote="Nonexistent fabricated quote 18 mohm",
+        source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+    )
+    res_bad = SpecService.put_specs([cited_bad], db=tmp_db, blobs=tmp_blobs, require_verified=False)
+    assert res_bad.items[0].promoted_to_verified is False
+    assert res_bad.items[0].downgraded is True
+    assert res_bad.items[0].claim.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert res_bad.items[0].claim.verification_status == VerificationStatus.UNVERIFIED

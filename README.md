@@ -24,8 +24,8 @@ Most electronics part MCP servers are either thin DigiKey/Mouser JSON proxies or
 flowchart TD
     CLI["epf CLI (Typer, --json auto on non-TTY)"] --> SVC["Shared Service Layer"]
     MCP["epf-mcp (MCP 2.x, full | sourcing | silicon)"] --> SVC
-    SVC --> SRC["sourcing (DigiKey v4, Mouser, JLCPCB mirror, MPN dedup)"]
-    SVC --> SIL["silicon_truth (PDF pipeline, PinMap, BSDL/IBIS/pinmux, verify-symbol, ECAD)"]
+    SVC --> SRC["sourcing (DigiKey v4, Mouser, Arrow, Nexar, Farnell, JLCPCB mirror)"]
+    SVC --> SIL["silicon_truth (PDF/Docling, PinMap, Curves, Collateral, Enricher, Spec Packs)"]
     SVC --> OPN["openness (Linux, libcamera, U-Boot, Coreboot, Zephyr, WHENCE)"]
     SVC --> BOM["bom (bom.yaml, constraints.yaml, bom.lock.json, ladders, risk, alternates)"]
     SRC --> CORE["core (Pydantic v2, SI units, SQLite WAL+FTS5, BlobStore, Quota, Secrets)"]
@@ -93,7 +93,21 @@ epf verify-symbol DEMO-MCU-QFN16 --package QFN-16 --symbol path/to/symbol.kicad_
 # 4. Verifiable silicon openness check (requires local index built via `epf openness sync`)
 epf openness check ov5640 imx219 --policy open-phone-strict --strict --json
 
-# 5. Reproducible BOM workspace, constraint audit, build ladder, and lockfile
+# 5. Layer-C behavioral curves (--source-vendor required for manufacturer_structured trust)
+epf curve import tdk:C1005X5R1A106M050BC \
+  --type dc_bias_cap_vs_v \
+  --file tests/fixtures/curves/tdk_c1005x5r1a106m_dc_bias.csv \
+  --package 0402 --source-vendor tdk --json
+
+# 6. Layer-D errata collateral & ToS-safe/NDA-safe spec pack export/verify
+epf collateral add TI:TPS62840YBGR --type errata --doc-code ES01 --title "Startup timing note" --severity critical --json
+epf pack export --out /tmp/epf_pack.tar.gz --json
+epf pack verify /tmp/epf_pack.tar.gz --json
+
+# 7. Opt-in Tier-3 batch LLM enrichment preview (no API key or network call in --dry-run)
+epf spec enrich EXAMPLE-MOSFET --attr rds_on_ohm --dry-run --json
+
+# 8. Reproducible BOM workspace, constraint audit, build ladder, and lockfile
 epf bom init --bom ./my-board/bom.yaml --constraints ./my-board/constraints.yaml --project-name demo-board --json
 epf bom add U1 DEMO-MCU-QFN16 --manufacturer "Texas Instruments" --package QFN-16 --scope project --bom ./my-board/bom.yaml --json
 epf bom check --bom ./my-board/bom.yaml --constraints ./my-board/constraints.yaml --project-root ./my-board --json
@@ -112,7 +126,7 @@ Sample verified output from `epf config doctor --json` (isolated workspace):
     "configured_secret_hooks": [],
     "default_limit": 20,
     "global_db_exists": true,
-    "global_schema_version": 3,
+    "global_schema_version": 4,
     "python_version": "3.12.9",
     "version": "0.1.0"
   },
@@ -153,18 +167,18 @@ Minimal MCP client config (see [docs/mcp/](docs/mcp/README.md) for T3 Code, Clau
 
 ## Status & Roadmap
 
-**`v0.1.0` (current):** Core engine milestones `M0`–`M6` and `M6b` are complete on `main`, with Stress-Test Scenarios 2–8 running offline in the automated test suite and GitHub Actions CI.
+**`v0.1.0` (latest tagged release)** shipped `M0`–`M6b`; **`M7a`–`M7c`** are now integrated on `main` (unreleased) with Stress-Test Scenarios 1–8 passing offline in the automated test suite.
 
 | Area | Status |
 |---|---|
-| `M0`–`M1` Core, SI units, SQLite WAL+FTS5, DigiKey v4 adapter, quota budgeter, 3-valued search | Shipped |
-| `M2a`–`M2b` Datasheet pipeline, quote verification, NDA isolation, `PinMap`, BSDL/IBIS/pinmux, `verify-symbol` | Shipped |
-| `M3`–`M4` Offline JLCPCB/LCSC mirror, Mouser adapter, ECAD readiness, Silicon Openness Gate | Shipped |
-| `M5`–`M6` BOM engine, build ladders, risk audit, alternates, lockfiles, `epf-mcp` parity & profiles | Shipped |
-| `M6b` Docs, CI, `AGPL-3.0-or-later` license, secret/PII audit, `v0.1.0` public release | Shipped |
-| `M7a` Behavioral & derating curves (Layer C; closes Scenario 1) | Planned |
-| `M7b` Optional Tier-3 batch LLM/VLM enricher & `Docling` backend | Planned |
-| `M7c` Design collateral (Layer D), errata gating & Arrow/Nexar/Farnell adapters | Planned |
+| `M0`–`M1` Core, SI units, SQLite WAL+FTS5, DigiKey v4 adapter, quota budgeter, 3-valued search | Shipped (`v0.1.0`) |
+| `M2a`–`M2b` Datasheet pipeline, quote verification, NDA isolation, `PinMap`, BSDL/IBIS/pinmux, `verify-symbol` | Shipped (`v0.1.0`) |
+| `M3`–`M4` Offline JLCPCB/LCSC mirror, Mouser adapter, ECAD readiness, Silicon Openness Gate | Shipped (`v0.1.0`) |
+| `M5`–`M6` BOM engine, build ladders, risk audit, alternates, lockfiles, `epf-mcp` parity & profiles | Shipped (`v0.1.0`) |
+| `M6b` Docs, CI, `AGPL-3.0-or-later` license, secret/PII audit, `v0.1.0` public release | Shipped (`v0.1.0`) |
+| `M7a` Behavioral & derating curves (Layer C; closes Scenario 1), explicit `--source-vendor` CSV trust | Integrated (post-`v0.1.0`) |
+| `M7b` Opt-in Tier-3 batch LLM/VLM enricher & lazy `Docling` table backend | Integrated (post-`v0.1.0`) |
+| `M7c` Design collateral (Layer D), errata gating, spec packs & Arrow/Nexar/Farnell adapters | Integrated (post-`v0.1.0`) |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for full details and effort calibration.
 

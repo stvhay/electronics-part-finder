@@ -1,5 +1,6 @@
 """Component sourcing, distributor adapters, quota budgeter, and 3-valued search funnel."""
 
+from epf.sourcing.arrow import ARROW_PROVIDER, ArrowAdapter
 from epf.sourcing.base import (
     MissingCredentialsError,
     ParameterFilter,
@@ -34,6 +35,7 @@ from epf.sourcing.digikey import (
     normalize_packaging_type,
     sanitize_digikey_payload,
 )
+from epf.sourcing.farnell import FARNELL_PROVIDER, FarnellAdapter
 from epf.sourcing.jlcpcb import (
     CDFER_DEFAULT_URL,
     JLCPCB_DATASHEET_HEADERS,
@@ -69,7 +71,10 @@ from epf.sourcing.mouser import (
     parse_mouser_price,
     sanitize_mouser_text,
 )
+from epf.sourcing.nexar import NEXAR_PROVIDER, WARN_NEXAR_EVAL_LIMIT, NexarAdapter
 from epf.sourcing.query import (
+    LIVE_PROVIDER_SOURCES,
+    VALID_SOURCES,
     ConstraintCheckResult,
     ConstraintParseError,
     EvaluatedCandidate,
@@ -91,10 +96,13 @@ from epf.sourcing.quota import (
 )
 
 __all__ = [
+    "ARROW_PROVIDER",
     "CDFER_DEFAULT_URL",
     "DIGIKEY_PROVIDER",
+    "FARNELL_PROVIDER",
     "JLCPCB_DATASHEET_HEADERS",
     "JLCPCB_PROVIDER",
+    "LIVE_PROVIDER_SOURCES",
     "MIN_UNKNOWN_MFR_MERGE_MPN_LEN",
     "MOUSER_DEFAULT_BASE_URL",
     "MOUSER_EXTRACTOR_ID",
@@ -105,11 +113,15 @@ __all__ = [
     "MOUSER_PROVIDER",
     "MOUSER_RATE_LIMIT_DAY",
     "MOUSER_RATE_LIMIT_MINUTE",
+    "NEXAR_PROVIDER",
     "STALE_CATALOG_DAYS",
+    "VALID_SOURCES",
+    "WARN_NEXAR_EVAL_LIMIT",
     "WARN_RATE_LIMIT_EXHAUSTED",
     "WARN_RATE_LIMIT_WARNING",
     "WARN_STALE_CACHE_USED",
     "WARN_STALE_CATALOG_MIRROR",
+    "ArrowAdapter",
     "CatalogStatus",
     "CatalogSyncError",
     "CatalogSyncResult",
@@ -118,12 +130,14 @@ __all__ = [
     "DigiKeyAdapter",
     "DigiKeyCategoryNode",
     "EvaluatedCandidate",
+    "FarnellAdapter",
     "JlcpcbCatalog",
     "JlcpcbCatalogSyncer",
     "JlcpcbProviderAdapter",
     "MissingCredentialsError",
     "MouserAdapter",
     "MpnAlias",
+    "NexarAdapter",
     "OpennessChecker",
     "ParameterFilter",
     "ParsedConstraint",

@@ -1,0 +1,7 @@
+# Generic LDO PSRR vs Frequency (Sanitized Fixture)
+Freq [Hz],PSRR [dB]
+100,80.0
+1000,70.0
+10000,60.0
+100000,45.0
+1000000,30.0

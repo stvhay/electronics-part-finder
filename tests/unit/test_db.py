@@ -50,9 +50,9 @@ def test_wal_fk_and_idempotent_migrations(tmp_path: Path) -> None:
 
         first = db.migrate()
         second = db.migrate()
-        assert first == [1, 2, 3]
+        assert first == [1, 2, 3, 4]
         assert second == []
-        assert db.schema_version() == 3
+        assert db.schema_version() == 4
 
         tables = {
             row[0]
@@ -81,6 +81,9 @@ def test_wal_fk_and_idempotent_migrations(tmp_path: Path) -> None:
             "extra_specs",
             "ecad_refs",
             "mpn_aliases",
+            "behavioral_curves",
+            "simulation_models",
+            "design_collateral",
         }.issubset(tables)
 
         indexes = {
@@ -94,6 +97,9 @@ def test_wal_fk_and_idempotent_migrations(tmp_path: Path) -> None:
             "idx_ecad_refs_lcsc",
             "idx_mpn_aliases_lookup",
             "idx_mpn_aliases_key",
+            "idx_curves_lookup",
+            "idx_sim_models_lookup",
+            "idx_collateral_lookup",
         }.issubset(indexes)
 
 

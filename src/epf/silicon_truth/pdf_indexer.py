@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -21,6 +22,10 @@ from pydantic import Field
 from epf.core.blobs import BlobStore, validate_sha256
 from epf.core.db import Database
 from epf.core.models import EpfModel, Scope, new_id, utc_now
+from epf.silicon_truth.docling_backend import (
+    extract_tables_with_docling_pages,
+    is_docling_available,
+)
 from epf.silicon_truth.pdf_normalize import (
     CORRUPTED_PDF_CMAP_FLAG,
     detect_corrupted_cmap,
@@ -31,6 +36,7 @@ from epf.sourcing.jlcpcb import (
     requires_jlcpcb_datasheet_headers,
 )
 
+_logger = logging.getLogger(__name__)
 _PDF_MAGIC = b"%PDF-"
 _PAGE_RANGE_RE = re.compile(r"^(\d+)(?:\s*-\s*(\d+))?$")
 DEFAULT_MAX_PAGE_SPEC_PAGES = 50
@@ -653,6 +659,19 @@ def _table_quality_score(
     return (rows, -fragments)
 
 
+TableBackend = Literal["auto", "pdfplumber", "docling"]
+_VALID_TABLE_BACKENDS: frozenset[str] = frozenset({"auto", "pdfplumber", "docling"})
+
+
+def _validate_table_backend(table_backend: str) -> TableBackend:
+    if table_backend not in _VALID_TABLE_BACKENDS:
+        raise ValueError(
+            f"Invalid table_backend {table_backend!r}; "
+            "expected one of 'auto', 'pdfplumber', 'docling'."
+        )
+    return table_backend  # type: ignore[return-value]
+
+
 def extract_page_tables(
     blobs: BlobStore,
     db: Database,
@@ -660,8 +679,11 @@ def extract_page_tables(
     page_nums: list[int],
     *,
     force_refresh: bool = False,
+    table_backend: Literal["auto", "pdfplumber", "docling"] = "auto",
+    warnings_out: list[str] | None = None,
 ) -> list[ExtractedTable]:
-    """Extract tables via pdfplumber with pymupdf.find_tables() fallback and persist to SQLite."""
+    """Extract tables via pdfplumber/pymupdf with optional lazy Docling backend."""
+    backend = _validate_table_backend(table_backend)
     digest = validate_sha256(sha256)
     unique_pages = sorted(set(page_nums))
     if not unique_pages:
@@ -686,8 +708,8 @@ def extract_page_tables(
         if pnum < 1 or pnum > page_count:
             raise ValueError(f"Page {pnum} out of range (1..{page_count}) for {digest}.")
 
-    pdf_bytes: bytes | None = None
-    results: list[ExtractedTable] = []
+    cached_by_page: dict[int, list[ExtractedTable]] = {}
+    uncached_pages: list[int] = []
 
     for pnum in unique_pages:
         if not force_refresh:
@@ -699,85 +721,137 @@ def extract_page_tables(
                 """,
                 (digest, pnum),
             ).fetchall()
-            if cached:
-                for row in cached:
-                    results.append(
-                        ExtractedTable(
-                            table_id=str(row["table_id"]),
-                            doc_sha256=str(row["doc_sha256"]),
-                            page_num=int(row["page_num"]),
-                            table_index=int(row["table_index"]),
-                            extractor=str(row["extractor"]),
-                            headers=[str(h) for h in orjson.loads(row["headers_json"])],
-                            rows=[[str(c) for c in r] for r in orjson.loads(row["rows_json"])],
-                            bbox=(
-                                [float(v) for v in orjson.loads(row["bbox_json"])]
-                                if row["bbox_json"] is not None
-                                else None
-                            ),
-                        )
-                    )
-                continue
-
-        if pdf_bytes is None:
-            pdf_bytes = blobs.read_bytes(digest)
-
-        plumber_tables = _extract_tables_pdfplumber(pdf_bytes, pnum)
-        chosen_extractor = "pdfplumber"
-        chosen_tables = plumber_tables
-
-        if _is_fragmented_or_empty(plumber_tables):
-            mupdf_tables = _extract_tables_pymupdf(pdf_bytes, pnum)
-            if mupdf_tables and (
-                not plumber_tables
-                or _table_quality_score(mupdf_tables) >= _table_quality_score(plumber_tables)
+            if cached and (
+                backend == "auto" or all(str(row["extractor"]) == backend for row in cached)
             ):
-                chosen_extractor = "pymupdf"
-                chosen_tables = mupdf_tables
+                cached_by_page[pnum] = [
+                    ExtractedTable(
+                        table_id=str(row["table_id"]),
+                        doc_sha256=str(row["doc_sha256"]),
+                        page_num=int(row["page_num"]),
+                        table_index=int(row["table_index"]),
+                        extractor=str(row["extractor"]),
+                        headers=[str(h) for h in orjson.loads(row["headers_json"])],
+                        rows=[[str(c) for c in r] for r in orjson.loads(row["rows_json"])],
+                        bbox=(
+                            [float(v) for v in orjson.loads(row["bbox_json"])]
+                            if row["bbox_json"] is not None
+                            else None
+                        ),
+                    )
+                    for row in cached
+                ]
+                continue
+        uncached_pages.append(pnum)
 
-        page_models: list[ExtractedTable] = []
-        for idx, (grid, bbox) in enumerate(chosen_tables):
-            headers = grid[0] if grid else []
-            data_rows = grid[1:] if len(grid) > 1 else []
-            page_models.append(
-                ExtractedTable(
-                    doc_sha256=digest,
-                    page_num=pnum,
-                    table_index=idx,
-                    extractor=chosen_extractor,
-                    headers=headers,
-                    rows=data_rows,
-                    bbox=bbox,
-                )
-            )
+    extracted_by_page: dict[int, list[ExtractedTable]] = {}
+    if uncached_pages:
+        pdf_bytes = blobs.read_bytes(digest)
+
+        if backend == "docling":
+            # Explicit Docling backend: convert once and propagate any errors directly.
+            docling_by_page = extract_tables_with_docling_pages(pdf_bytes, digest, uncached_pages)
+            for pnum in uncached_pages:
+                extracted_by_page[pnum] = docling_by_page.get(pnum, [])
+        else:
+            chosen_by_page: dict[
+                int, tuple[str, list[tuple[list[list[str]], list[float] | None]]]
+            ] = {}
+            docling_candidate_pages: list[int] = []
+
+            for pnum in uncached_pages:
+                plumber_tables = _extract_tables_pdfplumber(pdf_bytes, pnum)
+                chosen_extractor = "pdfplumber"
+                chosen_tables = plumber_tables
+
+                if backend == "auto" and _is_fragmented_or_empty(plumber_tables):
+                    mupdf_tables = _extract_tables_pymupdf(pdf_bytes, pnum)
+                    if mupdf_tables and (
+                        not plumber_tables
+                        or _table_quality_score(mupdf_tables)
+                        >= _table_quality_score(plumber_tables)
+                    ):
+                        chosen_extractor = "pymupdf"
+                        chosen_tables = mupdf_tables
+
+                    if _is_fragmented_or_empty(chosen_tables):
+                        docling_candidate_pages.append(pnum)
+
+                chosen_by_page[pnum] = (chosen_extractor, chosen_tables)
+
+            docling_by_page = {}
+            if docling_candidate_pages and is_docling_available():
+                try:
+                    docling_by_page = extract_tables_with_docling_pages(
+                        pdf_bytes, digest, docling_candidate_pages
+                    )
+                except Exception as exc:
+                    warn_msg = (
+                        f"Docling auto table extraction failed on page(s) "
+                        f"{docling_candidate_pages}; retaining fallback tables: {exc}"
+                    )
+                    _logger.warning(warn_msg)
+                    if warnings_out is not None:
+                        warnings_out.append(warn_msg)
+                    docling_by_page = {}
+
+            for pnum in uncached_pages:
+                chosen_extractor, chosen_tables = chosen_by_page[pnum]
+                page_models: list[ExtractedTable] = []
+                docling_models = docling_by_page.get(pnum) or []
+                if docling_models:
+                    docling_raw = [([m.headers, *m.rows], m.bbox) for m in docling_models]
+                    if not chosen_tables or _table_quality_score(
+                        docling_raw
+                    ) > _table_quality_score(chosen_tables):
+                        page_models = docling_models
+
+                if not page_models:
+                    for idx, (grid, bbox) in enumerate(chosen_tables):
+                        headers = grid[0] if grid else []
+                        data_rows = grid[1:] if len(grid) > 1 else []
+                        page_models.append(
+                            ExtractedTable(
+                                doc_sha256=digest,
+                                page_num=pnum,
+                                table_index=idx,
+                                extractor=chosen_extractor,
+                                headers=headers,
+                                rows=data_rows,
+                                bbox=bbox,
+                            )
+                        )
+                extracted_by_page[pnum] = page_models
 
         with _write_tx(db):
-            db.connection.execute(
-                "DELETE FROM datasheet_tables WHERE doc_sha256 = ? AND page_num = ?",
-                (digest, pnum),
-            )
-            for tbl in page_models:
+            for pnum in uncached_pages:
                 db.connection.execute(
-                    """
-                    INSERT INTO datasheet_tables (
-                        table_id, doc_sha256, page_num, table_index,
-                        extractor, headers_json, rows_json, bbox_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        tbl.table_id,
-                        tbl.doc_sha256,
-                        tbl.page_num,
-                        tbl.table_index,
-                        tbl.extractor,
-                        _dumps(tbl.headers),
-                        _dumps(tbl.rows),
-                        _dumps(tbl.bbox) if tbl.bbox is not None else None,
-                    ),
+                    "DELETE FROM datasheet_tables WHERE doc_sha256 = ? AND page_num = ?",
+                    (digest, pnum),
                 )
+                for tbl in extracted_by_page[pnum]:
+                    db.connection.execute(
+                        """
+                        INSERT INTO datasheet_tables (
+                            table_id, doc_sha256, page_num, table_index,
+                            extractor, headers_json, rows_json, bbox_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            tbl.table_id,
+                            tbl.doc_sha256,
+                            tbl.page_num,
+                            tbl.table_index,
+                            tbl.extractor,
+                            _dumps(tbl.headers),
+                            _dumps(tbl.rows),
+                            _dumps(tbl.bbox) if tbl.bbox is not None else None,
+                        ),
+                    )
 
-        results.extend(page_models)
-
+    results: list[ExtractedTable] = []
+    for pnum in unique_pages:
+        results.extend(cached_by_page.get(pnum) or extracted_by_page.get(pnum) or [])
     return results
 
 
@@ -792,8 +866,10 @@ def slice_datasheet(
     render_png: bool = True,
     max_pages: int = DEFAULT_MAX_SLICE_PAGES,
     scope: Scope | None = None,
+    table_backend: Literal["auto", "pdfplumber", "docling"] = "auto",
 ) -> DatasheetSlice:
     """Slice text, extracted tables, and high-DPI PNG renders for targeted datasheet pages."""
+    backend = _validate_table_backend(table_backend)
     if dpi < 72 or dpi > 600:
         raise ValueError(f"dpi must be between 72 and 600, got {dpi}")
     if max_pages < 1:
@@ -835,8 +911,16 @@ def slice_datasheet(
             raise ValueError(f"Page {pnum} out of range (1..{page_count}) for {digest}.")
 
     tables_by_page: dict[int, list[ExtractedTable]] = {p: [] for p in unique_pages}
+    table_warnings: list[str] = []
     if include_tables:
-        for tbl in extract_page_tables(blobs, db, digest, unique_pages):
+        for tbl in extract_page_tables(
+            blobs,
+            db,
+            digest,
+            unique_pages,
+            table_backend=backend,
+            warnings_out=table_warnings,
+        ):
             tables_by_page[tbl.page_num].append(tbl)
 
     png_by_page: dict[int, tuple[str, str, str]] = {}
@@ -861,7 +945,7 @@ def slice_datasheet(
 
     sliced_pages: list[SlicedPage] = []
     any_corrupt = False
-    top_warnings: list[str] = []
+    top_warnings: list[str] = list(table_warnings)
 
     for pnum in unique_pages:
         page_row = db.connection.execute(

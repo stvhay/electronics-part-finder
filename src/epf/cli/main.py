@@ -12,6 +12,8 @@ import typer
 from epf import __version__
 from epf.cli.bom_cmd import register_bom_commands
 from epf.cli.catalog_cmd import register_catalog_commands
+from epf.cli.collateral_cmd import register_collateral_commands
+from epf.cli.curve_cmd import register_curve_commands
 from epf.cli.datasheet_cmd import register_datasheet_commands
 from epf.cli.ecad_cmd import register_ecad_commands
 from epf.cli.mcp_cmd import register_mcp_commands
@@ -54,7 +56,9 @@ app.add_typer(config_app, name="config")
 
 register_sourcing_commands(app, config_app)
 register_datasheet_commands(app, part_app)
+register_curve_commands(app)
 register_pinmap_commands(app)
+register_collateral_commands(app)
 register_openness_commands(app)
 register_catalog_commands(app)
 register_ecad_commands(app)

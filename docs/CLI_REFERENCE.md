@@ -53,6 +53,12 @@ Most commands accept `--json` and `--format json|table`. When neither flag is su
 | `EPF_DIGIKEY_CLIENT_SECRET` | DigiKey API v4 OAuth2 client secret (overrides `[secrets.digikey_client_secret]`). |
 | `EPF_DIGIKEY_ACCOUNT_ID` | Optional DigiKey `X-DIGIKEY-Account-Id` header for account pricing. |
 | `EPF_MOUSER_API_KEY` | Mouser Search API v1 key (overrides `[secrets.mouser_api_key]`). |
+| `EPF_ARROW_API_LOGIN` | Arrow Electronics API v4 login (overrides `[secrets.arrow_api_login]`). |
+| `EPF_ARROW_API_KEY` | Arrow Electronics API v4 key (overrides `[secrets.arrow_api_key]`). |
+| `EPF_NEXAR_CLIENT_ID` | Nexar/Octopart GraphQL OAuth2 client ID (overrides `[secrets.nexar_client_id]`). |
+| `EPF_NEXAR_CLIENT_SECRET` | Nexar/Octopart GraphQL OAuth2 client secret (overrides `[secrets.nexar_client_secret]`). |
+| `EPF_FARNELL_API_KEY` | Farnell/element14/Newark Catalog API key (overrides `[secrets.farnell_api_key]`). |
+| `EPF_LLM_API_KEY` | Optional API key for `epf spec enrich --auto-enrich` (overrides `[secrets.llm_api_key]`; not needed for `--dry-run` or `--provider local`). |
 | `XDG_CONFIG_HOME` | XDG base dir fallback for `epf/config.toml`. |
 | `XDG_DATA_HOME` | XDG base dir fallback for `epf/`. |
 
@@ -80,7 +86,7 @@ Key options:
 - `--include-failed`: include `FAIL` candidates in non-strict output
 - `--min-trust <tier>`: minimum `SourceTier` required to satisfy constraints
 - `--openness <policy>`: openness policy preset (e.g. `open-phone-strict`)
-- `--source <src>`: `auto` (default), `local`, `jlcpcb`, `lcsc`, `digikey`, or `mouser`
+- `--source <src>`: `auto` (default), `local`, `jlcpcb`, `lcsc`, `digikey`, `mouser`, `arrow`, `nexar`, or `farnell`
 - `--in-stock`, `--pcba-basic`
 - `--sort <order>`: `verdict`, `price`, `stock`, or `mpn`
 - `--limit <int>` (`1`–`100`, default `20`), `--fields <csv>`, `--raw`, `--json`, `--format`
@@ -102,7 +108,18 @@ Key options:
 | `epf datasheet fetch <source>` | Download/ingest a PDF URL, local file path, or MPN's `primary_datasheet_url` into content-addressed `BlobStore`. Options: `--mpn`, `--scope global\|project` (default `global`), `--project-root`, `--json`, `--format`. |
 | `epf datasheet index <target>` | Index a fetched PDF (SHA-256 or MPN) into SQLite FTS5 tables. Options: `--scope global\|project`, `--project-root`, `--json`, `--format`. |
 | `epf datasheet locate <target> <query>` | Locate matching pages and TOC sections via FTS5. Options: `--limit` (`1`–`50`, default `5`), `--project-root`, `--json`, `--format`. |
-| `epf datasheet slice <target>` | Extract text, tables, and high-DPI PNG renders for selected pages. Required: `--pages <spec>` (e.g. `'2'` or `'1,3-5'`). Options: `--dpi` (`72`–`600`, default `200`), `--tables`/`--no-tables`, `--png`/`--no-png`, `--project-root`, `--json`, `--format`. |
+| `epf datasheet slice <target>` | Extract text, tables, and high-DPI PNG renders for selected pages. Required: `--pages <spec>` (e.g. `'2'` or `'1,3-5'`). Options: `--dpi` (`72`–`600`, default `200`), `--tables`/`--no-tables`, `--png`/`--no-png`, `--table-backend auto\|pdfplumber\|docling` (default `auto`; optional `docling` extra installed via `uv sync --extra docling`), `--project-root`, `--json`, `--format`. |
+
+### `epf curve` & `epf model` (Layer C)
+
+| Command | Arguments & Key Options |
+|---|---|
+| `epf curve import <mpn>` | Import a behavioral/derating curve CSV (Murata SimSurfing, TDK CCV, KEMET K-Sim, or generic SI) and content-address its raw blob. Required: `-f`/`--file`, `-t`/`--type` (`dc_bias_cap_vs_v`, `inductor_l_vs_i`, `efficiency_vs_iout`, `psrr_vs_freq`, `custom`). Options: `-F`/`--format` (`auto`, `murata`, `tdk`, `kemet`, `generic`), `-p`/`--package`, `--nominal-cap`, `--source-vendor` (**required** to grant `manufacturer_structured` trust; otherwise imports as `datasheet_llm_unverified`), `--scope global\|project`, `--project-root`, `--json`, `--output-format json\|table`. |
+| `epf curve list <mpn>` | List behavioral curves stored for a component. Options: `-t`/`--type`, `-p`/`--package`, `--scope`, `--project-root`, `--json`, `--format`. |
+| `epf curve get <curve_id>` | Inspect a full behavioral curve record and normalized SI points. Options: `--scope`, `--project-root`, `--json`, `--format`. |
+| `epf curve eval <mpn>` | Evaluate a stored behavioral curve at an SI operating point. Required: `-t`/`--type`, `--at <value>`. Options: `-p`/`--package`, `--scope`, `--project-root`, `--json`, `--format`. |
+| `epf model link <mpn>` | Content-address and link a SPICE, IBIS, S2P/S4P, or Touchstone simulation model. Options: `-p`/`--package`, `-t`/`--type`, `-f`/`--file`, `--scope`, `--project-root`, `--json`, `--format`. |
+| `epf model list <mpn>` | List linked simulation models for a component. Options: `-p`/`--package`, `--scope`, `--project-root`, `--json`, `--format`. |
 
 ### `epf spec`
 
@@ -112,8 +129,7 @@ Key options:
 | `epf spec put <target>` | Validate, physics-check, quote-verify, and store `SpecClaims`. Options: `--claims <json\|@path>`, `--file <path>`, `--require-verified`, `--category`, `--scope global\|project`, `--strict`, `--project-root`, `--json`, `--format`. |
 | `epf spec verify <claim_id>` | Accept or reject a claim to resolve a conflict with full audit history. Options: `--accept`/`--reject` (default `--accept`), `--reject-id <id>` (repeatable), `--note`, `--scope global\|project`, `--project-root`, `--json`, `--format`. |
 | `epf spec conflicts [target]` | List active conflicted `SpecClaim` groups. Options: `--strict` (exit `3` if conflicts exist), `--project-root`, `--json`, `--format`. |
-
-> Note: `epf spec enrich --auto-enrich` (Tier-3 batch LLM/VLM enricher) is planned for **M7b** and is not included in `v0.1.0`.
+| `epf spec enrich <targets...>` | Opt-in Tier-3 batch LLM/VLM extraction routed through `SpecService` quote verification. Requires `--auto-enrich` or `--dry-run` (exits `2` otherwise). Options: `--attr`, `--provider` (`openrouter`, `gemini`, `anthropic`, `openai`, `local`), `--model`, `--endpoint`, `--max-cost-usd`, `--max-tokens`, `--input-cost-per-1m` / `--output-cost-per-1m` (required when `--model` overrides the provider default on non-`local` providers), `--allow-remote-nda` (required to send project/NDA items to non-loopback endpoints; exits `3` when blocked), `--scope`, `--project-root`, `--json`, `--format`. |
 
 ### `epf pinmap`
 
@@ -170,6 +186,17 @@ Deterministically verify a KiCad `.kicad_sym` or `epf.symbol.v1` JSON symbol aga
 | `epf bom risk` | Unified supply + engineering + silicon-truth + openness risk audit. Options: `--strict`, `--openness`, `--qty <csv>`, `--pcba none\|jlcpcb`, `--bom`, `--constraints`, `--project-root`, `--json`, `--format`. |
 | `epf bom lock` | Write a deterministic `bom.lock.json` snapshot (read-only on DBs). Options: `--out` (default `bom.lock.json`), `--qty <csv>`, `--pcba none\|jlcpcb`, `--openness`, `--bom`, `--constraints`, `--project-root`, `--json`, `--format`. |
 | `epf bom diff <old_lock> <new_lock>` | Diff two `bom.lock.json` snapshots. Options: `--fail-on-breaking` (exit `3`), `--json`, `--format`. |
+
+### `epf collateral` & `epf pack` (Layer D & Spec Packs)
+
+| Command | Arguments & Key Options |
+|---|---|
+| `epf collateral add <mpn>` | Record Layer-D design collateral (`errata`, `pcn`, `eol_notice`, `app_note`, `evm_bom`, `ref_schematic`). Required: `--type`, `--title`. Options: `-m`/`--manufacturer` (for unresolved bare MPNs), `--doc-code`, `--summary`, `--severity` (`info`, `warning`, `error`, `critical`), `--pin` (repeatable), `--package`, `--source-url`, `--file`, `--scope global\|project`, `--project-root`, `--json`, `--format`. |
+| `epf collateral list <mpn>` | List Layer-D design collateral for a canonical target (rejects unresolved bare MPNs with exit `2`). Options: `-m`/`--manufacturer`, `--package`, `--type`, `--scope`, `--project-root`, `--json`, `--format`. |
+| `epf collateral get <collateral_id>` | Fetch a single collateral record by ID. Options: `--scope`, `--project-root`, `--json`, `--format`. |
+| `epf pack export` | Export ToS-safe, NDA-safe durable engineering knowledge (`epf.spec_pack.v1`) to `.json` or `.tar.gz`. Required: `--out`. Options: `--pack-format json\|tar.gz`, `--mpn` (repeatable), `--openness-db`, `--project-root` (NDA ownership guard), `--json`, `--format`. |
+| `epf pack verify <pack_path>` | Verify integrity checksums, tar/decompression bounds, ToS hygiene (rejects `distributor_api` claims and commercial keys), and NDA safety. Options: `--json`, `--format`. |
+| `epf pack import <pack_path>` | Strictly verify and import a spec pack into the global KB atomically. Options: `--dry-run`, `--openness-db`, `--project-root`, `--json`, `--format`. |
 
 ### `epf mcp`
 

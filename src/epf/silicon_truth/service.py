@@ -117,6 +117,9 @@ def is_digest_project_only(
             ("pin_records", "source_doc_sha256"),
             ("power_sequencing", "source_doc_sha256"),
             ("parts", "primary_datasheet_sha256"),
+            ("behavioral_curves", "source_blob_sha256"),
+            ("simulation_models", "blob_sha256"),
+            ("design_collateral", "blob_sha256"),
         ):
             has_table = (
                 project_db.connection.execute(

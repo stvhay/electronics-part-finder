@@ -97,6 +97,43 @@ _PROTOCOL_PIN_HINTS: dict[str, tuple[str, ...]] = {
 _IO_DOMAIN_HINTS: tuple[str, ...] = ("VDDIO", "VIO", "IO", "DVDD", "I2C", "SPI", "UART")
 
 
+def _normalize_line_identity(mpn: str, manufacturer: str | None) -> tuple[str, str | None]:
+    """Parse and validate canonical ``<manufacturer>:<mpn>`` prefixes on BOM lines."""
+    raw_mpn = mpn.strip()
+    mfg_disp = (manufacturer or "").strip()
+
+    if ":" not in raw_mpn:
+        return raw_mpn, (mfg_disp or None)
+
+    prefix, suffix = raw_mpn.split(":", 1)
+    prefix_clean = prefix.strip()
+    suffix_clean = suffix.strip()
+    if not prefix_clean or not suffix_clean or not normalize_mpn(suffix_clean):
+        raise ValueError(
+            f"Malformed canonical part key {raw_mpn!r}; expected '<manufacturer>:<mpn>'."
+        )
+
+    prefix_norm = canonicalize_manufacturer(prefix_clean)
+    if prefix_norm == "unknown":
+        raise ValueError(
+            f"Invalid manufacturer prefix in canonical key {raw_mpn!r}; "
+            "provide a concrete manufacturer name."
+        )
+
+    if mfg_disp:
+        mfg_norm = canonicalize_manufacturer(mfg_disp)
+        if mfg_norm != "unknown" and mfg_norm != prefix_norm:
+            raise ValueError(
+                f"Conflicting manufacturer for BOM line {raw_mpn!r}: "
+                f"key prefix specifies {prefix_norm!r} but manufacturer is {mfg_norm!r}."
+            )
+        resolved_mfg = mfg_disp if mfg_norm != "unknown" else prefix_clean
+    else:
+        resolved_mfg = prefix_clean
+
+    return suffix_clean, resolved_mfg
+
+
 def _resolve_line_artifacts(
     line: BomLine,
     *,
@@ -105,10 +142,11 @@ def _resolve_line_artifacts(
     jlcpcb_catalog: JlcpcbCatalog | None = None,
 ) -> tuple[CanonicalPart, list[DistributorOffer], list[SpecClaim], bool]:
     """Resolve part, offers, and active claims strictly isolated by line scope."""
+    resolved_mpn, resolved_mfg = _normalize_line_identity(line.mpn, line.manufacturer)
     is_project = line.scope == Scope.PROJECT
     primary, offers, claims = collect_part_artifacts_readonly(
-        line.mpn,
-        manufacturer=line.manufacturer,
+        resolved_mpn,
+        manufacturer=resolved_mfg,
         global_db=None if is_project else global_db,
         project_db=project_db if is_project else None,
         jlcpcb_catalog=None if is_project else jlcpcb_catalog,
@@ -117,14 +155,14 @@ def _resolve_line_artifacts(
     found_in_store = primary is not None
 
     if primary is None:
-        mfg_disp = (line.manufacturer or "").strip()
+        mfg_disp = resolved_mfg or ""
         mfg_norm = canonicalize_manufacturer(mfg_disp) if mfg_disp else "unknown"
-        mpn_norm = normalize_mpn(line.mpn)
+        mpn_norm = normalize_mpn(resolved_mpn)
         primary = CanonicalPart(
             manufacturer_norm=mfg_norm,
             manufacturer_display=mfg_disp or "unknown",
             mpn_norm=mpn_norm,
-            mpn_display=line.mpn.strip(),
+            mpn_display=resolved_mpn,
             base_electrical_key=derive_base_electrical_key(mfg_norm, mpn_norm, line.category),
             category=line.category,
             package_code=line.package_code,
@@ -1341,6 +1379,50 @@ def audit_bom(
                         refdes=list(line.refdes),
                         mpn=line.mpn,
                         details={"missing_pinmap": True},
+                    )
+                )
+
+            # Layer-D design_collateral errata (strict scope isolation; works without PinMap).
+            # Lazy import breaks the collateral -> bom.models -> bom.__init__ -> bom.audit cycle.
+            from epf.silicon_truth.collateral import (
+                CollateralSeverity,
+                load_unacknowledged_errata,
+            )
+
+            collateral_errata = load_unacknowledged_errata(
+                part.base_electrical_key,
+                package_code=line.package_code or part.package_code,
+                acknowledged=line.acknowledged_errata,
+                global_db=line_gdb,
+                project_db=line_pdb,
+                scope=line.scope,
+            )
+            for err in collateral_errata:
+                err_sev = (
+                    RiskSeverity.ERROR
+                    if err.severity in (CollateralSeverity.ERROR, CollateralSeverity.CRITICAL)
+                    else RiskSeverity.WARNING
+                )
+                label = f"{err.doc_code}: {err.title}" if err.doc_code else err.title
+                line_flags.append(
+                    RiskFlag(
+                        code=RiskFlagCode.ERRATA_UNACKNOWLEDGED,
+                        domain=RiskDomain.SILICON_TRUTH,
+                        severity=err_sev,
+                        message=(
+                            f"Line {line.line_id} ({line.mpn}) has unacknowledged erratum "
+                            f"{label!r}."
+                        ),
+                        line_id=line.line_id,
+                        refdes=list(line.refdes),
+                        mpn=line.mpn,
+                        details={
+                            "collateral_id": err.collateral_id,
+                            "doc_code": err.doc_code,
+                            "title": err.title,
+                            "affected_pins": list(err.affected_pins),
+                            "source": "design_collateral",
+                        },
                     )
                 )
 

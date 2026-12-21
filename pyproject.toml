@@ -50,6 +50,11 @@ Documentation = "https://github.com/stvhay/electronics-part-finder/tree/main/doc
 Issues = "https://github.com/stvhay/electronics-part-finder/issues"
 Changelog = "https://github.com/stvhay/electronics-part-finder/blob/main/CHANGELOG.md"
 
+[project.optional-dependencies]
+docling = [
+    "docling>=2.0",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.3",
@@ -105,5 +110,7 @@ module = [
     "pdfplumber.*",
     "ecdtools",
     "ecdtools.*",
+    "docling",
+    "docling.*",
 ]
 ignore_missing_imports = true
