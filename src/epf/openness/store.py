@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import orjson
 
-from epf.core.db import resolve_epf_home
+from epf.core.config import resolve_effective_epf_home
+from epf.core.db import open_readonly_sqlite_connection
 from epf.core.models import OpennessClass, utc_now
 from epf.openness.models import (
     BusOrMatchType,
@@ -196,8 +197,8 @@ CREATE TABLE IF NOT EXISTS openness_overrides (
 
 
 def resolve_openness_db_path(environ: Mapping[str, str] | None = None) -> Path:
-    """Return default path to ``openness/upstream.sqlite`` under ``EPF_HOME``."""
-    return resolve_epf_home(environ) / "openness" / "upstream.sqlite"
+    """Return default path to ``openness/upstream.sqlite`` under effective ``epf_home``."""
+    return resolve_effective_epf_home(environ) / "openness" / "upstream.sqlite"
 
 
 def normalize_identifier(identifier: str) -> str:
@@ -224,15 +225,9 @@ class OpennessStore:
     def __init__(self, path: Path | None = None, *, read_only: bool = False) -> None:
         self.path = resolve_openness_db_path() if path is None else path
         self._read_only = read_only
+        self._ro_tmpdir: tempfile.TemporaryDirectory[str] | None = None
         if read_only:
-            resolved = self.path.resolve()
-            has_wal_sidecar = Path(f"{resolved}-wal").exists() or Path(f"{resolved}-shm").exists()
-            query = "mode=ro" if has_wal_sidecar else "mode=ro&immutable=1"
-            uri = f"file:{quote(str(resolved))}?{query}"
-            self._conn = sqlite3.connect(uri, uri=True, isolation_level=None)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA query_only = ON;")
-            self._conn.execute("PRAGMA busy_timeout = 5000;")
+            self._conn, self._ro_tmpdir = open_readonly_sqlite_connection(self.path)
         else:
             if str(self.path) != ":memory:":
                 self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -250,7 +245,12 @@ class OpennessStore:
         self.close()
 
     def close(self) -> None:
-        self._conn.close()
+        try:
+            self._conn.close()
+        finally:
+            if self._ro_tmpdir is not None:
+                self._ro_tmpdir.cleanup()
+                self._ro_tmpdir = None
 
     @contextmanager
     def _write_tx(self) -> Iterator[None]:

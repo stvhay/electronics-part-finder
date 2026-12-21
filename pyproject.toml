@@ -14,6 +14,7 @@ dependencies = [
     "pdfplumber>=0.11",
     "ecdtools>=0.7.0",
     "pyyaml>=6.0",
+    "mcp>=2.0",
 ]
 
 [dependency-groups]

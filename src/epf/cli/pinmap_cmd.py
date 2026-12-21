@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
 import sqlite3
 import sys
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
@@ -23,12 +27,13 @@ from epf.core.db import (
     resolve_project_db_path,
 )
 from epf.core.models import EnvelopeMeta, ExitCode, Scope, SourceTier, VerificationStatus
-from epf.silicon_truth.parsers.bsdl import BsdlParseError, parse_bsdl_file
-from epf.silicon_truth.parsers.ibis import IbisParseError, parse_ibis_file
+from epf.silicon_truth.parsers.bsdl import BsdlParseError, parse_bsdl_text
+from epf.silicon_truth.parsers.ibis import IbisParseError, parse_ibis_text
 from epf.silicon_truth.parsers.pinmux import (
     PinmuxParseError,
-    parse_pinmux_csv_file,
-    parse_pinmux_xml_file,
+    parse_pinmux_csv_text,
+    parse_pinmux_xml_text,
+    prepare_pinmux_csv,
 )
 from epf.silicon_truth.pinmap_models import (
     DefectSeverity,
@@ -44,6 +49,13 @@ from epf.silicon_truth.pinmap_store import (
     sanitize_pinmap_put,
     upsert_pinmap,
     verify_pinmap,
+)
+from epf.silicon_truth.service import (
+    assert_global_object_non_nda,
+    assert_global_pinmap_non_nda,
+    assert_global_text_non_nda,
+    is_digest_project_only,
+    resolve_pinmap_put_scope,
 )
 from epf.silicon_truth.verify_symbol import (
     SymbolLoadError,
@@ -238,9 +250,12 @@ def pinmap_import(
         typer.Option("--file", "-f", help="Path to BSDL, IBIS, or vendor pinmux file."),
     ],
     scope: Annotated[
-        str,
-        typer.Option("--scope", help="Storage scope: global or project (NDA overlay)."),
-    ] = "global",
+        str | None,
+        typer.Option(
+            "--scope",
+            help="Optional storage scope: global or project (auto-detected if omitted).",
+        ),
+    ] = None,
     project_root: Annotated[
         Path | None,
         typer.Option(
@@ -275,8 +290,7 @@ def pinmap_import(
     json_out = _resolve_json_output(
         json_flag=json_flag, fmt=output_format, started=started, title=title
     )
-    resolved_scope = _parse_scope(scope, started=started, json_out=json_out, title=title)
-    assert resolved_scope is not None
+    explicit_scope = _parse_scope(scope, started=started, json_out=json_out, title=title)
 
     fmt_norm = source_format.strip().lower()
     if fmt_norm not in ("bsdl", "ibis", "pinmux_csv", "pinmux_xml"):
@@ -311,15 +325,191 @@ def pinmap_import(
     global_db_path, global_blobs_dir, project_db_path, project_blobs_dir = _resolve_storage_paths(
         project_root=project_root, started=started, json_out=json_out, title=title
     )
+    try:
+        resolved_scope = resolve_pinmap_put_scope(
+            mpn,
+            package,
+            {},
+            explicit_scope=explicit_scope,
+            project_db_path=project_db_path,
+            project_blobs_dir=project_blobs_dir,
+            global_blobs_dir=global_blobs_dir,
+        )
+        resolved_file = file_path.expanduser().resolve()
+        if resolved_scope == Scope.GLOBAL:
+            proj_dir_resolved = project_db_path.parent.resolve()
+            proj_blobs_resolved = project_blobs_dir.resolve()
+            if (
+                ".epf" in resolved_file.parts
+                or resolved_file.is_relative_to(proj_dir_resolved)
+                or resolved_file.is_relative_to(proj_blobs_resolved)
+            ):
+                raise ValueError(
+                    "Refusing to copy project-local NDA file into global storage; "
+                    "use --scope project or 'epf part promote --confirm-public'."
+                )
+        # Read a single immutable snapshot so validation, parsing, and persistence
+        # always operate on identical bytes (no TOCTOU window).
+        raw_bytes = resolved_file.read_bytes()
+        source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        if resolved_scope == Scope.GLOBAL:
+            ro_proj: Database | None = None
+            try:
+                if project_db_path.is_file():
+                    ro_proj = Database(project_db_path, read_only=True)
+                if is_digest_project_only(
+                    source_sha256,
+                    project_db=ro_proj,
+                    project_blobs=BlobStore(project_blobs_dir)
+                    if project_blobs_dir.is_dir()
+                    else None,
+                    global_blobs=BlobStore(global_blobs_dir) if global_blobs_dir.is_dir() else None,
+                ):
+                    raise ValueError(
+                        "Refusing to copy project-local NDA file into global storage; "
+                        "use --scope project or 'epf part promote --confirm-public'."
+                    )
+            finally:
+                if ro_proj is not None:
+                    ro_proj.close()
+            if fmt_norm == "pinmux_csv":
+                comment_lines, data_lines, delimiter = prepare_pinmux_csv(raw_text)
+                try:
+                    csv_rows = list(
+                        csv.reader(io.StringIO("\n".join(data_lines)), delimiter=delimiter)
+                    )
+                except csv.Error as exc:
+                    raise ValueError(f"Malformed CSV input: {exc}") from exc
+                assert_global_object_non_nda(
+                    [comment_lines, csv_rows],
+                    label="PinMap CSV cell",
+                    project_db_path=project_db_path,
+                    project_blobs_dir=project_blobs_dir,
+                    global_blobs_dir=global_blobs_dir,
+                )
+            elif fmt_norm == "pinmux_xml":
+                # Scan full raw XML (covers PIs, DOCTYPE, comments, CDATA) plus parsed tokens.
+                assert_global_text_non_nda(
+                    raw_text,
+                    label="PinMap XML source",
+                    project_db_path=project_db_path,
+                    project_blobs_dir=project_blobs_dir,
+                    global_blobs_dir=global_blobs_dir,
+                )
+                try:
+                    xml_root = ET.fromstring(raw_text)
+                except ET.ParseError:
+                    xml_root = None
+                if xml_root is not None:
+                    xml_tokens: list[str] = []
+                    for elem in xml_root.iter():
+                        if elem.text:
+                            xml_tokens.append(elem.text)
+                        if elem.tail:
+                            xml_tokens.append(elem.tail)
+                        for attr_k, attr_v in elem.attrib.items():
+                            xml_tokens.append(attr_k)
+                            xml_tokens.append(attr_v)
+                    assert_global_object_non_nda(
+                        xml_tokens,
+                        label="PinMap XML node",
+                        project_db_path=project_db_path,
+                        project_blobs_dir=project_blobs_dir,
+                        global_blobs_dir=global_blobs_dir,
+                    )
+            else:
+                assert_global_text_non_nda(
+                    raw_text,
+                    label="PinMap import source",
+                    project_db_path=project_db_path,
+                    project_blobs_dir=project_blobs_dir,
+                    global_blobs_dir=global_blobs_dir,
+                )
+    except (PinmuxParseError, ValueError, sqlite3.DatabaseError, OSError) as exc:
+        code = (
+            ExitCode.CONFIG_ERROR
+            if isinstance(exc, (sqlite3.DatabaseError, OSError))
+            else ExitCode.USAGE_ERROR
+        )
+        emit_envelope(
+            {"error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+            exit_code=code,
+        )
+        return
+
     target_db_path = project_db_path if resolved_scope == Scope.PROJECT else global_db_path
     target_blobs_dir = project_blobs_dir if resolved_scope == Scope.PROJECT else global_blobs_dir
 
     try:
+        # Resolve key and optional merge base read-only, then parse and validate
+        # completely from the immutable snapshot BEFORE persisting anything.
+        key = mpn.strip()
+        existing: PinMap | None = None
+        if target_db_path.is_file():
+            with Database(target_db_path, read_only=True) as ro_target:
+                key = resolve_base_electrical_key(ro_target, mpn)
+                if merge:
+                    existing = get_pinmap(ro_target, key, package, scope=resolved_scope)
+
+        if fmt_norm == "bsdl":
+            parsed = parse_bsdl_text(
+                raw_text,
+                base_electrical_key=key,
+                package_code=package,
+                source_doc_sha256=source_sha256,
+                scope=resolved_scope,
+                pin_map_name=pin_map_name,
+            )
+        elif fmt_norm == "ibis":
+            parsed = parse_ibis_text(
+                raw_text,
+                base_electrical_key=key,
+                package_code=package,
+                component_name=component,
+                source_doc_sha256=source_sha256,
+                scope=resolved_scope,
+            )
+        elif fmt_norm == "pinmux_xml":
+            parsed = parse_pinmux_xml_text(
+                raw_text,
+                base_electrical_key=key,
+                package_code=package,
+                source_doc_sha256=source_sha256,
+                scope=resolved_scope,
+            )
+        else:
+            parsed = parse_pinmux_csv_text(
+                raw_text,
+                base_electrical_key=key,
+                package_code=package,
+                source_doc_sha256=source_sha256,
+                scope=resolved_scope,
+            )
+
+        to_store = parsed
+        merged_flag = False
+        if merge and existing is not None:
+            to_store = merge_pinmap_overlay(existing, parsed)
+            merged_flag = True
+
+        if resolved_scope == Scope.GLOBAL:
+            assert_global_pinmap_non_nda(
+                to_store,
+                project_db_path=project_db_path,
+                project_blobs_dir=project_blobs_dir,
+                global_blobs_dir=global_blobs_dir,
+            )
+
         with Database(target_db_path) as db:
             db.migrate()
-            key = resolve_base_electrical_key(db, mpn)
             blobs = BlobStore(target_blobs_dir)
-            blob_rec = blobs.put_file(file_path)
+            blob_rec = blobs.put_bytes(raw_bytes)
             db.register_blob(
                 sha256=blob_rec.sha256,
                 size_bytes=blob_rec.size_bytes,
@@ -327,46 +517,6 @@ def pinmap_import(
                 media_type=f"application/x-epf-{fmt_norm}",
                 scope=resolved_scope,
             )
-
-            if fmt_norm == "bsdl":
-                parsed = parse_bsdl_file(
-                    file_path,
-                    base_electrical_key=key,
-                    package_code=package,
-                    scope=resolved_scope,
-                    pin_map_name=pin_map_name,
-                )
-            elif fmt_norm == "ibis":
-                parsed = parse_ibis_file(
-                    file_path,
-                    base_electrical_key=key,
-                    package_code=package,
-                    component_name=component,
-                    scope=resolved_scope,
-                )
-            elif fmt_norm == "pinmux_xml":
-                parsed = parse_pinmux_xml_file(
-                    file_path,
-                    base_electrical_key=key,
-                    package_code=package,
-                    scope=resolved_scope,
-                )
-            else:
-                parsed = parse_pinmux_csv_file(
-                    file_path,
-                    base_electrical_key=key,
-                    package_code=package,
-                    scope=resolved_scope,
-                )
-
-            to_store = parsed
-            merged_flag = False
-            if merge:
-                existing = get_pinmap(db, key, package, scope=resolved_scope)
-                if existing is not None:
-                    to_store = merge_pinmap_overlay(existing, parsed)
-                    merged_flag = True
-
             stored = upsert_pinmap(db, to_store)
     except (BsdlParseError, IbisParseError, PinmuxParseError, ValidationError, ValueError) as exc:
         emit_envelope(
@@ -502,9 +652,12 @@ def pinmap_put(
         ),
     ],
     scope: Annotated[
-        str,
-        typer.Option("--scope", help="Storage scope: global or project (NDA overlay)."),
-    ] = "global",
+        str | None,
+        typer.Option(
+            "--scope",
+            help="Optional storage scope: global or project (auto-detected if omitted).",
+        ),
+    ] = None,
     project_root: Annotated[
         Path | None,
         typer.Option(
@@ -530,7 +683,6 @@ def pinmap_put(
     title = "epf pinmap put"
     json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
     resolved_scope = _parse_scope(scope, started=started, json_out=json_out, title=title)
-    assert resolved_scope is not None
 
     if not file_path.is_file():
         msg = f"JSON payload file does not exist: {file_path}"
@@ -564,6 +716,33 @@ def pinmap_put(
     global_db_path, global_blobs_dir, project_db_path, project_blobs_dir = _resolve_storage_paths(
         project_root=project_root, started=started, json_out=json_out, title=title
     )
+    try:
+        resolved_scope = resolve_pinmap_put_scope(
+            mpn,
+            package,
+            raw_payload,
+            explicit_scope=resolved_scope,
+            project_db_path=project_db_path,
+            project_blobs_dir=project_blobs_dir,
+            global_blobs_dir=global_blobs_dir,
+        )
+    except (ValueError, sqlite3.DatabaseError) as exc:
+        code = (
+            ExitCode.CONFIG_ERROR
+            if isinstance(exc, sqlite3.DatabaseError)
+            else ExitCode.USAGE_ERROR
+        )
+        emit_envelope(
+            {"error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+            exit_code=code,
+        )
+        return
+
     target_db_path = project_db_path if resolved_scope == Scope.PROJECT else global_db_path
     target_blobs_dir = project_blobs_dir if resolved_scope == Scope.PROJECT else global_blobs_dir
 
@@ -613,6 +792,13 @@ def pinmap_put(
                     to_store = merge_pinmap_overlay(existing, sanitized)
                     merged_flag = True
 
+            if resolved_scope == Scope.GLOBAL:
+                assert_global_pinmap_non_nda(
+                    to_store,
+                    project_db_path=project_db_path,
+                    project_blobs_dir=project_blobs_dir,
+                    global_blobs_dir=global_blobs_dir,
+                )
             stored = upsert_pinmap(db, to_store)
     except (ValidationError, ValueError) as exc:
         emit_envelope(

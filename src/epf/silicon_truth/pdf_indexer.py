@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import httpx
 import orjson
@@ -213,6 +214,7 @@ def fetch_datasheet(
     *,
     db: Database | None = None,
     scope: Scope = Scope.GLOBAL,
+    pre_store_validator: Callable[[str], None] | None = None,
 ) -> tuple[str, int, str]:
     """Fetch an HTTP(S) or local PDF into ``blobs``, returning ``(sha256, size, rel_path)``."""
     raw_str = str(url_or_path).strip()
@@ -243,13 +245,15 @@ def fetch_datasheet(
                 http_client.close()
 
         _assert_pdf_header(data, raw_str)
+        if pre_store_validator is not None:
+            pre_store_validator(hashlib.sha256(data).hexdigest())
         record = blobs.put_bytes(data)
         source_url: str | None = raw_str
     else:
         if isinstance(url_or_path, Path):
             local_path = url_or_path.expanduser()
         elif raw_str.lower().startswith("file://"):
-            local_path = Path(urlparse(raw_str).path).expanduser()
+            local_path = Path(unquote(urlparse(raw_str).path)).expanduser()
         else:
             local_path = Path(raw_str).expanduser()
 
@@ -258,6 +262,12 @@ def fetch_datasheet(
         with local_path.open("rb") as handle:
             head = handle.read(1024)
         _assert_pdf_header(head, str(local_path))
+        if pre_store_validator is not None:
+            hasher = hashlib.sha256()
+            with local_path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(65536), b""):
+                    hasher.update(chunk)
+            pre_store_validator(hasher.hexdigest())
         record = blobs.put_file(local_path)
         source_url = None
 
@@ -662,7 +672,12 @@ def extract_page_tables(
         (digest,),
     ).fetchone()
     if doc_row is None:
-        indexed = index_datasheet(db, blobs, digest)
+        inferred_scope = (
+            Scope.PROJECT
+            if (db.path.parent.name == ".epf" and db.path.name == "local.sqlite")
+            else Scope.GLOBAL
+        )
+        indexed = index_datasheet(db, blobs, digest, scope=inferred_scope)
         page_count = indexed.page_count
     else:
         page_count = int(doc_row["page_count"])
@@ -776,6 +791,7 @@ def slice_datasheet(
     include_tables: bool = True,
     render_png: bool = True,
     max_pages: int = DEFAULT_MAX_SLICE_PAGES,
+    scope: Scope | None = None,
 ) -> DatasheetSlice:
     """Slice text, extracted tables, and high-DPI PNG renders for targeted datasheet pages."""
     if dpi < 72 or dpi > 600:
@@ -796,7 +812,16 @@ def slice_datasheet(
         (digest,),
     ).fetchone()
     if doc_row is None:
-        indexed = index_datasheet(db, blobs, digest)
+        inferred_scope = (
+            scope
+            if scope is not None
+            else (
+                Scope.PROJECT
+                if (db.path.parent.name == ".epf" and db.path.name == "local.sqlite")
+                else Scope.GLOBAL
+            )
+        )
+        indexed = index_datasheet(db, blobs, digest, scope=inferred_scope)
         page_count = indexed.page_count
         doc_scope = indexed.scope
         toc = indexed.toc

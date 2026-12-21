@@ -351,16 +351,8 @@ def _resolve_csv_headers(
     return col_map, mux_cols
 
 
-def parse_pinmux_csv_text(
-    text: str,
-    *,
-    base_electrical_key: str,
-    package_code: str,
-    source_doc_sha256: str | None = None,
-    scope: Scope = Scope.GLOBAL,
-) -> PinMap:
-    """Parse vendor pinmux CSV (TI SysConfig / Espressif / generic CSV) into a ``PinMap``."""
-    # Strip leading blank and '#'-comment lines while capturing optional metadata comments.
+def prepare_pinmux_csv(text: str) -> tuple[list[str], list[str], str]:
+    """Strip leading blank/comment lines and detect delimiter (',', ';', or '\\t')."""
     comment_lines: list[str] = []
     data_lines: list[str] = []
     header_seen = False
@@ -383,6 +375,20 @@ def parse_pinmux_csv_text(
         delimiter = dialect.delimiter
     except csv.Error:
         delimiter = ","
+
+    return (comment_lines, data_lines, delimiter)
+
+
+def parse_pinmux_csv_text(
+    text: str,
+    *,
+    base_electrical_key: str,
+    package_code: str,
+    source_doc_sha256: str | None = None,
+    scope: Scope = Scope.GLOBAL,
+) -> PinMap:
+    """Parse vendor pinmux CSV (TI SysConfig / Espressif / generic CSV) into a ``PinMap``."""
+    comment_lines, data_lines, delimiter = prepare_pinmux_csv(text)
 
     reader = csv.DictReader(io.StringIO("\n".join(data_lines)), delimiter=delimiter)
     if not reader.fieldnames:

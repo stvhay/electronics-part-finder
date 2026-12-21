@@ -104,6 +104,20 @@ def resolve_config_path(environ: Mapping[str, str] | None = None) -> Path:
     return Path.home() / ".config" / "epf" / "config.toml"
 
 
+def resolve_effective_epf_home(environ: Mapping[str, str] | None = None) -> Path:
+    """Resolve effective ``epf_home`` honoring ``EPF_HOME``, TOML config, and XDG defaults."""
+    env = os.environ if environ is None else environ
+    if env.get("EPF_HOME"):
+        return expand_user_path(env["EPF_HOME"])
+    if environ is None or env.get("EPF_CONFIG") or env.get("XDG_CONFIG_HOME"):
+        cfg = load_config(environ=env)
+        if cfg.epf_home is not None:
+            return expand_user_path(cfg.epf_home)
+    if env.get("XDG_DATA_HOME"):
+        return expand_user_path(env["XDG_DATA_HOME"]) / "epf"
+    return Path.home() / ".local" / "share" / "epf"
+
+
 def _parse_int_env(name: str, raw: str) -> int:
     try:
         return int(raw.strip())

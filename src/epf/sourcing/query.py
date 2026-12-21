@@ -802,6 +802,127 @@ def _load_active_claims(db: Database, part: CanonicalPart) -> list[SpecClaim]:
     return [db._row_to_claim(r) for r in rows]
 
 
+WARN_NDA_OUTBOUND_SUPPRESSED = (
+    "NDA_OUTBOUND_SUPPRESSED: query matches a project-scoped part; "
+    "external distributor lookup suppressed."
+)
+
+
+def _identifier_in_query(
+    ident: str,
+    *,
+    q_raw: str,
+    q_lower: str,
+    q_norm: str,
+    q_compact: str,
+) -> bool:
+    """Return True if ``ident`` matches ``q_raw`` as an exact or boundary-delimited identifier."""
+    raw_id = ident.strip()
+    if not raw_id:
+        return False
+    id_lower = raw_id.lower()
+    id_norm = normalize_mpn(raw_id)
+    if id_norm and q_norm and id_norm == q_norm:
+        return True
+    if id_lower == q_raw.strip(" \"'`()[]{}<>,;").lower():
+        return True
+    if len(raw_id) >= 2 and re.search(
+        rf"(?<![A-Za-z0-9]){re.escape(raw_id)}(?![A-Za-z0-9])",
+        q_raw,
+        re.IGNORECASE,
+    ):
+        return True
+    if (
+        len(id_norm) >= 2
+        and id_norm != raw_id.upper()
+        and re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(id_norm)}(?![A-Za-z0-9])",
+            q_raw,
+            re.IGNORECASE,
+        )
+    ):
+        return True
+    return (
+        (len(id_lower) >= 4 and id_lower in q_lower)
+        or (len(id_norm) >= 4 and id_norm in q_compact)
+        or (len(q_norm) >= 5 and bool(id_norm) and q_norm in id_norm)
+    )
+
+
+def query_matches_project_part(project_db: Database | None, query: str) -> bool:
+    """Return True if ``query`` matches any project-scoped/NDA part or offer SKU."""
+    if project_db is None or not query.strip():
+        return False
+    has_parts = (
+        project_db.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='parts'"
+        ).fetchone()
+        is not None
+    )
+    if not has_parts:
+        return False
+
+    q_raw = query.strip()
+    q_unquoted = q_raw.strip(" \"'`()[]{}<>,;")
+    q_lower = q_raw.lower()
+    q_norm = normalize_mpn(q_unquoted)
+    q_compact = re.sub(r"[^A-Za-z0-9._-]+", "", q_raw).upper()
+
+    rows = project_db.connection.execute(
+        """
+        SELECT part_id, mpn_norm, mpn_display, base_electrical_key
+        FROM parts
+        WHERE scope = 'project' OR is_custom_nda = 1
+        """
+    ).fetchall()
+    if not rows:
+        return False
+
+    proj_part_ids: set[str] = set()
+    for row in rows:
+        r_id = str(row["part_id"]).strip()
+        proj_part_ids.add(r_id)
+        for ident in (
+            r_id,
+            str(row["mpn_norm"]),
+            str(row["mpn_display"]),
+            str(row["base_electrical_key"]),
+        ):
+            if _identifier_in_query(
+                ident,
+                q_raw=q_raw,
+                q_lower=q_lower,
+                q_norm=q_norm,
+                q_compact=q_compact,
+            ):
+                return True
+
+    has_offers = (
+        project_db.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='distributor_offers'"
+        ).fetchone()
+        is not None
+    )
+    if has_offers and proj_part_ids:
+        sku_rows = project_db.connection.execute(
+            "SELECT part_id, distributor_sku FROM distributor_offers"
+        ).fetchall()
+        for sr in sku_rows:
+            if str(sr["part_id"]) not in proj_part_ids:
+                continue
+            sku_raw = str(sr["distributor_sku"] or "").strip()
+            if sku_raw and _identifier_in_query(
+                sku_raw,
+                q_raw=q_raw,
+                q_lower=q_lower,
+                q_norm=q_norm,
+                q_compact=q_compact,
+            ):
+                return True
+
+    return False
+
+
 def _load_local_candidates(
     global_db: Database,
     *,
@@ -1076,7 +1197,12 @@ def search_parts(
             record_aliases=record_aliases,
         )
 
-    need_live_tier = src in ("digikey", "mouser") or (src == "auto" and len(collected) == 0)
+    project_owned_query = query_matches_project_part(project_db, query)
+    if project_owned_query:
+        need_live_tier = False
+        warnings.append(WARN_NDA_OUTBOUND_SUPPRESSED)
+    else:
+        need_live_tier = src in ("digikey", "mouser") or (src == "auto" and len(collected) == 0)
     factory_created: list[ProviderAdapter] = []
     try:
         if need_live_tier and not ordered_live and provider_factory is not None:
@@ -1380,7 +1506,13 @@ def get_part_with_fallback(
         stale = stale or jlc_stale
         collected.extend(jlc_hits)
 
-    need_live_tier = src in ("digikey", "mouser") or (src == "auto" and not collected)
+    project_owned_query = query_matches_project_part(project_db, mpn_or_sku)
+    if project_owned_query:
+        need_live_tier = False
+        if src in ("digikey", "mouser"):
+            warnings.append(WARN_NDA_OUTBOUND_SUPPRESSED)
+    else:
+        need_live_tier = src in ("digikey", "mouser") or (src == "auto" and not collected)
     factory_created: list[ProviderAdapter] = []
     try:
         if need_live_tier and not ordered_live and provider_factory is not None:

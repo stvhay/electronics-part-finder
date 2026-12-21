@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sqlite3
+import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -19,7 +20,7 @@ import httpx
 import orjson
 from pydantic import Field
 
-from epf.core.db import resolve_catalogs_dir
+from epf.core.db import open_readonly_sqlite_connection, resolve_catalogs_dir
 from epf.core.models import (
     CanonicalPart,
     DistributorOffer,
@@ -2242,6 +2243,7 @@ class JlcpcbCatalog:
             catalog_path if catalog_path is not None else resolve_jlcpcb_catalog_path()
         )
         self._conn: sqlite3.Connection | None = None
+        self._ro_tmpdir: tempfile.TemporaryDirectory[str] | None = None
 
     def _open_readonly(self) -> sqlite3.Connection:
         if self._conn is not None:
@@ -2251,19 +2253,22 @@ class JlcpcbCatalog:
                 f"Offline JLCPCB catalog not found at {self.catalog_path}; "
                 "run `epf catalog sync --provider jlcpcb`."
             )
-        uri = _readonly_sqlite_uri(self.catalog_path)
-        conn = sqlite3.connect(uri, uri=True)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON;")
+        conn, tmpdir = open_readonly_sqlite_connection(self.catalog_path)
         conn.execute("PRAGMA mmap_size = 536870912;")
         conn.execute("PRAGMA cache_size = -65536;")
         self._conn = conn
+        self._ro_tmpdir = tmpdir
         return conn
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        try:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+        finally:
+            if self._ro_tmpdir is not None:
+                self._ro_tmpdir.cleanup()
+                self._ro_tmpdir = None
 
     def __enter__(self) -> JlcpcbCatalog:
         return self
