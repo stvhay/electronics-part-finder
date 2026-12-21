@@ -40,11 +40,21 @@ _logger = logging.getLogger(__name__)
 _PDF_MAGIC = b"%PDF-"
 _PAGE_RANGE_RE = re.compile(r"^(\d+)(?:\s*-\s*(\d+))?$")
 _SANITIZE_FILE_URI_RE = re.compile(r"file://[^\s'\"<>)\]]+", re.IGNORECASE)
-_SANITIZE_WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s'\"<>)\]]+")
-_SANITIZE_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])~/[^\s'\"<>)\]]*")
-_SANITIZE_UNIX_ABS_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._@+-]+/)*[A-Za-z0-9._@+-]+"
+_SANITIZE_UNC_PATH_RE = re.compile(r"\\\\[^\s'\"<>)\]]+")
+_SANITIZE_QUOTED_WIN_PATH_RE = re.compile(r"(['\"])[A-Za-z]:[\\/][^'\"]+\1")
+_SANITIZE_SPACED_WIN_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Temp|Program Files|ProgramData|Windows)[\\/]"
+    r"[^\r\n'\"<>)\]]*?\.[A-Za-z0-9]{1,8}(?=[\s'\"<>)\]]|$)",
+    re.IGNORECASE,
 )
+_SANITIZE_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'\"<>)\]]+")
+_SANITIZE_QUOTED_POSIX_PATH_RE = re.compile(r"(['\"])/(?:[^'\"/\n]+/)*[^'\"/\n]+\1")
+_SANITIZE_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])~/[^\s'\"<>)\]]*")
+_SANITIZE_SPACED_HOME_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/])/(?:Users|home|tmp|var|private|opt|root)/"
+    r"[^\r\n'\"<>)\]]*?\.[A-Za-z0-9]{1,8}(?=[\s'\"<>)\]]|$)"
+)
+_SANITIZE_UNIX_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/])/(?:[^\s/'\"<>)\]]+/)*[^\s/'\"<>)\]]+")
 DEFAULT_MAX_PAGE_SPEC_PAGES = 50
 DEFAULT_MAX_SLICE_PAGES = 20
 
@@ -56,8 +66,15 @@ def _sanitize_docling_error(exc: Exception, *, max_len: int = 160) -> str:
     if not raw:
         return exc_name
     cleaned = _SANITIZE_FILE_URI_RE.sub("<path>", raw)
+    cleaned = _SANITIZE_UNC_PATH_RE.sub("<path>", cleaned)
+    cleaned = _SANITIZE_QUOTED_WIN_PATH_RE.sub(lambda m: f"{m.group(1)}<path>{m.group(1)}", cleaned)
+    cleaned = _SANITIZE_SPACED_WIN_PATH_RE.sub("<path>", cleaned)
     cleaned = _SANITIZE_WIN_PATH_RE.sub("<path>", cleaned)
+    cleaned = _SANITIZE_QUOTED_POSIX_PATH_RE.sub(
+        lambda m: f"{m.group(1)}<path>{m.group(1)}", cleaned
+    )
     cleaned = _SANITIZE_TILDE_PATH_RE.sub("<path>", cleaned)
+    cleaned = _SANITIZE_SPACED_HOME_PATH_RE.sub("<path>", cleaned)
     cleaned = _SANITIZE_UNIX_ABS_PATH_RE.sub("<path>", cleaned)
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 3].rstrip() + "..."

@@ -545,3 +545,97 @@ def test_fu021_candidate_summary_curve_fields_and_compare_service(
     # Project overlay curve shadows the failing global curve
     assert by_mpn["MLCC_FAIL"]["verdict"] == "PASS"
     assert by_mpn["MLCC_FAIL"]["constraints"][0]["curve_id"] == c_proj.curve_id
+
+
+def test_fu028_safe_close_preserves_original_exception_and_closes_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from epf.core.config import EpfConfig
+    from epf.sourcing import service as svc_mod
+
+    closed: list[str] = []
+
+    class _FakeAdapter:
+        def __init__(
+            self,
+            name: str,
+            *,
+            resolve_exc: BaseException | None = None,
+            close_exc: Exception | None = None,
+        ) -> None:
+            self._name = name
+            self._resolve_exc = resolve_exc
+            self._close_exc = close_exc
+
+        def _resolve_credentials(self) -> None:
+            if self._resolve_exc is not None:
+                raise self._resolve_exc
+
+        def _resolve_api_key(self) -> None:
+            if self._resolve_exc is not None:
+                raise self._resolve_exc
+
+        def close(self) -> None:
+            closed.append(self._name)
+            if self._close_exc is not None:
+                raise self._close_exc
+
+    # 1. close_providers continues closing after a failing close()
+    adapters = [
+        _FakeAdapter("a", close_exc=OSError("disk error")),
+        _FakeAdapter("b"),
+        _FakeAdapter("c", close_exc=RuntimeError("boom")),
+        _FakeAdapter("d"),
+    ]
+    svc_mod.close_providers(adapters)  # type: ignore[arg-type]
+    assert closed == ["a", "b", "c", "d"]
+
+    # 2. build_live_providers auto mode: digikey close() raises OSError, arrow raises RuntimeError
+    closed.clear()
+    monkeypatch.setattr(
+        svc_mod,
+        "DigiKeyAdapter",
+        lambda *_a, **_kw: _FakeAdapter("digikey", close_exc=OSError("dk close boom")),
+    )
+    monkeypatch.setattr(
+        svc_mod,
+        "MouserAdapter",
+        lambda *_a, **_kw: _FakeAdapter("mouser"),
+    )
+    monkeypatch.setattr(
+        svc_mod,
+        "ArrowAdapter",
+        lambda *_a, **_kw: _FakeAdapter(
+            "arrow",
+            resolve_exc=RuntimeError("arrow init boom"),
+            close_exc=OSError("arrow close boom"),
+        ),
+    )
+    with Database(tmp_path / "kb.sqlite") as db:
+        db.migrate()
+        with pytest.raises(RuntimeError, match="arrow init boom"):
+            svc_mod.build_live_providers(db, EpfConfig(), tmp_path, source="auto")
+    assert closed == ["arrow", "digikey", "mouser"]
+
+    # 3. Explicit source='farnell' with mouser raising closes farnell, mouser, and digikey
+    closed.clear()
+    monkeypatch.setattr(
+        svc_mod,
+        "FarnellAdapter",
+        lambda *_a, **_kw: _FakeAdapter("farnell"),
+    )
+    monkeypatch.setattr(
+        svc_mod,
+        "DigiKeyAdapter",
+        lambda *_a, **_kw: _FakeAdapter("digikey"),
+    )
+    monkeypatch.setattr(
+        svc_mod,
+        "MouserAdapter",
+        lambda *_a, **_kw: _FakeAdapter("mouser", resolve_exc=RuntimeError("mouser boom")),
+    )
+    with Database(tmp_path / "kb2.sqlite") as db:
+        db.migrate()
+        with pytest.raises(RuntimeError, match="mouser boom"):
+            svc_mod.build_live_providers(db, EpfConfig(), tmp_path, source="farnell")
+    assert closed == ["mouser", "farnell", "digikey"]

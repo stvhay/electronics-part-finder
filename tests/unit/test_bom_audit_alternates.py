@@ -8,6 +8,9 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from epf.bom.alternates import find_alternates
 from epf.bom.audit import audit_bom, check_bus_consistency
@@ -2072,6 +2075,151 @@ def test_fu021_audit_bom_loads_scope_isolated_curves(tmp_path: Path) -> None:
         # C2 (PROJECT) reads project_db curve and PASSES
         assert by_ref["C2"].verdict == ConstraintVerdict.PASS
         assert RiskFlagCode.CONSTRAINT_FAIL not in {f.code for f in by_ref["C2"].risk_flags}
+    finally:
+        pdb.close()
+        gdb.close()
+
+
+def test_fu028_find_alternates_evaluates_layer_c_curves_and_respects_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from epf.silicon_truth import curves as curves_mod
+
+    gdb = _new_db(tmp_path / "kb.sqlite")
+    pdb = _new_db(tmp_path / "proj.sqlite")
+    try:
+        primary = _make_part(
+            mfr_norm="murata",
+            mfr_display="Murata",
+            mpn="CAP-PRIMARY",
+            category="capacitors",
+            package_code="0402",
+        )
+        alt_pass = _make_part(
+            mfr_norm="tdk",
+            mfr_display="TDK",
+            mpn="CAP-ALT-PASS",
+            category="capacitors",
+            package_code="0402",
+        )
+        alt_fail = _make_part(
+            mfr_norm="kemet",
+            mfr_display="KEMET",
+            mpn="CAP-ALT-FAIL",
+            category="capacitors",
+            package_code="0402",
+        )
+        alt_proj = _make_part(
+            mfr_norm="acme",
+            mfr_display="Acme",
+            mpn="CAP-ALT-PROJ",
+            category="capacitors",
+            package_code="0402",
+            scope=Scope.PROJECT,
+            is_custom_nda=True,
+        )
+        gdb.upsert_part(primary)
+        gdb.upsert_part(alt_pass)
+        gdb.upsert_part(alt_fail)
+        pdb.upsert_part(alt_proj)
+        # Global DB also holds a failing curve for alt_proj's key; PROJECT scope must ignore it.
+        curves_mod.upsert_curve(
+            gdb,
+            curves_mod.BehavioralCurve(
+                base_electrical_key=alt_proj.base_electrical_key,
+                package_code="0402",
+                curve_type=curves_mod.CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                points=[
+                    curves_mod.CurvePoint(x=0.0, y=10e-6),
+                    curves_mod.CurvePoint(x=3.8, y=1.5e-6),
+                ],
+            ),
+        )
+        curves_mod.upsert_curve(
+            gdb,
+            curves_mod.BehavioralCurve(
+                base_electrical_key=alt_pass.base_electrical_key,
+                package_code="0402",
+                curve_type=curves_mod.CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                points=[
+                    curves_mod.CurvePoint(x=0.0, y=10e-6),
+                    curves_mod.CurvePoint(x=3.8, y=5.5e-6),
+                ],
+            ),
+        )
+        curves_mod.upsert_curve(
+            gdb,
+            curves_mod.BehavioralCurve(
+                base_electrical_key=alt_fail.base_electrical_key,
+                package_code="0402",
+                curve_type=curves_mod.CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                points=[
+                    curves_mod.CurvePoint(x=0.0, y=10e-6),
+                    curves_mod.CurvePoint(x=3.8, y=2.5e-6),
+                ],
+            ),
+        )
+        curves_mod.upsert_curve(
+            pdb,
+            curves_mod.BehavioralCurve(
+                base_electrical_key=alt_proj.base_electrical_key,
+                package_code="0402",
+                curve_type=curves_mod.CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                scope=Scope.PROJECT,
+                points=[
+                    curves_mod.CurvePoint(x=0.0, y=10e-6),
+                    curves_mod.CurvePoint(x=3.8, y=6.0e-6),
+                ],
+            ),
+        )
+
+        res = find_alternates(
+            "CAP-PRIMARY",
+            where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF"],
+            global_db=gdb,
+            project_db=pdb,
+        )
+        by_mpn = {c.mpn: c for c in res.candidates}
+        assert by_mpn["CAP-ALT-PASS"].verdict == ConstraintVerdict.PASS
+        assert by_mpn["CAP-ALT-FAIL"].verdict == ConstraintVerdict.FAIL
+        assert by_mpn["CAP-ALT-PROJ"].verdict == ConstraintVerdict.PASS
+
+        # Non-curve constraint MUST NOT invoke list_curves at all.
+        calls: list[str] = []
+        orig_list = curves_mod.list_curves
+
+        def _spy_list(*args: Any, **kwargs: Any) -> Any:
+            calls.append(str(args[1]))
+            return orig_list(*args, **kwargs)
+
+        monkeypatch.setattr(curves_mod, "list_curves", _spy_list)
+        find_alternates(
+            "CAP-PRIMARY",
+            where=["max_height_m <= 1mm"],
+            global_db=gdb,
+            project_db=pdb,
+        )
+        assert calls == []
     finally:
         pdb.close()
         gdb.close()

@@ -1665,7 +1665,7 @@ def test_fu022_shape_err_charges_estimated_tokens_and_cost(
     )
     bad_shape_resp = {"choices": [{"message": "not-an-object"}], "usage": {"prompt_tokens": 1}}
 
-    # Remote provider bills est_in/est_out and configured USD rates.
+    # Remote provider bills est_in + worst-case authorized max_output_tokens on bad 2xx.
     rep_remote = run_enrich_batch(
         [item],
         db=tmp_db,
@@ -1683,16 +1683,16 @@ def test_fu022_shape_err_charges_estimated_tokens_and_cost(
     res_remote = rep_remote.results[0]
     assert res_remote.status == "error"
     assert res_remote.input_tokens == res_remote.estimated_input_tokens
-    assert res_remote.output_tokens == res_remote.estimated_output_tokens
+    assert res_remote.output_tokens == DEFAULT_MAX_OUTPUT_TOKENS
     assert res_remote.input_tokens > 0 and res_remote.output_tokens > 0
     expected_cost = (res_remote.estimated_input_tokens / 1_000_000.0) * 2.0 + (
-        res_remote.estimated_output_tokens / 1_000_000.0
+        DEFAULT_MAX_OUTPUT_TOKENS / 1_000_000.0
     ) * 8.0
     assert res_remote.cost_usd == pytest.approx(expected_cost)
     assert rep_remote.tokens_used == res_remote.input_tokens + res_remote.output_tokens
     assert rep_remote.cost_usd == pytest.approx(expected_cost)
 
-    # Local provider still bills estimated tokens, but USD cost is strictly 0.0.
+    # Local provider still bills worst-case output tokens, but USD cost is strictly 0.0.
     rep_local = run_enrich_batch(
         [item],
         db=tmp_db,
@@ -1709,9 +1709,67 @@ def test_fu022_shape_err_charges_estimated_tokens_and_cost(
     res_local = rep_local.results[0]
     assert res_local.status == "error"
     assert res_local.input_tokens == res_local.estimated_input_tokens
-    assert res_local.output_tokens == res_local.estimated_output_tokens
+    assert res_local.output_tokens == DEFAULT_MAX_OUTPUT_TOKENS
     assert res_local.cost_usd == 0.0
     assert rep_local.cost_usd == 0.0
+
+    # Tight cap where max_output_tokens < est_out never over-charges past budget or cap.
+    rep_tight = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        budget=EnrichBudget(
+            max_cost_usd=1.0,
+            max_tokens=500,
+            max_output_tokens_per_call=100,
+            estimated_input_cost_per_1m=2.0,
+            estimated_output_cost_per_1m=8.0,
+        ),
+        environ={"EPF_LLM_API_KEY": "sk-shape"},
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=bad_shape_resp)),
+    )
+    res_tight = rep_tight.results[0]
+    assert res_tight.status == "error"
+    assert res_tight.input_tokens + res_tight.output_tokens <= 500
+    assert res_tight.output_tokens == 100
+    assert res_tight.output_tokens == res_tight.estimated_output_tokens
+
+
+def test_fu028_openai_max_completion_tokens_for_reasoning_and_gpt5_models() -> None:
+    from epf.silicon_truth.enricher import _build_provider_request
+
+    for model in ("o1", "o1-mini", "o3", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini"):
+        _url, _hdr, payload = _build_provider_request(
+            provider=EnricherProvider.OPENAI,
+            model=model,
+            url="https://api.openai.com/v1/chat/completions",
+            system_prompt="sys",
+            user_prompt="usr",
+            page_png_b64={},
+            secret=None,
+            max_output_tokens=512,
+        )
+        assert payload["max_completion_tokens"] == 512
+        assert "max_tokens" not in payload
+
+    for prov, model in (
+        (EnricherProvider.OPENAI, "gpt-4o-mini"),
+        (EnricherProvider.OPENROUTER, "openai/o3-mini"),
+        (EnricherProvider.LOCAL, "gpt-5"),
+    ):
+        _url, _hdr, payload = _build_provider_request(
+            provider=prov,
+            model=model,
+            url="http://127.0.0.1:11434/v1/chat/completions",
+            system_prompt="sys",
+            user_prompt="usr",
+            page_png_b64={},
+            secret=None,
+            max_output_tokens=512,
+        )
+        assert payload["max_tokens"] == 512
+        assert "max_completion_tokens" not in payload
 
 
 def test_fu022_cost_derived_output_cap_and_defensive_builder_clamp(

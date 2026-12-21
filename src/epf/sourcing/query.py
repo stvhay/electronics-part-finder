@@ -154,6 +154,11 @@ _CONSTRAINT_CURVE_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
+def constraint_needs_curves(constraints: Sequence[ParsedConstraint]) -> bool:
+    """Return True when any parsed constraint can be satisfied by a Layer-C behavioral curve."""
+    return any(c.attr_key in _CONSTRAINT_CURVE_SPECS for c in constraints)
+
+
 class ConstraintParseError(ValueError):
     """Raised when a ``--where`` constraint expression cannot be parsed or has mismatched units."""
 
@@ -1699,7 +1704,7 @@ def search_parts(
     now = clock()
     now_utc = now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
 
-    needs_curves = any(c.attr_key in _CONSTRAINT_CURVE_SPECS for c in parsed_constraints)
+    needs_curves = constraint_needs_curves(parsed_constraints)
 
     evaluated: list[EvaluatedCandidate] = []
     for cand in collected:
