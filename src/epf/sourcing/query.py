@@ -987,12 +987,32 @@ def _build_live_search_request(
     )
 
 
+def _close_factory_providers(created: Sequence[ProviderAdapter]) -> None:
+    for prov in created:
+        close_fn = getattr(prov, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def _resolve_ordered_live(
+    all_live: list[ProviderAdapter],
+    src: str,
+) -> list[ProviderAdapter]:
+    if src in ("digikey", "mouser"):
+        return [
+            *[p for p in all_live if p.provider_name.lower() == src],
+            *[p for p in all_live if p.provider_name.lower() != src],
+        ]
+    return all_live
+
+
 def search_parts(
     global_db: Database,
     *,
     project_db: Database | None = None,
     provider: ProviderAdapter | None = None,
     providers: Sequence[ProviderAdapter] | None = None,
+    provider_factory: Callable[[], Sequence[ProviderAdapter]] | None = None,
     jlcpcb_catalog: JlcpcbCatalog | None = None,
     budgeter: RateLimitBudgeter | None = None,
     query: str = "",
@@ -1032,13 +1052,7 @@ def search_parts(
     all_live: list[ProviderAdapter] = (
         list(providers) if providers is not None else ([provider] if provider is not None else [])
     )
-    if src in ("digikey", "mouser"):
-        ordered_live = [
-            *[p for p in all_live if p.provider_name.lower() == src],
-            *[p for p in all_live if p.provider_name.lower() != src],
-        ]
-    else:
-        ordered_live = all_live
+    ordered_live = _resolve_ordered_live(all_live, src)
 
     collected: list[PartCandidate] = []
 
@@ -1083,105 +1097,113 @@ def search_parts(
             record_aliases=record_aliases,
         )
 
-    should_call_live = bool(ordered_live) and (
-        src in ("digikey", "mouser") or (src == "auto" and len(collected) == 0)
-    )
+    need_live_tier = src in ("digikey", "mouser") or (src == "auto" and len(collected) == 0)
+    factory_created: list[ProviderAdapter] = []
+    try:
+        if need_live_tier and not ordered_live and provider_factory is not None:
+            factory_created = list(provider_factory())
+            ordered_live = _resolve_ordered_live(factory_created, src)
 
-    if should_call_live:
-        live_succeeded = False
-        last_fatal_exc: QuotaExhaustedError | UpstreamError | None = None
-        for idx, prov in enumerate(ordered_live):
-            is_primary = idx == 0 or src == "auto"
-            # Only hit secondary live providers when requested source failed or auto mode.
-            if src in ("digikey", "mouser") and not is_primary and live_succeeded:
-                break
-            try:
-                live_req = _build_live_search_request(
-                    prov,
-                    query=query,
-                    category=category,
-                    parsed_constraints=parsed_constraints,
-                    in_stock=in_stock,
-                    limit=bounded_limit,
-                    raw=raw,
-                )
-                live_res = prov.search(live_req)
-                live_succeeded = True
-                cache_hit = False
-                warnings.extend(live_res.warnings)
-                for cand in live_res.candidates:
-                    key = (cand.part.manufacturer_norm, cand.part.mpn_norm)
-                    if raw and cand.raw_payload is not None:
-                        raw_by_key[key] = cand.raw_payload
-                    kb_offers, kb_claims = _collect_local_claims(
-                        global_db, project_db, cand.part
+        should_call_live = bool(ordered_live) and need_live_tier
+
+        if should_call_live:
+            live_succeeded = False
+            last_fatal_exc: QuotaExhaustedError | UpstreamError | None = None
+            for idx, prov in enumerate(ordered_live):
+                is_primary = idx == 0 or src == "auto"
+                # Only hit secondary live providers when requested source failed or auto mode.
+                if src in ("digikey", "mouser") and not is_primary and live_succeeded:
+                    break
+                try:
+                    live_req = _build_live_search_request(
+                        prov,
+                        query=query,
+                        category=category,
+                        parsed_constraints=parsed_constraints,
+                        in_stock=in_stock,
+                        limit=bounded_limit,
+                        raw=raw,
                     )
-                    collected.append(
-                        cand.model_copy(
-                            update={
-                                "offers": [*cand.offers, *kb_offers],
-                                "claims": [*cand.claims, *kb_claims],
-                            }
+                    live_res = prov.search(live_req)
+                    live_succeeded = True
+                    cache_hit = False
+                    warnings.extend(live_res.warnings)
+                    for cand in live_res.candidates:
+                        key = (cand.part.manufacturer_norm, cand.part.mpn_norm)
+                        if raw and cand.raw_payload is not None:
+                            raw_by_key[key] = cand.raw_payload
+                        kb_offers, kb_claims = _collect_local_claims(
+                            global_db, project_db, cand.part
+                        )
+                        collected.append(
+                            cand.model_copy(
+                                update={
+                                    "offers": [*cand.offers, *kb_offers],
+                                    "claims": [*cand.claims, *kb_claims],
+                                }
+                            )
+                        )
+                    if src == "auto" and live_res.candidates and len(ordered_live) == 1:
+                        break
+                except QuotaExhaustedError as exc:
+                    degraded = True
+                    last_fatal_exc = exc
+                    warnings.append(WARN_RATE_LIMIT_EXHAUSTED)
+                except (UpstreamError, httpx.HTTPError) as exc:
+                    degraded = True
+                    last_fatal_exc = (
+                        exc
+                        if isinstance(exc, UpstreamError)
+                        else UpstreamError(
+                            prov.provider_name,
+                            f"Upstream search failed: {exc}",
                         )
                     )
-                if src == "auto" and live_res.candidates and len(ordered_live) == 1:
-                    break
-            except QuotaExhaustedError as exc:
-                degraded = True
-                last_fatal_exc = exc
-                warnings.append(WARN_RATE_LIMIT_EXHAUSTED)
-            except (UpstreamError, httpx.HTTPError) as exc:
-                degraded = True
-                last_fatal_exc = (
-                    exc
-                    if isinstance(exc, UpstreamError)
-                    else UpstreamError(
-                        prov.provider_name,
-                        f"Upstream search failed: {exc}",
-                    )
-                )
-                warnings.append(f"UPSTREAM_ERROR: {exc}")
+                    warnings.append(f"UPSTREAM_ERROR: {exc}")
 
-        if collected:
-            collected = deduplicate_candidates(
-                collected,
-                db=global_db,
-                record_aliases=record_aliases,
-            )
-
-        # If any live provider degraded and JLCPCB wasn't checked yet, consult offline Tier 1.
-        if (
-            degraded
-            and not jlc_queried
-            and jlcpcb_catalog is not None
-        ):
-            jlc_hits, jlc_warnings, jlc_stale = _query_jlcpcb_tier(
-                jlcpcb_catalog,
-                global_db=global_db,
-                project_db=project_db,
-                query=query,
-                category=category,
-                parsed_constraints=parsed_constraints,
-                pcba_basic=pcba_basic,
-                in_stock=in_stock,
-                limit=bounded_limit,
-            )
-            warnings.extend(jlc_warnings)
-            stale = stale or jlc_stale
-            if jlc_hits:
+            if collected:
                 collected = deduplicate_candidates(
-                    [*collected, *jlc_hits],
+                    collected,
                     db=global_db,
                     record_aliases=record_aliases,
                 )
 
-        if degraded and not live_succeeded:
-            if collected:
-                cache_hit = True
-                stale = True
-                warnings.append(WARN_STALE_CACHE_USED)
-            elif last_fatal_exc is not None:
-                raise last_fatal_exc
+            # If any live provider degraded and JLCPCB wasn't checked yet, consult offline Tier 1.
+            if (
+                degraded
+                and not jlc_queried
+                and jlcpcb_catalog is not None
+            ):
+                jlc_hits, jlc_warnings, jlc_stale = _query_jlcpcb_tier(
+                    jlcpcb_catalog,
+                    global_db=global_db,
+                    project_db=project_db,
+                    query=query,
+                    category=category,
+                    parsed_constraints=parsed_constraints,
+                    pcba_basic=pcba_basic,
+                    in_stock=in_stock,
+                    limit=bounded_limit,
+                )
+                warnings.extend(jlc_warnings)
+                stale = stale or jlc_stale
+                if jlc_hits:
+                    collected = deduplicate_candidates(
+                        [*collected, *jlc_hits],
+                        db=global_db,
+                        record_aliases=record_aliases,
+                    )
+
+            if degraded and not live_succeeded:
+                if collected:
+                    cache_hit = True
+                    stale = True
+                    warnings.append(WARN_STALE_CACHE_USED)
+                elif last_fatal_exc is not None:
+                    raise last_fatal_exc
+    finally:
+        if factory_created:
+            _close_factory_providers(factory_created)
 
     now = clock()
     now_utc = now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
@@ -1346,6 +1368,7 @@ def get_part_with_fallback(
     project_db: Database | None = None,
     provider: ProviderAdapter | None = None,
     providers: Sequence[ProviderAdapter] | None = None,
+    provider_factory: Callable[[], Sequence[ProviderAdapter]] | None = None,
     jlcpcb_catalog: JlcpcbCatalog | None = None,
     budgeter: RateLimitBudgeter | None = None,
     source: str = "auto",
@@ -1367,13 +1390,7 @@ def get_part_with_fallback(
     all_live: list[ProviderAdapter] = (
         list(providers) if providers is not None else ([provider] if provider is not None else [])
     )
-    if src in ("digikey", "mouser"):
-        ordered_live = [
-            *[p for p in all_live if p.provider_name.lower() == src],
-            *[p for p in all_live if p.provider_name.lower() != src],
-        ]
-    else:
-        ordered_live = all_live
+    ordered_live = _resolve_ordered_live(all_live, src)
 
     collected: list[PartCandidate] = []
     if local_hit is not None and src != "jlcpcb":
@@ -1389,70 +1406,78 @@ def get_part_with_fallback(
         stale = stale or jlc_stale
         collected.extend(jlc_hits)
 
-    should_call_live = bool(ordered_live) and (
-        src in ("digikey", "mouser") or (src == "auto" and not collected)
-    )
+    need_live_tier = src in ("digikey", "mouser") or (src == "auto" and not collected)
+    factory_created: list[ProviderAdapter] = []
+    try:
+        if need_live_tier and not ordered_live and provider_factory is not None:
+            factory_created = list(provider_factory())
+            ordered_live = _resolve_ordered_live(factory_created, src)
 
-    if should_call_live:
-        live_succeeded = False
-        last_fatal_exc: QuotaExhaustedError | UpstreamError | None = None
-        for idx, prov in enumerate(ordered_live):
-            if src in ("digikey", "mouser") and idx > 0 and live_succeeded:
-                break
-            try:
-                details: PartDetailsResult = prov.get_part(mpn_or_sku, raw=raw)
-                live_succeeded = True
-                cache_hit = False
-                warnings.extend(details.warnings)
-                if raw_payload is None:
-                    raw_payload = details.raw_payload
-                kb_offers, kb_claims = _collect_local_claims(
-                    global_db, project_db, details.part
-                )
-                collected.append(
-                    PartCandidate(
-                        part=details.part,
-                        offers=[*details.offers, *kb_offers],
-                        claims=[*details.claims, *kb_claims],
+        should_call_live = bool(ordered_live) and need_live_tier
+
+        if should_call_live:
+            live_succeeded = False
+            last_fatal_exc: QuotaExhaustedError | UpstreamError | None = None
+            for idx, prov in enumerate(ordered_live):
+                if src in ("digikey", "mouser") and idx > 0 and live_succeeded:
+                    break
+                try:
+                    details: PartDetailsResult = prov.get_part(mpn_or_sku, raw=raw)
+                    live_succeeded = True
+                    cache_hit = False
+                    warnings.extend(details.warnings)
+                    if raw_payload is None:
+                        raw_payload = details.raw_payload
+                    kb_offers, kb_claims = _collect_local_claims(
+                        global_db, project_db, details.part
                     )
-                )
-            except PartNotFoundError:
-                continue
-            except QuotaExhaustedError as exc:
-                degraded = True
-                last_fatal_exc = exc
-                warnings.append(WARN_RATE_LIMIT_EXHAUSTED)
-            except (UpstreamError, httpx.HTTPError) as exc:
-                degraded = True
-                last_fatal_exc = (
-                    exc
-                    if isinstance(exc, UpstreamError)
-                    else UpstreamError(
-                        prov.provider_name,
-                        f"Upstream lookup failed: {exc}",
+                    collected.append(
+                        PartCandidate(
+                            part=details.part,
+                            offers=[*details.offers, *kb_offers],
+                            claims=[*details.claims, *kb_claims],
+                        )
                     )
+                except PartNotFoundError:
+                    continue
+                except QuotaExhaustedError as exc:
+                    degraded = True
+                    last_fatal_exc = exc
+                    warnings.append(WARN_RATE_LIMIT_EXHAUSTED)
+                except (UpstreamError, httpx.HTTPError) as exc:
+                    degraded = True
+                    last_fatal_exc = (
+                        exc
+                        if isinstance(exc, UpstreamError)
+                        else UpstreamError(
+                            prov.provider_name,
+                            f"Upstream lookup failed: {exc}",
+                        )
+                    )
+                    warnings.append(f"UPSTREAM_ERROR: {exc}")
+
+            if (
+                degraded
+                and not jlc_queried
+                and jlcpcb_catalog is not None
+            ):
+                jlc_hits, jlc_warnings, jlc_stale = _lookup_jlcpcb_part(
+                    jlcpcb_catalog, mpn_or_sku
                 )
-                warnings.append(f"UPSTREAM_ERROR: {exc}")
+                warnings.extend(jlc_warnings)
+                stale = stale or jlc_stale
+                collected.extend(jlc_hits)
 
-        if (
-            degraded
-            and not jlc_queried
-            and jlcpcb_catalog is not None
-        ):
-            jlc_hits, jlc_warnings, jlc_stale = _lookup_jlcpcb_part(
-                jlcpcb_catalog, mpn_or_sku
-            )
-            warnings.extend(jlc_warnings)
-            stale = stale or jlc_stale
-            collected.extend(jlc_hits)
-
-        if degraded and not live_succeeded:
-            if collected:
-                cache_hit = True
-                stale = True
-                warnings.append(WARN_STALE_CACHE_USED)
-            elif last_fatal_exc is not None:
-                raise last_fatal_exc
+            if degraded and not live_succeeded:
+                if collected:
+                    cache_hit = True
+                    stale = True
+                    warnings.append(WARN_STALE_CACHE_USED)
+                elif last_fatal_exc is not None:
+                    raise last_fatal_exc
+    finally:
+        if factory_created:
+            _close_factory_providers(factory_created)
 
     if not collected:
         primary_name = ordered_live[0].provider_name if ordered_live else src

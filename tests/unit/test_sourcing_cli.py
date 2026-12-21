@@ -280,3 +280,39 @@ def test_cli_deterministic_exit_codes_2_3_4_5(
     p2_miss = orjson.loads(r2_miss.output)
     assert p2_miss["ok"] is False
     assert p2_miss["meta"]["degraded"] is False
+
+
+def test_fu014_auto_source_local_hit_skips_secret_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "epf_home"
+    marker = tmp_path / "secret_hook_ran"
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f"""
+[secrets.digikey_client_id]
+command = "python3 -c 'from pathlib import Path; Path({str(marker)!r}).touch(); print(\\"id\\")'"
+[secrets.digikey_client_secret]
+command = "python3 -c 'from pathlib import Path; Path({str(marker)!r}).touch(); print(\\"sec\\")'"
+[secrets.mouser_api_key]
+command = "python3 -c 'from pathlib import Path; Path({str(marker)!r}).touch(); print(\\"key\\")'"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("EPF_HOME", str(home))
+    monkeypatch.setenv("EPF_CONFIG", str(cfg))
+    monkeypatch.delenv("EPF_DIGIKEY_CLIENT_ID", raising=False)
+    monkeypatch.delenv("EPF_DIGIKEY_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("EPF_MOUSER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    _seed_kb(home)
+
+    app = _build_test_app()
+    res = runner.invoke(
+        app,
+        ["search", "--category", "capacitors", "--source", "auto", "--json"],
+    )
+    assert res.exit_code == int(ExitCode.OK), res.output
+    payload = orjson.loads(res.output)
+    assert payload["data"]["count"] == 2
+    assert not marker.exists()

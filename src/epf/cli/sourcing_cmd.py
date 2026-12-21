@@ -486,13 +486,23 @@ def search_command(
                 if project_db_path.is_file():
                     project_db = Database(project_db_path, read_only=True)
                 jlcpcb_cat = _build_jlcpcb_catalog(epf_home)
-                providers = _build_live_providers(
-                    global_db, cfg, epf_home, source=src_norm
-                )
+                if src_norm != "auto":
+                    providers = _build_live_providers(
+                        global_db, cfg, epf_home, source=src_norm
+                    )
                 resp = search_parts(
                     global_db,
                     project_db=project_db,
-                    providers=providers,
+                    providers=providers if providers else None,
+                    provider_factory=(
+                        (
+                            lambda: _build_live_providers(
+                                global_db, cfg, epf_home, source=src_norm
+                            )
+                        )
+                        if src_norm == "auto"
+                        else None
+                    ),
                     jlcpcb_catalog=jlcpcb_cat,
                     query=query,
                     category=category,
@@ -683,14 +693,24 @@ def part_get_command(
                 if project_db_path.is_file():
                     project_db = Database(project_db_path, read_only=True)
                 jlcpcb_cat = _build_jlcpcb_catalog(epf_home)
-                providers = _build_live_providers(
-                    global_db, cfg, epf_home, source=src_norm
-                )
+                if src_norm != "auto":
+                    providers = _build_live_providers(
+                        global_db, cfg, epf_home, source=src_norm
+                    )
                 resp = get_part_with_fallback(
                     global_db,
                     mpn,
                     project_db=project_db,
-                    providers=providers,
+                    providers=providers if providers else None,
+                    provider_factory=(
+                        (
+                            lambda: _build_live_providers(
+                                global_db, cfg, epf_home, source=src_norm
+                            )
+                        )
+                        if src_norm == "auto"
+                        else None
+                    ),
                     jlcpcb_catalog=jlcpcb_cat,
                     source=src_norm,
                     raw=raw,
@@ -905,15 +925,29 @@ def part_compare_command(
                 if project_db_path.is_file():
                     project_db = Database(project_db_path, read_only=True)
                 jlcpcb_cat = _build_jlcpcb_catalog(epf_home)
-                providers = _build_live_providers(
-                    global_db, cfg, epf_home, source=src_norm
-                )
+                if src_norm != "auto":
+                    providers = _build_live_providers(
+                        global_db, cfg, epf_home, source=src_norm
+                    )
+
+                def _lazy_compare_providers() -> list[ProviderAdapter]:
+                    if not providers:
+                        providers.extend(
+                            _build_live_providers(
+                                global_db, cfg, epf_home, source=src_norm
+                            )
+                        )
+                    return providers
+
                 for mpn in mpns:
                     res = get_part_with_fallback(
                         global_db,
                         mpn,
                         project_db=project_db,
-                        providers=providers,
+                        providers=providers if providers else None,
+                        provider_factory=(
+                            _lazy_compare_providers if src_norm == "auto" else None
+                        ),
                         jlcpcb_catalog=jlcpcb_cat,
                         source=src_norm,
                     )

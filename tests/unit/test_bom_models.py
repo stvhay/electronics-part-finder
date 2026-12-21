@@ -1,0 +1,144 @@
+"""Unit tests for M5 shared BOM, constraints, lockfile schemas, attrition & I2C helpers."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from epf.bom.models import (
+    BomDocument,
+    BomLine,
+    BomSchemaError,
+    BusConstraint,
+    ConstraintsDocument,
+    LineConstraintRule,
+    PcbaFeeSchedule,
+    RiskFlagCode,
+    compute_attrition,
+    load_bom_yaml,
+    load_constraints_yaml,
+    normalize_i2c_address,
+    save_bom_yaml,
+    save_constraints_yaml,
+)
+from epf.core.models import PcbaTier
+
+
+def test_risk_flag_enum_contains_all_19_canonical_flags() -> None:
+    expected = {
+        "LIFECYCLE_NRND_EOL",
+        "SINGLE_SOURCE",
+        "STOCK_CLIFF",
+        "MOQ_PENALTY",
+        "LONG_LEAD_TIME",
+        "STALE_COMMERCIAL_DATA",
+        "UNVERIFIED_SPEC",
+        "CONSTRAINT_UNKNOWN",
+        "CONSTRAINT_FAIL",
+        "SPEC_CONFLICT",
+        "I2C_ADDRESS_COLLISION",
+        "IO_VOLTAGE_DOMAIN_MISMATCH",
+        "UNVERIFIED_PINMAP",
+        "SYMBOL_PIN_MISMATCH",
+        "ERRATA_UNACKNOWLEDGED",
+        "MISSING_ECAD",
+        "NO_MAINLINE_DRIVER",
+        "NDA_LOCKED_SILICON",
+        "UNKNOWN_OPENNESS",
+    }
+    assert {f.value for f in RiskFlagCode} == expected
+    assert len(RiskFlagCode) == 19
+
+
+def test_attrition_defaults_for_passives_discretes_and_ics() -> None:
+    # 0402/0201/0603: +5% min +10
+    assert compute_attrition("0402", 5) == 10
+    assert compute_attrition("0402_1005M", 100) == 10
+    assert compute_attrition("0201", 1000) == 50
+    assert compute_attrition("0603", 201) == 11  # ceil(10.05)
+
+    # 0805/1206/SOT-23: +2% min +2
+    assert compute_attrition("0805", 5) == 2
+    assert compute_attrition("SOT-23-5", 1000) == 20
+
+    # BGAs / ICs / unknown: +0
+    assert compute_attrition("UFBGA-144", 1000) == 0
+    assert compute_attrition("DSBGA-6", 100) == 0
+    assert compute_attrition(None, 100) == 0
+    assert compute_attrition("0402", 0) == 0
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0x68", "0x68"),
+        ("0X76", "0x76"),
+        ("68h", "0x68"),
+        ("0x68 (7-bit)", "0x68"),
+        (104, "0x68"),
+        ("104", "0x68"),
+        ("0x00", "0x00"),
+        ("0x7F", "0x7f"),
+    ],
+)
+def test_normalize_i2c_address_valid(raw: str | int, expected: str) -> None:
+    assert normalize_i2c_address(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["", "0x80", "128", "0x100", "not-hex", True])
+def test_normalize_i2c_address_invalid(raw: object) -> None:
+    with pytest.raises(BomSchemaError):
+        normalize_i2c_address(raw)  # type: ignore[arg-type]
+
+
+def test_bom_and_constraints_yaml_roundtrip_and_errors(tmp_path: Path) -> None:
+    bom = BomDocument(
+        project_name="open-phone-rev1",
+        lines=[
+            BomLine(
+                refdes="C2, C1, C1",  # type: ignore[arg-type]
+                mpn="CL05A106MQ5NUNC",
+                package_code="0402",
+                category="capacitors",
+            ),
+            BomLine(
+                refdes=["U1"],
+                mpn="BMI270",
+                bus_segment="I2C1_1V8",
+                i2c_address="0x68",
+                io_voltage_v=1.8,
+            ),
+        ],
+    )
+    assert bom.lines[0].refdes == ["C1", "C2"]
+    assert bom.lines[0].qty_per_board == 2
+    assert bom.lines[0].line_id == "C1,C2"
+    assert bom.pcba_fees.fee_for_tier(PcbaTier.BASIC) == Decimal("0")
+    assert bom.pcba_fees.fee_for_tier(PcbaTier.EXTENDED) == Decimal("3.00")
+    assert PcbaFeeSchedule().fee_for_tier(PcbaTier.PREFERRED) == Decimal("0")
+
+    bom_path = tmp_path / "bom.yaml"
+    save_bom_yaml(bom, bom_path)
+    loaded_bom = load_bom_yaml(bom_path)
+    assert loaded_bom == bom
+
+    constraints = ConstraintsDocument(
+        openness_policy="open-phone-strict",
+        buses=[BusConstraint(bus_segment="I2C1_1V8", nominal_voltage_v=1.8)],
+        rules=[LineConstraintRule(group="power", where=["max_height_m <= 0.65mm"])],
+    )
+    c_path = tmp_path / "constraints.yaml"
+    save_constraints_yaml(constraints, c_path)
+    assert load_constraints_yaml(c_path) == constraints
+
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("lines: [unclosed", encoding="utf-8")
+    with pytest.raises(BomSchemaError):
+        load_bom_yaml(bad)
+
+    bad_list = tmp_path / "list.yaml"
+    bad_list.write_text("- a\n- b\n", encoding="utf-8")
+    with pytest.raises(BomSchemaError):
+        load_constraints_yaml(bad_list)
