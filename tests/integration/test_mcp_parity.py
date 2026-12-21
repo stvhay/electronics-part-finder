@@ -3138,6 +3138,31 @@ def test_r9_embedded_space_absolute_paths_rejected_globally(
             "r11_nested_parens.csv",
             "pin_number,pin_name,notes\n1,VDD,Source: /NDA Files (Rev A (draft))/private.pdf\n",
         ),
+        (
+            "pinmux_csv",
+            "r12_clients_apos.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /Clients' Files/private.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r12_quoted_apos.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: '/O'Brien/private.pdf'\n",
+        ),
+        (
+            "pinmux_csv",
+            "r12_mid_double_slash.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /Users//alice/private.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r12_lead_double_slash.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: //Users/alice/private.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r12_semicolon_dir.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /NDA; Inc/private.pdf\n",
+        ),
     ]
     for fmt, fname, content in cases:
         fpath = tmp_path / fname
@@ -3178,35 +3203,49 @@ def test_r9_embedded_space_absolute_paths_rejected_globally(
             before_pins
         )
 
-    # Benign long token after single slash completes immediately without backtracking stall.
+    # Benign long token after single slash and benign active-low/IO notations succeed cleanly.
     import time
 
-    benign_long = tmp_path / "r11_benign_long.csv"
-    benign_long.write_text(
-        f"pin_number,pin_name,notes\n1,VDD,Active low /{'A' * 64}\n",
-        encoding="utf-8",
-    )
-    t0 = time.monotonic()
-    ok_long = orjson.loads(
-        runner.invoke(
-            epf_app,
-            [
-                "pinmap",
-                "import",
-                "BSS138W",
-                "--scope",
-                "global",
-                "--package",
-                "QFN-LONG",
-                "--format",
-                "pinmux_csv",
-                "--file",
-                str(benign_long),
-                "--project-root",
-                str(proj_root),
-                "--json",
-            ],
-        ).output
-    )
-    assert time.monotonic() - t0 < 2.0
-    assert ok_long["ok"] is True
+    for pkg, fname, content in (
+        (
+            "QFN-LONG",
+            "r11_benign_long.csv",
+            f"pin_number,pin_name,notes\n1,VDD,Active low /{'A' * 64}\n",
+        ),
+        (
+            "QFN-CS-COL",
+            "r12_cs_io_col.csv",
+            "pin_number,pin_name,notes,direction\n1,VDD,Active low /CS,I/O\n",
+        ),
+        (
+            "QFN-CS-TXT",
+            "r12_cs_io_txt.csv",
+            "pin_number,pin_name,notes\n1,VDD,Active low /CS and I/O\n",
+        ),
+    ):
+        fpath = tmp_path / fname
+        fpath.write_text(content, encoding="utf-8")
+        t0 = time.monotonic()
+        ok_res = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "pinmap",
+                    "import",
+                    "BSS138W",
+                    "--scope",
+                    "global",
+                    "--package",
+                    pkg,
+                    "--format",
+                    "pinmux_csv",
+                    "--file",
+                    str(fpath),
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            ).output
+        )
+        assert time.monotonic() - t0 < 2.0
+        assert ok_res["ok"] is True, fname

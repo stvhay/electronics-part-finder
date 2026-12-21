@@ -57,8 +57,31 @@ _PRIVATE_PATH_RE = re.compile(
 )
 
 _POSIX_START_FORBIDDEN_PREV = frozenset("._/\\-")
-_POSIX_UNQUOTED_STOP = frozenset('\r\n\\<>|;"`')
+_POSIX_UNQUOTED_STOP = frozenset('\r\n\\<>|"`')
 _POSIX_BAD_NEXT = frozenset("/\\<>|;\"'`\r\n")
+
+
+def _is_inline_short_abbrev(text: str, seg_start: int, slash_idx: int, after_slash: int) -> bool:
+    """Detect benign 1-char/1-char abbreviations (I/O, R/W, N/A) after spaces in prose."""
+    seg1 = text[seg_start:slash_idx]
+    if " " not in seg1 and "\t" not in seg1:
+        return False
+    left_len = 0
+    p = slash_idx - 1
+    while p >= seg_start and text[p].isalnum():
+        left_len += 1
+        p -= 1
+    if left_len != 1 or (p >= seg_start and not text[p].isspace()):
+        return False
+    n = len(text)
+    right_len = 0
+    q = after_slash
+    while q < n and text[q].isalnum():
+        right_len += 1
+        q += 1
+    if right_len != 1:
+        return False
+    return not (q < n and text[q] in "/.")
 
 
 def _has_embedded_posix_path(text: str) -> bool:
@@ -69,40 +92,61 @@ def _has_embedded_posix_path(text: str) -> bool:
         i = text.find("/", i)
         if i == -1:
             return False
+
+        run_start = i
+        while i + 1 < n and text[i + 1] == "/":
+            i += 1
+        run_len = i - run_start + 1
+
+        # Skip URL schemes like ftp://, ssh://, git:// (colon immediately before //).
+        if run_len >= 2 and run_start > 0 and text[run_start - 1] == ":":
+            i += 1
+            continue
         if i + 1 >= n or text[i + 1].isspace() or text[i + 1] in _POSIX_BAD_NEXT:
             i += 1
             continue
-        if i > 0 and (text[i - 1].isalnum() or text[i - 1] in _POSIX_START_FORBIDDEN_PREV):
+        if run_start > 0 and (
+            text[run_start - 1].isalnum() or text[run_start - 1] in _POSIX_START_FORBIDDEN_PREV
+        ):
             i += 1
             continue
 
-        opening_quote = text[i - 1] if (i > 0 and text[i - 1] in "'\"`") else None
+        opening_quote = (
+            text[run_start - 1] if (run_start > 0 and text[run_start - 1] in "'\"`") else None
+        )
         j = i + 1
         paren_depth = 0
         next_i = n
         while j < n:
             ch = text[j]
             if opening_quote is not None:
-                if ch == opening_quote or ch in "\r\n":
+                if ch in "\r\n":
+                    next_i = j + 1
+                    break
+                if ch == opening_quote:
+                    # Allow embedded apostrophes inside single-quoted paths ('/O'Brien/p.pdf').
+                    if opening_quote == "'" and j + 1 < n and text[j + 1].isalnum():
+                        j += 1
+                        continue
                     next_i = j + 1
                     break
                 if ch == "/":
+                    k = j
+                    while k + 1 < n and text[k + 1] == "/":
+                        k += 1
                     if (
                         j > i + 1
                         and not text[j - 1].isspace()
-                        and j + 1 < n
-                        and text[j + 1] != opening_quote
-                        and not text[j + 1].isspace()
-                        and text[j + 1] not in "/\\\r\n"
+                        and k + 1 < n
+                        and text[k + 1] != opening_quote
+                        and not text[k + 1].isspace()
+                        and text[k + 1] not in "/\\\r\n"
                     ):
                         return True
-                    next_i = j
+                    next_i = k if k > j else j
                     break
             else:
                 if ch in _POSIX_UNQUOTED_STOP:
-                    next_i = j + 1
-                    break
-                if ch == "'" and (j + 1 >= n or text[j + 1].isspace() or text[j + 1] in ",;)]}>"):
                     next_i = j + 1
                     break
                 if ch == "(":
@@ -113,14 +157,18 @@ def _has_embedded_posix_path(text: str) -> bool:
                         break
                     paren_depth -= 1
                 elif ch == "/":
+                    k = j
+                    while k + 1 < n and text[k + 1] == "/":
+                        k += 1
                     if (
                         j > i + 1
                         and paren_depth == 0
                         and not text[j - 1].isspace()
                         and text[j - 1] not in ",;"
-                        and j + 1 < n
-                        and not text[j + 1].isspace()
-                        and text[j + 1] not in _POSIX_BAD_NEXT
+                        and k + 1 < n
+                        and not text[k + 1].isspace()
+                        and text[k + 1] not in _POSIX_BAD_NEXT
+                        and not _is_inline_short_abbrev(text, i + 1, j, k + 1)
                     ):
                         return True
                     next_i = j

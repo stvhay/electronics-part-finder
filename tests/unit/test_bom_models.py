@@ -206,6 +206,12 @@ def test_private_path_regex_avoids_https_and_embedded_substring_false_positives(
         "Active low /CS,/RST",
         "'/CS' and I/O",
         "(see /CS) and foo/bar",
+        "Active low /CS and I/O",
+        "Active low /CS or R/W",
+        "Active low /CS; /RST",
+        "Active low /CS;/RST",
+        "ftp://example.org/pub/file.pdf",
+        "See // comment about /CS signal",
     ):
         assert contains_private_path(allowed) is False, allowed
     assert contains_private_path("see https://example.com and /Users/alice/secret") is True
@@ -237,6 +243,13 @@ def test_private_path_regex_avoids_https_and_embedded_substring_false_positives(
         "Source: /O'Brien/private.pdf",
         "Source: /NDA Files (Rev A (draft))/private.pdf",
         "Active low /CS (I/O) and /Users/alice/secret",
+        "Source: /Clients' Files/private.pdf",
+        "Source: '/O'Brien/private.pdf'",
+        "Source: /Users//alice/private.pdf",
+        "Source: //Users/alice/private.pdf",
+        "Source: /NDA; Inc/private.pdf",
+        "Source: /NDA Files/a/b",
+        "Active low /CS and I/O in /Users/alice/secret",
     ):
         assert contains_private_path(leaked) is True, leaked
 
@@ -247,6 +260,7 @@ def test_contains_private_path_linear_time_no_backtracking() -> None:
     for sample in (
         "Active low /" + "A" * 32,
         "Active low /" + "A" * 50_000,
+        "Active low " + "/" * 50_000,
         "Active low /" + "(" * 5_000 + "a" + ")" * 5_000,
     ):
         t0 = time.monotonic()

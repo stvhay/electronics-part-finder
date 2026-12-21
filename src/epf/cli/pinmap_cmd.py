@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import re
 import sqlite3
 import sys
 import time
@@ -373,13 +374,6 @@ def pinmap_import(
             finally:
                 if ro_proj is not None:
                     ro_proj.close()
-            assert_global_text_non_nda(
-                raw_text,
-                label="PinMap import source",
-                project_db_path=project_db_path,
-                project_blobs_dir=project_blobs_dir,
-                global_blobs_dir=global_blobs_dir,
-            )
             if fmt_norm == "pinmux_csv":
                 comment_lines, data_lines, delimiter = prepare_pinmux_csv(raw_text)
                 try:
@@ -396,6 +390,7 @@ def pinmap_import(
                     global_blobs_dir=global_blobs_dir,
                 )
             elif fmt_norm == "pinmux_xml":
+                xml_comments = re.findall(r"<!--(.*?)-->", raw_text, re.DOTALL)
                 try:
                     xml_root = ET.fromstring(raw_text)
                 except ET.ParseError:
@@ -411,12 +406,28 @@ def pinmap_import(
                             xml_tokens.append(attr_k)
                             xml_tokens.append(attr_v)
                     assert_global_object_non_nda(
-                        xml_tokens,
+                        [xml_comments, xml_tokens],
                         label="PinMap XML node",
                         project_db_path=project_db_path,
                         project_blobs_dir=project_blobs_dir,
                         global_blobs_dir=global_blobs_dir,
                     )
+                else:
+                    assert_global_text_non_nda(
+                        raw_text,
+                        label="PinMap import source",
+                        project_db_path=project_db_path,
+                        project_blobs_dir=project_blobs_dir,
+                        global_blobs_dir=global_blobs_dir,
+                    )
+            else:
+                assert_global_text_non_nda(
+                    raw_text,
+                    label="PinMap import source",
+                    project_db_path=project_db_path,
+                    project_blobs_dir=project_blobs_dir,
+                    global_blobs_dir=global_blobs_dir,
+                )
     except (PinmuxParseError, ValueError, sqlite3.DatabaseError, OSError) as exc:
         code = (
             ExitCode.CONFIG_ERROR
