@@ -7,7 +7,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import unquote, urlparse
 
 import typer
@@ -27,6 +27,18 @@ from epf.core.models import (
     ExitCode,
     Scope,
     SpecClaim,
+)
+from epf.silicon_truth.docling_backend import DoclingNotAvailableError
+from epf.silicon_truth.enricher import (
+    DEFAULT_RATES_PER_1M,
+    EnrichBudget,
+    EnricherConfigError,
+    EnricherProvider,
+    EnrichRequestItem,
+    NdaRemoteSendError,
+    assert_nda_endpoint_allowed,
+    resolve_endpoint,
+    run_enrich_batch,
 )
 from epf.silicon_truth.nda import add_custom_part, load_merged_part, promote_part
 from epf.silicon_truth.pdf_indexer import (
@@ -618,6 +630,13 @@ def datasheet_slice_cmd(
         bool,
         typer.Option("--png/--no-png", help="Render high-DPI PNG crops into BlobStore."),
     ] = True,
+    table_backend: Annotated[
+        str,
+        typer.Option(
+            "--table-backend",
+            help="Table extraction backend: auto, pdfplumber, or docling.",
+        ),
+    ] = "auto",
     project_root: Annotated[
         Path | None,
         typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
@@ -635,6 +654,18 @@ def datasheet_slice_cmd(
     started = time.perf_counter()
     title = "epf datasheet slice"
     json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    norm_backend = table_backend.strip().lower()
+    if norm_backend not in {"auto", "pdfplumber", "docling"}:
+        _fail(
+            f"Invalid --table-backend {table_backend!r}; expected auto, pdfplumber, or docling.",
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
+    eff_backend: Literal["auto", "pdfplumber", "docling"] = norm_backend  # type: ignore[assignment]
 
     try:
         page_nums = parse_page_spec(pages, max_pages=DEFAULT_MAX_SLICE_PAGES)
@@ -687,6 +718,7 @@ def datasheet_slice_cmd(
             render_png=png,
             max_pages=DEFAULT_MAX_SLICE_PAGES,
             scope=Scope.PROJECT if resolved_in_project else Scope.GLOBAL,
+            table_backend=eff_backend,
         )
         emit_envelope(
             sliced.model_dump(mode="json"),
@@ -694,6 +726,15 @@ def datasheet_slice_cmd(
             meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
             json_output=json_out,
             title=title,
+        )
+    except DoclingNotAvailableError as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+            code="DOCLING_NOT_AVAILABLE",
         )
     except (ConfigError, sqlite3.DatabaseError) as exc:
         _fail(
@@ -1168,6 +1209,288 @@ def spec_conflicts_cmd(
             json_out=json_out,
             title=title,
             exit_code=ExitCode.CONFIG_ERROR,
+        )
+    finally:
+        if global_db is not None:
+            global_db.close()
+        if project_db is not None:
+            project_db.close()
+
+
+@spec_app.command("enrich")
+def spec_enrich_cmd(
+    targets: Annotated[
+        list[str],
+        typer.Argument(help="Part MPN(s), canonical subject_key(s), or datasheet SHA-256(s)."),
+    ],
+    auto_enrich: Annotated[
+        bool,
+        typer.Option(
+            "--auto-enrich",
+            help="Explicitly opt in to Tier-3 LLM/VLM extraction calls.",
+        ),
+    ] = False,
+    attr: Annotated[
+        list[str] | None,
+        typer.Option("--attr", help="Target canonical attr_key to extract (repeatable)."),
+    ] = None,
+    provider: Annotated[
+        str,
+        typer.Option(
+            "--provider",
+            help="LLM provider: openrouter, gemini, anthropic, openai, or local.",
+        ),
+    ] = "openrouter",
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Provider model name override."),
+    ] = None,
+    endpoint: Annotated[
+        str | None,
+        typer.Option("--endpoint", help="Custom HTTP(S) endpoint URL override."),
+    ] = None,
+    max_cost_usd: Annotated[
+        float,
+        typer.Option("--max-cost-usd", min=0.0, help="Hard USD budget cap for this batch."),
+    ] = 1.0,
+    max_tokens: Annotated[
+        int,
+        typer.Option("--max-tokens", min=0, help="Hard total token cap for this batch."),
+    ] = 100_000,
+    allow_remote_nda: Annotated[
+        bool,
+        typer.Option(
+            "--allow-remote-nda",
+            help="Allow sending project/NDA datasheet content to a non-loopback endpoint.",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Estimate token/cost budget and validate NDA guard without HTTP or DB writes.",
+        ),
+    ] = False,
+    scope: Annotated[
+        str | None,
+        typer.Option("--scope", help="Optional explicit scope: global or project."),
+    ] = None,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+    ] = None,
+    json_flag: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON envelope."),
+    ] = False,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: json or table."),
+    ] = None,
+) -> None:
+    """Opt-in Tier-3 batch LLM/VLM spec extraction routed through SpecService quote checks."""
+    started = time.perf_counter()
+    title = "epf spec enrich"
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    if not auto_enrich and not dry_run:
+        _fail(
+            "Tier-3 LLM/VLM enrichment is opt-in and disabled by default. "
+            "Pass --auto-enrich to run extraction (or --dry-run to estimate budget and check NDA).",
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+            code="AUTO_ENRICH_REQUIRED",
+        )
+        return
+
+    try:
+        eff_provider = EnricherProvider(provider.strip().lower())
+    except ValueError:
+        _fail(
+            f"Invalid --provider {provider!r}; expected openrouter, gemini, anthropic, openai, "
+            "or local.",
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
+
+    explicit_scope: Scope | None = None
+    if scope is not None:
+        try:
+            explicit_scope = _parse_scope(scope)
+        except ValueError as exc:
+            _fail(
+                str(exc),
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+            return
+
+    global_db: Database | None = None
+    global_blobs: BlobStore | None = None
+    project_db: Database | None = None
+    project_blobs: BlobStore | None = None
+    try:
+        cfg = load_config()
+        secret_hook = cfg.secrets.get("llm_api_key")
+        secret_cmd = secret_hook.command if secret_hook is not None else None
+
+        if explicit_scope == Scope.PROJECT:
+            project_db, project_blobs = _open_optional_project_store(
+                project_root, create=False, read_only=dry_run
+            )
+            if project_db is None or project_blobs is None:
+                raise ValueError("Project-local database (.epf/local.sqlite) does not exist.")
+        elif explicit_scope == Scope.GLOBAL:
+            global_db, global_blobs = _open_optional_global_store(read_only=dry_run)
+            if global_db is None or global_blobs is None:
+                raise ValueError("Global database (kb.sqlite) does not exist.")
+        else:
+            project_db, project_blobs = _open_optional_project_store(
+                project_root, create=False, read_only=dry_run
+            )
+            global_db, global_blobs = _open_optional_global_store(read_only=dry_run)
+
+        items: list[EnrichRequestItem] = []
+        attr_keys = [a.strip().lower() for a in (attr or []) if a.strip()]
+        target_stores: set[Scope] = set()
+
+        for raw_target in targets:
+            sha256, owner_db, _owner_blobs, part = _resolve_doc_target(
+                raw_target,
+                global_db=global_db,
+                global_blobs=global_blobs,
+                project_db=project_db,
+                project_blobs=project_blobs,
+            )
+            is_proj = project_db is not None and owner_db is project_db
+            item_scope = explicit_scope or (Scope.PROJECT if is_proj else Scope.GLOBAL)
+            is_nda = bool(
+                is_proj
+                or (part is not None and (part.is_custom_nda or part.scope == Scope.PROJECT))
+            )
+            subj_key = part.base_electrical_key if part is not None else sha256
+
+            page_nums: list[int] = []
+            if attr_keys:
+                try:
+                    located = locate_in_datasheet(owner_db, sha256, " ".join(attr_keys), limit=3)
+                    page_nums = [h.page_num for h in located.hits]
+                except DatasheetError:
+                    page_nums = []
+            if not page_nums:
+                rows = owner_db.connection.execute(
+                    "SELECT page_num FROM datasheet_pages WHERE doc_sha256 = ? "
+                    "ORDER BY page_num ASC LIMIT 3",
+                    (sha256,),
+                ).fetchall()
+                page_nums = [int(r["page_num"]) for r in rows]
+
+            target_stores.add(item_scope)
+            items.append(
+                EnrichRequestItem(
+                    target=raw_target,
+                    subject_key=subj_key,
+                    attr_keys=attr_keys,
+                    doc_sha256=sha256,
+                    page_nums=page_nums,
+                    scope=item_scope,
+                    is_custom_nda=is_nda,
+                    category_id=part.category if part is not None else None,
+                )
+            )
+
+        # Enforce NDA remote-send guard across the entire batch before any other error.
+        eff_url, eff_host = resolve_endpoint(
+            eff_provider,
+            (model or "").strip() or "default",
+            endpoint,
+        )
+        _ = eff_url
+        assert_nda_endpoint_allowed(
+            items,
+            provider=eff_provider,
+            host=eff_host,
+            allow_remote_nda=allow_remote_nda,
+        )
+
+        if len(target_stores) > 1:
+            raise ValueError(
+                "Mixed global and project targets in one enrich batch; run separately with "
+                "--scope project or --scope global."
+            )
+
+        use_project = Scope.PROJECT in target_stores
+        eff_db = project_db if use_project else global_db
+        eff_blobs = project_blobs if use_project else global_blobs
+        if eff_db is None or eff_blobs is None:
+            raise ValueError("Target database/BlobStore is not initialized.")
+
+        in_rate, out_rate = DEFAULT_RATES_PER_1M[eff_provider]
+        budget = EnrichBudget(
+            max_cost_usd=max_cost_usd,
+            max_tokens=max_tokens,
+            estimated_input_cost_per_1m=in_rate,
+            estimated_output_cost_per_1m=out_rate,
+        )
+        report = run_enrich_batch(
+            items,
+            db=eff_db,
+            blobs=eff_blobs,
+            provider=eff_provider,
+            model=model,
+            endpoint=endpoint,
+            budget=budget,
+            allow_remote_nda=allow_remote_nda,
+            dry_run=dry_run,
+            secret_command=secret_cmd,
+        )
+        emit_envelope(
+            report.model_dump(mode="json"),
+            warnings=report.warnings,
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+        )
+    except NdaRemoteSendError as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.GATE_FAIL,
+            code="NDA_REMOTE_SEND_BLOCKED",
+        )
+    except EnricherConfigError as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+            code="ENRICHER_CONFIG_ERROR",
+        )
+    except (ConfigError, sqlite3.DatabaseError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    except (ValueError, BlobError, DatasheetError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
         )
     finally:
         if global_db is not None:

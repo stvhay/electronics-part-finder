@@ -158,8 +158,86 @@ _QUOTE_NUM_UNIT_RE = re.compile(
     r"|(?![A-Za-z0-9]))"
 )
 
-_SI_ENGINEERING_SCALES: tuple[float, ...] = tuple(10.0 ** (3 * k) for k in range(-5, 6))
-_CENTI_UNITS: frozenset[str] = frozenset({"pct", "m", ""})
+_DEFAULT_BARE_SCALES: tuple[float, ...] = (1e-3, 1.0, 1e3, 1e6)
+_UNIT_ALLOWED_BARE_SCALES: dict[str, tuple[float, ...]] = {
+    "ohm": (1e-3, 1.0, 1e3, 1e6),
+    "F": (1e-12, 1e-9, 1e-6, 1e-3, 1.0),
+    "H": (1e-9, 1e-6, 1e-3, 1.0),
+    "V": (1e-6, 1e-3, 1.0, 1e3),
+    "A": (1e-9, 1e-6, 1e-3, 1.0),
+    "W": (1e-6, 1e-3, 1.0, 1e3),
+    "Hz": (1.0, 1e3, 1e6, 1e9),
+    "bps": (1.0, 1e3, 1e6, 1e9),
+    "m": (1e-6, 1e-3, 1e-2, 1.0),
+    "s": (1e-12, 1e-9, 1e-6, 1e-3, 1.0),
+    "C": (1.0,),
+    "C_per_W": (1.0,),
+    "ppm_per_C": (1.0,),
+    "pct": (1.0, 1e-2),
+    "ppm": (1.0,),
+    "dB": (1.0,),
+    "dBm": (1.0,),
+}
+# Plausible SI value bounds used strictly to constrain unitless bare-number table-row scaling
+# (FU-010). Explicit unit-qualified matches bypass these bounds.
+_ATTR_PLAUSIBLE_RANGES: dict[str, tuple[float, float]] = {
+    "rds_on_ohm": (1e-4, 1e3),
+    "resistance_ohm": (1e-4, 1e10),
+    "esr_ohm": (1e-5, 1e3),
+    "dcr_ohm": (1e-5, 1e4),
+    "impedance_ohm": (1e-2, 1e6),
+    "capacitance_f": (1e-14, 1e2),
+    "capacitance_eff_f": (1e-14, 1e2),
+    "capacitance_j_f": (1e-15, 1e-5),
+    "c_iss_f": (1e-14, 1e-4),
+    "load_cap_f": (1e-13, 1e-8),
+    "inductance_h": (1e-10, 10.0),
+    "i_sat_a": (1e-4, 1e3),
+    "i_rms_a": (1e-4, 1e3),
+    "i_q_a": (1e-11, 1.0),
+    "i_sleep_a": (1e-11, 1.0),
+    "i_active_a": (1e-9, 1e2),
+    "i_b_a": (1e-15, 1e-2),
+    "i_d_cont_a": (1e-4, 1e3),
+    "i_out_max_a": (1e-4, 1e3),
+    "i_f_max_a": (1e-4, 1e3),
+    "v_os_v": (1e-9, 1.0),
+    "v_dropout_v": (1e-4, 10.0),
+    "v_f_v": (1e-2, 20.0),
+    "v_gs_th_v": (0.05, 20.0),
+    "v_gs_max_v": (0.5, 100.0),
+    "v_ds_max_v": (1.0, 1e4),
+    "v_in_min_v": (0.1, 1e3),
+    "v_in_max_v": (0.5, 1e4),
+    "v_out_min_v": (0.05, 1e3),
+    "v_out_max_v": (0.1, 1e4),
+    "v_rwm_v": (0.1, 1e3),
+    "v_br_v": (0.5, 1e4),
+    "v_clamp_v": (0.5, 2e4),
+    "max_height_m": (1e-5, 0.2),
+    "length_m": (1e-5, 1.0),
+    "width_m": (1e-5, 1.0),
+    "pitch_m": (1e-5, 0.1),
+    "pkg_ball_pitch_m": (1e-5, 0.01),
+    "mated_height_m": (1e-4, 0.5),
+    "temp_min_c": (-273.15, 150.0),
+    "temp_max_c": (-55.0, 500.0),
+    "operating_temp_c": (-273.15, 500.0),
+    "r_theta_ja_c_per_w": (0.1, 2000.0),
+    "tolerance_pct": (1e-4, 100.0),
+    "freq_hz": (1.0, 1e11),
+    "f_sw_hz": (10.0, 1e9),
+    "gbw_hz": (1.0, 1e11),
+    "srf_hz": (1e3, 1e11),
+    "clock_max_hz": (1e3, 1e11),
+}
+_SIGNED_RANGE_UNITS: frozenset[str] = frozenset({"C"})
+_UNIT_CONTEXT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9.])[A-Za-z%]+(?:/[A-Za-z]+)?(?![A-Za-z0-9])")
+_PRECEDED_BY_NUMBER_RE = re.compile(r"\d(?:\.\d+)?(?:[eE][+-]?\d+)?(?:[ \t]+|-)?$")
+_UNIT_HEADER_PREFIX_RE = re.compile(r"(?:unit\s*[:=]?|units\s*[:=]?)\s*$", re.IGNORECASE)
+_SINGLE_OR_AMBIGUOUS_UNIT_TOKENS: frozenset[str] = frozenset(
+    {"in", "a", "s", "m", "v", "f", "h", "w", "c", "g"}
+)
 _AMBIGUOUS_WORD_UNITS: frozenset[str] = frozenset({"in", "a", "s", "m"})
 _FALLBACK_UNIT_CASE: dict[str, str] = {
     "v": "V",
@@ -294,6 +372,64 @@ def _canonicalize_target_value(raw_val: float, raw_unit: str) -> tuple[float, st
     return (0.0 if raw_val == 0.0 else float(raw_val), unit)
 
 
+def _extract_quote_unit_scales(quote: str, target_unit: str) -> tuple[float, ...]:
+    """Detect explicit standalone unit-header context scales matching ``target_unit``."""
+    if not target_unit or target_unit not in _KNOWN_SI_CANONICAL_UNITS:
+        return ()
+    text = _normalize_preserve_case(quote)
+    detected: list[float] = []
+    for match in _UNIT_CONTEXT_TOKEN_RE.finditer(text):
+        token = match.group(0)
+        start, end = match.span()
+        before = text[:start]
+        if _PRECEDED_BY_NUMBER_RE.search(before):
+            continue
+        is_wrapped = (
+            start > 0
+            and end < len(text)
+            and (
+                (text[start - 1] == "(" and text[end] == ")")
+                or (text[start - 1] == "[" and text[end] == "]")
+            )
+        )
+        is_header_labeled = bool(
+            _UNIT_HEADER_PREFIX_RE.search(before) or (start > 0 and text[start - 1] == "/")
+        )
+        if token.lower() in _SINGLE_OR_AMBIGUOUS_UNIT_TOKENS and not (
+            is_wrapped or is_header_labeled
+        ):
+            continue
+        parsed = _try_parse_unit_quantity("1", token)
+        if parsed is None:
+            continue
+        scale, base_unit = parsed
+        if (
+            base_unit == target_unit
+            and math.isfinite(scale)
+            and scale > 0.0
+            and not any(
+                math.isclose(scale, existing, rel_tol=1e-9, abs_tol=0.0) for existing in detected
+            )
+        ):
+            detected.append(scale)
+    return tuple(detected)
+
+
+def _within_plausible_range(
+    target_val: float,
+    target_unit: str,
+    attr_key: str | None,
+) -> bool:
+    if not attr_key:
+        return True
+    bounds = _ATTR_PLAUSIBLE_RANGES.get(attr_key.strip().lower())
+    if bounds is None:
+        return True
+    lo, hi = bounds
+    probe = target_val if target_unit in _SIGNED_RANGE_UNITS else abs(target_val)
+    return lo <= probe <= hi
+
+
 def _quote_binds_number(
     target_val: float,
     target_unit: str,
@@ -302,8 +438,10 @@ def _quote_binds_number(
     *,
     rel_tol: float = 0.02,
     abs_tol: float = 1e-18,
+    attr_key: str | None = None,
+    quote_context_scales: tuple[float, ...] = (),
 ) -> bool:
-    # 1. Check unit-qualified SI quantities extracted from the quote.
+    # 1. Check unit-qualified SI quantities extracted from the quote (no plausible-range clamp).
     for q_val, q_unit in si_quantities:
         unit_compatible = (
             not target_unit or target_unit not in _KNOWN_SI_CANONICAL_UNITS or q_unit == target_unit
@@ -311,15 +449,20 @@ def _quote_binds_number(
         if unit_compatible and _numbers_match(target_val, q_val, rel_tol=rel_tol, abs_tol=abs_tol):
             return True
 
-    # 2. Check bare numeric tokens scaled by engineering SI prefixes (and 1e-2 for pct/length).
-    scales: tuple[float, ...] = (
-        (*_SI_ENGINEERING_SCALES, 1e-2) if target_unit in _CENTI_UNITS else _SI_ENGINEERING_SCALES
-    )
+    # 2. Check bare numeric tokens constrained by explicit table/quote unit context and
+    #    attribute plausible ranges (FU-010).
+    if quote_context_scales:
+        scales = quote_context_scales
+    else:
+        scales = _UNIT_ALLOWED_BARE_SCALES.get(target_unit, _DEFAULT_BARE_SCALES)
+
     for bare in bare_numbers:
         if target_val == 0.0:
             if bare == 0.0:
                 return True
             continue
+        if not _within_plausible_range(target_val, target_unit, attr_key):
+            return False
         for scale in scales:
             if _numbers_match(target_val, bare * scale, rel_tol=rel_tol, abs_tol=abs_tol):
                 return True
@@ -358,7 +501,15 @@ def validate_quote_for_claim(claim: SpecClaim, quote: str) -> tuple[bool, str | 
         raw_unit = str(val_json.get("unit", ""))
         target_val, target_unit = _canonicalize_target_value(raw_val, raw_unit)
         si_quantities, bare_numbers = _extract_quote_quantities(quote, claim_unit=target_unit)
-        if not _quote_binds_number(target_val, target_unit, si_quantities, bare_numbers):
+        context_scales = _extract_quote_unit_scales(quote, target_unit)
+        if not _quote_binds_number(
+            target_val,
+            target_unit,
+            si_quantities,
+            bare_numbers,
+            attr_key=claim.attr_key,
+            quote_context_scales=context_scales,
+        ):
             return (
                 False,
                 (
@@ -379,8 +530,16 @@ def validate_quote_for_claim(claim: SpecClaim, quote: str) -> tuple[bool, str | 
                 bounds.append((bound_name, b_val, b_unit))
         effective_unit = bounds[0][2] if bounds else raw_unit.strip()
         si_quantities, bare_numbers = _extract_quote_quantities(quote, claim_unit=effective_unit)
+        context_scales = _extract_quote_unit_scales(quote, effective_unit)
         for bound_name, b_val, b_unit in bounds:
-            if not _quote_binds_number(b_val, b_unit, si_quantities, bare_numbers):
+            if not _quote_binds_number(
+                b_val,
+                b_unit,
+                si_quantities,
+                bare_numbers,
+                attr_key=claim.attr_key,
+                quote_context_scales=context_scales,
+            ):
                 return (
                     False,
                     (

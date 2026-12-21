@@ -331,6 +331,17 @@ def _sanitize_caller_claim(claim: SpecClaim, *, expected_scope: Scope | None) ->
 
 
 def _needs_quote_verification(claim: SpecClaim) -> bool:
+    """Return True when a claim asserts datasheet provenance requiring quote verification.
+
+    FU-010 contract:
+    - ``datasheet_verified`` and ``datasheet_llm_unverified`` always undergo quote verification.
+    - ``analytical_estimate`` WITHOUT ``source_doc_sha256`` bypasses quote verification and
+      remains ``analytical_estimate`` / ``unverified`` (rejected if ``require_verified=True``).
+    - ``analytical_estimate`` WITH ``source_doc_sha256`` explicitly cites a datasheet source:
+      if the cited page text, substance, and value binding all verify cleanly, it is promoted
+      to ``datasheet_verified`` / ``cross_checked``; otherwise it is downgraded to
+      ``datasheet_llm_unverified`` / ``unverified`` (or rejected if ``require_verified=True``).
+    """
     return (
         claim.source_tier in (SourceTier.DATASHEET_VERIFIED, SourceTier.DATASHEET_LLM_UNVERIFIED)
         or claim.source_ref.source_doc_sha256 is not None
