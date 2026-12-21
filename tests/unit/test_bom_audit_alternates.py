@@ -232,9 +232,7 @@ def _build_jlcpcb_catalog(tmp_path: Path, rows: list[tuple[object, ...]]) -> Jlc
         )
         """
     )
-    conn.execute(
-        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)"
-    )
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute("INSERT INTO meta(key, value) VALUES ('format', 'source-db-v2')")
     conn.executemany(
         """
@@ -345,9 +343,7 @@ def test_bus_i2c_collision_and_allow_shared_exemption(tmp_path: Path) -> None:
 
         # Without allow_shared_addresses: both 0x68 and 0x70 collide.
         findings_all = check_bus_consistency(bom, global_db=db)
-        collisions_all = [
-            f for f in findings_all if f.code == RiskFlagCode.I2C_ADDRESS_COLLISION
-        ]
+        collisions_all = [f for f in findings_all if f.code == RiskFlagCode.I2C_ADDRESS_COLLISION]
         assert {f.details["address"] for f in collisions_all} == {"0x68", "0x70"}
         assert all(f.domain == RiskDomain.ELECTRICAL for f in collisions_all)
         assert all(f.severity == RiskSeverity.ERROR for f in collisions_all)
@@ -497,9 +493,7 @@ def test_bus_io_voltage_domain_mismatch_across_all_three_sources(tmp_path: Path)
 
         # No explicit BusConstraint -> infers 1.8V ± 10% from bus_segment "I2C1_1V8".
         findings = check_bus_consistency(bom, global_db=db)
-        mismatches = [
-            f for f in findings if f.code == RiskFlagCode.IO_VOLTAGE_DOMAIN_MISMATCH
-        ]
+        mismatches = [f for f in findings if f.code == RiskFlagCode.IO_VOLTAGE_DOMAIN_MISMATCH]
         assert {f.line_id for f in mismatches} == {"U1", "U2", "U3", "U4"}
         assert all(f.severity == RiskSeverity.ERROR for f in mismatches)
         assert all(f.domain == RiskDomain.ELECTRICAL for f in mismatches)
@@ -827,15 +821,11 @@ def test_audit_bom_errata_ack_lifecycle_severity_second_source_and_strict(tmp_pa
             is_custom_nda=True,
         )
         proj_db.upsert_part(pb)
-        proj_db.upsert_offer(
-            _make_offer(pb.part_id, provider="digikey", sku="DK-B", stock_qty=100)
-        )
+        proj_db.upsert_offer(_make_offer(pb.part_id, provider="digikey", sku="DK-B", stock_qty=100))
         # Approved alternate provides stocked second source for Part B.
         pb_alt = _make_part(mfr_norm="acme", mpn="CUSTOM-PMIC-ALT", package_code="QFN-4")
         db.upsert_part(pb_alt)
-        db.upsert_offer(
-            _make_offer(pb_alt.part_id, provider="mouser", sku="MS-ALT", stock_qty=100)
-        )
+        db.upsert_offer(_make_offer(pb_alt.part_id, provider="mouser", sku="MS-ALT", stock_qty=100))
         upsert_pinmap(
             proj_db,
             _make_pinmap(
@@ -946,9 +936,7 @@ def test_audit_bom_errata_ack_lifecycle_severity_second_source_and_strict(tmp_pa
             )
             res_eol = audit_bom(bom_eol, global_db=ro_global, strict=False, now=_NOW)
             assert res_eol.ok is False
-            lc_flags = [
-                f for f in res_eol.all_flags if f.code == RiskFlagCode.LIFECYCLE_NRND_EOL
-            ]
+            lc_flags = [f for f in res_eol.all_flags if f.code == RiskFlagCode.LIFECYCLE_NRND_EOL]
             assert len(lc_flags) == 1
             assert lc_flags[0].severity == RiskSeverity.ERROR
         finally:
@@ -1082,9 +1070,7 @@ def test_find_alternates_ranking_order_and_four_source_merge(tmp_path: Path) -> 
             )
         )
         db.insert_claim(
-            _make_claim(
-                c_relayout.base_electrical_key, "i_out_max_a", {"value": 0.3, "unit": "A"}
-            )
+            _make_claim(c_relayout.base_electrical_key, "i_out_max_a", {"value": 0.3, "unit": "A"})
         )
         upsert_pinmap(
             db,
@@ -1357,8 +1343,7 @@ def test_find_alternates_strict_nda_isolation_zero_global_writes_and_no_live_lea
         # Drop-in project alternate ranks ahead of global unverified neighbor.
         assert [c.mpn for c in report.candidates] == ["NDA-MODEM-X2", "PUBLIC-MODEM-1"]
         assert (
-            report.candidates[0].pin_compatibility
-            == PinCompatibilityClass.DROP_IN_PIN_COMPATIBLE
+            report.candidates[0].pin_compatibility == PinCompatibilityClass.DROP_IN_PIN_COMPATIBLE
         )
 
         # Verify global DB still contains zero NDA rows and zero alias rows.
@@ -1524,5 +1509,171 @@ def test_audit_group_category_min_trust_dnp_and_require_ecad_toggle(tmp_path: Pa
         ecad_err = [f for f in res_verified.all_flags if f.code == RiskFlagCode.MISSING_ECAD]
         assert len(ecad_err) == 1
         assert ecad_err[0].severity == RiskSeverity.ERROR
+    finally:
+        db.close()
+
+
+def test_audit_glue_r2_same_line_dual_supply_max_only_and_mfr_mismatch(
+    tmp_path: Path,
+) -> None:
+    db = _new_db(tmp_path / "kb.sqlite")
+    try:
+        # 1. Sensor with claim listing two selectable I2C addresses [72, 73]
+        sensor = _make_part(
+            mfr_norm="texas_instruments",
+            mfr_display="Texas Instruments",
+            mpn="TMP102",
+            package_code="SOT563",
+        )
+        db.upsert_part(sensor)
+        db.insert_claim(
+            _make_claim(
+                sensor.base_electrical_key,
+                "i2c_addresses",
+                {"values": [72, 73]},
+                value_type=ValueType.LIST,
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+            )
+        )
+
+        # 2. Dual-supply part: core VDD on VDD_3V3, VDDIO/SDA/SCL with power_domain=None
+        dual = _make_part(
+            mfr_norm="bosch",
+            mfr_display="Bosch",
+            mpn="DUAL1",
+            package_code="LGA-14",
+        )
+        db.upsert_part(dual)
+        upsert_pinmap(
+            db,
+            PinMap(
+                base_electrical_key=dual.base_electrical_key,
+                package_code="LGA-14",
+                pin_count=4,
+                primary_source_tier=SourceTier.DATASHEET_VERIFIED,
+                pins=[
+                    PinRecord(
+                        pin_number="1",
+                        pin_name="VDD",
+                        direction=PinDirection.POWER_IN,
+                        power_domain="VDD_3V3",
+                        source_tier=SourceTier.DATASHEET_VERIFIED,
+                    ),
+                    PinRecord(
+                        pin_number="2",
+                        pin_name="VDDIO",
+                        direction=PinDirection.POWER_IN,
+                        power_domain=None,
+                        source_tier=SourceTier.DATASHEET_VERIFIED,
+                    ),
+                    PinRecord(
+                        pin_number="3",
+                        pin_name="SDA",
+                        direction=PinDirection.BIDIR,
+                        power_domain=None,
+                        source_tier=SourceTier.DATASHEET_VERIFIED,
+                    ),
+                    PinRecord(
+                        pin_number="4",
+                        pin_name="SCL",
+                        direction=PinDirection.IN,
+                        power_domain=None,
+                        source_tier=SourceTier.DATASHEET_VERIFIED,
+                    ),
+                ],
+            ),
+        )
+
+        # 3. Acme AA101 with I2C claim (must NOT match BOM line claiming Texas Instruments)
+        acme_aa = _make_part(
+            mfr_norm="acme",
+            mfr_display="Acme",
+            mpn="AA101",
+            package_code="QFN-8",
+        )
+        db.upsert_part(acme_aa)
+        db.insert_claim(
+            _make_claim(
+                acme_aa.base_electrical_key,
+                "i2c_address",
+                {"value": "0x50"},
+                value_type=ValueType.ENUM,
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+            )
+        )
+
+        constraints = ConstraintsDocument(
+            buses=[
+                BusConstraint(bus_segment="I2C1_1V8", nominal_voltage_v=1.8),
+                BusConstraint(bus_segment="I2C_MAX", max_voltage_v=1.8),
+            ]
+        )
+
+        # qty=2 with claim [72, 73] -> 0 collisions; dual-supply absent I/O domain -> 0 mismatches
+        bom_ok = BomDocument(
+            project_name="r2-ok",
+            lines=[
+                BomLine(
+                    refdes=["U1", "U2"],
+                    qty_per_board=2,
+                    mpn="TMP102",
+                    manufacturer="Texas Instruments",
+                    bus_segment="I2C1_1V8",
+                ),
+                BomLine(
+                    refdes=["U3"],
+                    mpn="DUAL1",
+                    manufacturer="Bosch",
+                    package_code="LGA-14",
+                    bus_segment="I2C1_1V8",
+                ),
+            ],
+        )
+        flags_ok = check_bus_consistency(bom_ok, constraints=constraints, global_db=db)
+        assert flags_ok == []
+
+        # qty=3 with claim [72, 73] -> exactly 1 collision (not 2!)
+        # max-only bus constraint (1.8V) with 3.3V io_voltage_v -> clean mismatch (no TypeError)
+        # explicit TI manufacturer for AA101 -> does NOT pull Acme's 0x50 claim
+        bom_bad = BomDocument(
+            project_name="r2-bad",
+            lines=[
+                BomLine(
+                    refdes=["U1", "U2", "U3"],
+                    qty_per_board=3,
+                    mpn="TMP102",
+                    manufacturer="Texas Instruments",
+                    bus_segment="I2C1_1V8",
+                ),
+                BomLine(
+                    refdes=["U4"],
+                    mpn="HIGHV",
+                    bus_segment="I2C_MAX",
+                    io_voltage_v=3.3,
+                ),
+                BomLine(
+                    refdes=["U5"],
+                    mpn="AA101",
+                    manufacturer="Texas Instruments",
+                    bus_segment="I2C_MAX",
+                ),
+                BomLine(
+                    refdes=["U6"],
+                    mpn="OTHER50",
+                    bus_segment="I2C_MAX",
+                    i2c_address="0x50",
+                ),
+            ],
+        )
+        flags_bad = check_bus_consistency(bom_bad, constraints=constraints, global_db=db)
+        coll = [f for f in flags_bad if f.code == RiskFlagCode.I2C_ADDRESS_COLLISION]
+        assert len(coll) == 1
+        assert coll[0].line_id == "U1,U2,U3"
+        assert coll[0].details["same_line"] is True
+
+        v_err = [f for f in flags_bad if f.code == RiskFlagCode.IO_VOLTAGE_DOMAIN_MISMATCH]
+        assert len(v_err) == 1
+        assert v_err[0].line_id == "U4"
+        assert "<= 1.8 V" in v_err[0].message
     finally:
         db.close()

@@ -32,7 +32,9 @@ from epf.bom.models import (
     BomLine,
     BomSchemaError,
     compute_attrition,
+    contains_private_path,
     normalize_i2c_address,
+    sanitize_private_text,
 )
 from epf.core.db import Database
 from epf.core.models import CanonicalPart, DistributorOffer, EpfModel, PcbaTier, Scope
@@ -456,7 +458,7 @@ def _parse_i2c_addresses(raw: Any, context: str) -> tuple[str | None, list[str]]
         if not text:
             return (None, [])
         items = [tok.strip() for tok in re.split(r"[,;]+", text) if tok.strip()]
-    elif isinstance(raw, int):
+    elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
         items = [raw]
     elif isinstance(raw, (list, tuple, set)):
         items = list(raw)
@@ -596,6 +598,12 @@ def _merge_row_into_bucket(
         )
         return
 
+    overlap = {r.upper() for r in existing.refdes} & {r.upper() for r in refdes}
+    if overlap:
+        dup_tokens = sorted(r for r in refdes if r.upper() in overlap)
+        raise BomSchemaError(
+            f"Duplicate reference designator(s) in BOM import: {', '.join(dup_tokens)}"
+        )
     existing.refdes.update(refdes)
     existing.qty_per_board += qty_per_board
     if existing.manufacturer is None and manufacturer is not None:
@@ -645,8 +653,7 @@ def _map_csv_headers(raw_headers: Sequence[str]) -> dict[str, list[int]]:
         priority = _ALIAS_PRIORITY.get(norm, 999)
         grouped.setdefault(field, []).append((priority, idx))
     return {
-        field: [col_idx for _, col_idx in sorted(entries)]
-        for field, entries in grouped.items()
+        field: [col_idx for _, col_idx in sorted(entries)] for field, entries in grouped.items()
     }
 
 
@@ -794,10 +801,13 @@ def _import_csv_common(
             notes=notes,
         )
 
-    return BomDocument(
-        project_name=_resolve_project_name(path, project_name),
-        lines=_finalize_merged_lines(buckets),
-    )
+    try:
+        return BomDocument(
+            project_name=_resolve_project_name(path, project_name),
+            lines=_finalize_merged_lines(buckets),
+        )
+    except ValidationError as exc:
+        raise BomSchemaError(f"Invalid BOM schema in {path}: {exc}") from exc
 
 
 def import_bom_kicad_csv(path: Path, *, project_name: str | None = None) -> BomDocument:
@@ -939,9 +949,7 @@ def import_bom_kicad_xml(path: Path, *, project_name: str | None = None) -> BomD
             extracted["package_code"][1] if "package_code" in extracted else None
         )
         manufacturer = extracted["manufacturer"][1] if "manufacturer" in extracted else None
-        description = (
-            extracted["description"][1] if "description" in extracted else libsource_desc
-        )
+        description = extracted["description"][1] if "description" in extracted else libsource_desc
         category = extracted["category"][1] if "category" in extracted else None
         group = extracted["group"][1] if "group" in extracted else None
         bus_segment = extracted["bus_segment"][1] if "bus_segment" in extracted else None
@@ -985,10 +993,13 @@ def import_bom_kicad_xml(path: Path, *, project_name: str | None = None) -> BomD
             notes=notes,
         )
 
-    return BomDocument(
-        project_name=_resolve_project_name(path, project_name),
-        lines=_finalize_merged_lines(buckets),
-    )
+    try:
+        return BomDocument(
+            project_name=_resolve_project_name(path, project_name),
+            lines=_finalize_merged_lines(buckets),
+        )
+    except ValidationError as exc:
+        raise BomSchemaError(f"Invalid BOM schema in {path}: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1122,10 +1133,13 @@ def import_bom_json(path: Path, *, project_name: str | None = None) -> BomDocume
 
     if isinstance(parsed, list):
         lines = [_normalize_json_line(item, f"{path}:lines[{i}]") for i, item in enumerate(parsed)]
-        return BomDocument(
-            project_name=_resolve_project_name(path, project_name),
-            lines=lines,
-        )
+        try:
+            return BomDocument(
+                project_name=_resolve_project_name(path, project_name),
+                lines=lines,
+            )
+        except ValidationError as exc:
+            raise BomSchemaError(f"Invalid BOM JSON schema in {path}: {exc}") from exc
 
     if not isinstance(parsed, dict):
         raise BomSchemaError(f"Expected JSON object or array at root of {path}")
@@ -1143,8 +1157,7 @@ def import_bom_json(path: Path, *, project_name: str | None = None) -> BomDocume
     ):
         raw_lines = parsed["lines"]
         validated_lines = [
-            _normalize_json_line(item, f"{path}:lines[{i}]")
-            for i, item in enumerate(raw_lines)
+            _normalize_json_line(item, f"{path}:lines[{i}]") for i, item in enumerate(raw_lines)
         ]
         doc_payload = dict(parsed)
         doc_payload["lines"] = [line.model_dump(mode="python") for line in validated_lines]
@@ -1157,13 +1170,10 @@ def import_bom_json(path: Path, *, project_name: str | None = None) -> BomDocume
 
     # Simplified {"lines": [...]} or exported JSON payload.
     if "lines" not in parsed or not isinstance(parsed["lines"], list):
-        raise BomSchemaError(
-            f"JSON BOM object in {path} must contain a 'lines' array"
-        )
+        raise BomSchemaError(f"JSON BOM object in {path} must contain a 'lines' array")
 
     lines = [
-        _normalize_json_line(item, f"{path}:lines[{i}]")
-        for i, item in enumerate(parsed["lines"])
+        _normalize_json_line(item, f"{path}:lines[{i}]") for i, item in enumerate(parsed["lines"])
     ]
     resolved_name = (
         project_name.strip()
@@ -1375,9 +1385,7 @@ def _select_lcsc_and_tier(
             cand_mfr = canonicalize_manufacturer(line.manufacturer)
             explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
         candidates = (
-            jlcpcb_catalog.lookup_by_mpn(line.mpn, line.manufacturer)
-            if line.manufacturer
-            else []
+            jlcpcb_catalog.lookup_by_mpn(line.mpn, line.manufacturer) if line.manufacturer else []
         )
         if not candidates:
             mpn_only = jlcpcb_catalog.lookup_by_mpn(line.mpn)
@@ -1423,24 +1431,31 @@ def _resolve_line(
     else:
         part, offers = _lookup_part_readonly(global_db, line.mpn, line.manufacturer)
 
-    is_nda = (
-        line.scope == Scope.PROJECT
-        or (part is not None and (part.is_custom_nda or part.scope == Scope.PROJECT))
+    is_nda = line.scope == Scope.PROJECT or (
+        part is not None and (part.is_custom_nda or part.scope == Scope.PROJECT)
     )
 
-    manufacturer = (
-        line.manufacturer
-        or (part.manufacturer_display if part is not None and part.manufacturer_display else "")
+    manufacturer = line.manufacturer or (
+        part.manufacturer_display if part is not None and part.manufacturer_display else ""
     )
+    manufacturer = sanitize_private_text(manufacturer, replacement="") or ""
     package_code = line.package_code or (part.package_code if part is not None else None) or ""
+    package_code = sanitize_private_text(package_code, replacement="") or ""
     category = line.category or (part.category if part is not None else None) or ""
+    category = sanitize_private_text(category, replacement="") or ""
     if is_nda:
         description = _NDA_REDACTED_LABEL
     else:
-        description = line.description or (part.description if part is not None else None) or ""
+        raw_desc = line.description or (part.description if part is not None else None) or ""
+        description = sanitize_private_text(raw_desc, replacement="") or ""
 
     digikey_sku = _select_digikey_sku(line, offers)
+    if contains_private_path(digikey_sku):
+        digikey_sku = ""
     lcsc_code, pcba_tier = _select_lcsc_and_tier(line, offers, jlcpcb_catalog)
+    if contains_private_path(lcsc_code):
+        lcsc_code = ""
+        pcba_tier = PcbaTier.NONE
 
     return _ResolvedLine(
         line=line,
@@ -1544,7 +1559,7 @@ def export_bom_digikey_csv(
                 f"Line {line.line_id} ({line.mpn}): NDA/project-scoped metadata redacted."
             )
         else:
-            notes = line.notes or ""
+            notes = sanitize_private_text(line.notes, replacement="") or ""
 
         if not resolved.digikey_sku:
             warnings.append(f"Line {line.line_id} ({line.mpn}): no DigiKey SKU resolved.")
@@ -1739,9 +1754,7 @@ def export_bom_csv(
         )
         if line.dnp:
             row_build_qty = 0
-            tier_label = (
-                resolved.pcba_tier.value if resolved.lcsc_code else "missing"
-            )
+            tier_label = resolved.pcba_tier.value if resolved.lcsc_code else "missing"
         else:
             row_build_qty, _ = _compute_order_qty(
                 bom,
@@ -1827,9 +1840,7 @@ def export_bom_json(
         if line.dnp:
             order_qty = 0
             attrition_qty = 0
-            tier_label = (
-                resolved.pcba_tier.value if resolved.lcsc_code else "missing"
-            )
+            tier_label = resolved.pcba_tier.value if resolved.lcsc_code else "missing"
         else:
             order_qty, attrition_qty = _compute_order_qty(
                 bom,
@@ -1865,7 +1876,7 @@ def export_bom_json(
                 "manufacturer": resolved.manufacturer or None,
                 "mpn": line.mpn,
                 "nda_redacted": resolved.is_nda,
-                "notes": None if resolved.is_nda else line.notes,
+                "notes": None if resolved.is_nda else sanitize_private_text(line.notes),
                 "package_code": resolved.package_code or None,
                 "pcba_tier": tier_label,
                 "qty_per_board": line.qty_per_board,

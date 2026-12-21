@@ -106,20 +106,35 @@ def _find_part_readonly(
     mpn_norm = normalize_mpn(mpn)
     if not mpn_norm:
         return None
-    if manufacturer:
+    explicit_mfr_norm: str | None = None
+    if manufacturer and manufacturer.strip():
         mfg_norm = canonicalize_manufacturer(manufacturer)
+        explicit_mfr_norm = mfg_norm if mfg_norm != "unknown" else None
         exact = db.find_part_by_mpn(mfg_norm, mpn_norm)
         if exact is not None:
             return exact
-    row = db.connection.execute(
-        """
-        SELECT * FROM parts
-        WHERE mpn_norm = ? OR UPPER(mpn_display) = UPPER(?)
-        ORDER BY updated_at DESC
-        LIMIT 1
-        """,
-        (mpn_norm, mpn.strip()),
-    ).fetchone()
+    if explicit_mfr_norm is not None:
+        # Never silently fall back to a different known manufacturer's candidate.
+        row = db.connection.execute(
+            """
+            SELECT * FROM parts
+            WHERE (mpn_norm = ? OR UPPER(mpn_display) = UPPER(?))
+              AND manufacturer_norm = 'unknown'
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (mpn_norm, mpn.strip()),
+        ).fetchone()
+    else:
+        row = db.connection.execute(
+            """
+            SELECT * FROM parts
+            WHERE mpn_norm = ? OR UPPER(mpn_display) = UPPER(?)
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (mpn_norm, mpn.strip()),
+        ).fetchone()
     return db._row_to_part(row) if row is not None else None
 
 
@@ -147,9 +162,7 @@ def _lookup_local_candidate(
     proj_part = (
         _find_part_readonly(project_db, mpn, manufacturer) if project_db is not None else None
     )
-    glob_part = (
-        _find_part_readonly(global_db, mpn, manufacturer) if global_db is not None else None
-    )
+    glob_part = _find_part_readonly(global_db, mpn, manufacturer) if global_db is not None else None
 
     offers: list[DistributorOffer] = []
     claims: list[SpecClaim] = []
@@ -181,14 +194,21 @@ def _lookup_local_candidate(
     primary = proj_part or glob_part
 
     if jlcpcb_catalog is not None and jlcpcb_catalog.status().exists:
+        explicit_mfr_norm: str | None = None
+        if manufacturer and manufacturer.strip():
+            cand_mfr = canonicalize_manufacturer(manufacturer)
+            explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
         jlc_hits = jlcpcb_catalog.lookup_by_mpn(
             normalize_mpn(mpn),
-            manufacturer_norm=(
-                canonicalize_manufacturer(manufacturer) if manufacturer else None
-            ),
+            manufacturer_norm=(canonicalize_manufacturer(manufacturer) if manufacturer else None),
         )
         if not jlc_hits and manufacturer:
-            jlc_hits = jlcpcb_catalog.lookup_by_mpn(normalize_mpn(mpn))
+            mpn_only = jlcpcb_catalog.lookup_by_mpn(normalize_mpn(mpn))
+            jlc_hits = (
+                [c for c in mpn_only if c.part.manufacturer_norm == "unknown"]
+                if explicit_mfr_norm is not None
+                else mpn_only
+            )
         for cand in jlc_hits:
             if primary is None:
                 primary = cand.part
@@ -508,13 +528,11 @@ def find_alternates(
     primary_part = primary_cand.part if primary_cand is not None else None
     primary_base_key = primary_part.base_electrical_key if primary_part is not None else None
     primary_pkg = (
-        (bom_line.package_code if bom_line is not None and bom_line.package_code else None)
-        or (primary_part.package_code if primary_part is not None else None)
-    )
+        bom_line.package_code if bom_line is not None and bom_line.package_code else None
+    ) or (primary_part.package_code if primary_part is not None else None)
     primary_category = (
-        (bom_line.category if bom_line is not None and bom_line.category else None)
-        or (primary_part.category if primary_part is not None else None)
-    )
+        bom_line.category if bom_line is not None and bom_line.category else None
+    ) or (primary_part.category if primary_part is not None else None)
     primary_mfr_norm = (
         primary_part.manufacturer_norm
         if primary_part is not None
@@ -524,12 +542,9 @@ def find_alternates(
             else None
         )
     )
-    primary_is_project_nda = (
-        (bom_line is not None and bom_line.scope == Scope.PROJECT)
-        or (
-            primary_part is not None
-            and (primary_part.scope == Scope.PROJECT or primary_part.is_custom_nda)
-        )
+    primary_is_project_nda = (bom_line is not None and bom_line.scope == Scope.PROJECT) or (
+        primary_part is not None
+        and (primary_part.scope == Scope.PROJECT or primary_part.is_custom_nda)
     )
 
     primary_pinmap: PinMap | None = None
@@ -611,15 +626,11 @@ def find_alternates(
                     sub_res = prov.get_substitutions(queried_mpn)
                 except MissingCredentialsError as exc:
                     degraded = True
-                    warnings.append(
-                        f"MISSING_CREDENTIALS ({prov.provider_name}): {exc}"
-                    )
+                    warnings.append(f"MISSING_CREDENTIALS ({prov.provider_name}): {exc}")
                     continue
                 except QuotaExhaustedError as exc:
                     degraded = True
-                    warnings.append(
-                        f"RATE_LIMIT_EXHAUSTED ({prov.provider_name}): {exc}"
-                    )
+                    warnings.append(f"RATE_LIMIT_EXHAUSTED ({prov.provider_name}): {exc}")
                     continue
                 except PartNotFoundError as exc:
                     degraded = True
@@ -807,9 +818,7 @@ def find_alternates(
             recorded_sources: set[str] = set()
             for key in cand_mpn_keys:
                 recorded_sources.update(sources_by_mpn.get(key, set()))
-            cand_sources = sorted(
-                recorded_sources | {o.provider.lower() for o in cand.offers}
-            )
+            cand_sources = sorted(recorded_sources | {o.provider.lower() for o in cand.offers})
 
             reports.append(
                 AlternateCandidateReport(

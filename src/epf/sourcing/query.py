@@ -54,9 +54,7 @@ from epf.sourcing.quota import (
 if TYPE_CHECKING:
     from epf.sourcing.jlcpcb import JlcpcbCatalog
 
-VALID_SOURCES: frozenset[str] = frozenset(
-    {"auto", "local", "jlcpcb", "lcsc", "digikey", "mouser"}
-)
+VALID_SOURCES: frozenset[str] = frozenset({"auto", "local", "jlcpcb", "lcsc", "digikey", "mouser"})
 
 # Hook signature allowing epf.openness.gate to plug in without circular imports:
 # (part, policy_name) -> (verdict_str, reasons)
@@ -236,9 +234,7 @@ def _parse_condition_list(raw_conds: str) -> dict[str, Any]:
         if not item:
             continue
         if "=" not in item:
-            raise ConstraintParseError(
-                f"Malformed condition {item!r}; expected key=value."
-            )
+            raise ConstraintParseError(f"Malformed condition {item!r}; expected key=value.")
         k_raw, v_raw = item.split("=", 1)
         k_norm = k_raw.strip().lower()
         if not k_norm:
@@ -264,8 +260,7 @@ def parse_constraint(expr: str) -> ParsedConstraint:
     match = _CONSTRAINT_RE.match(expr)
     if not match:
         raise ConstraintParseError(
-            f"Invalid constraint expression {expr!r}; "
-            "expected '<attr>[@cond=val] <op> <value>'."
+            f"Invalid constraint expression {expr!r}; expected '<attr>[@cond=val] <op> <value>'."
         )
     attr_key = match.group("attr").strip().lower()
     raw_conds = match.group("conds")
@@ -474,11 +469,7 @@ def _fallback_openness_eval(
             OpennessClass.OPEN_DRIVER_REDISTRIBUTABLE_BLOB,
         ):
             return ConstraintVerdict.PASS, [f"openness_class={cls.value}"]
-        code = (
-            "NDA_LOCKED_SILICON"
-            if cls == OpennessClass.NDA_LOCKED
-            else "NO_MAINLINE_DRIVER"
-        )
+        code = "NDA_LOCKED_SILICON" if cls == OpennessClass.NDA_LOCKED else "NO_MAINLINE_DRIVER"
         return ConstraintVerdict.FAIL, [code, f"openness_class={cls.value}"]
 
     if pol in ("open-phone-pragmatic", "pragmatic"):
@@ -491,11 +482,7 @@ def _fallback_openness_eval(
             if cls == OpennessClass.OPEN_DRIVER_VENDOR_BLOB:
                 reasons.append("VENDOR_BLOB_WARNING")
             return ConstraintVerdict.PASS, reasons
-        code = (
-            "NDA_LOCKED_SILICON"
-            if cls == OpennessClass.NDA_LOCKED
-            else "NO_MAINLINE_DRIVER"
-        )
+        code = "NDA_LOCKED_SILICON" if cls == OpennessClass.NDA_LOCKED else "NO_MAINLINE_DRIVER"
         return ConstraintVerdict.FAIL, [code, f"openness_class={cls.value}"]
 
     # embedded-zephyr or custom fallback
@@ -682,10 +669,7 @@ def evaluate_part(
         if label not in missing_attrs:
             missing_attrs.append(label)
         if has_datasheet:
-            hint = (
-                f"Datasheet available; run `epf datasheet locate {part.mpn_display} "
-                f"'{label}'`"
-            )
+            hint = f"Datasheet available; run `epf datasheet locate {part.mpn_display} '{label}'`"
         else:
             hint = (
                 f"Missing spec '{label}'; run `epf part get {part.mpn_display}` "
@@ -703,9 +687,7 @@ def evaluate_part(
             openness_verdict = _coerce_openness_verdict(raw_v)
             openness_reasons = list(raw_reasons)
         else:
-            openness_verdict, openness_reasons = _fallback_openness_eval(
-                part, openness_policy
-            )
+            openness_verdict, openness_reasons = _fallback_openness_eval(part, openness_policy)
         if openness_verdict == ConstraintVerdict.UNKNOWN_OPENNESS:
             open_hint = (
                 f"Openness unverified; run `epf openness check {part.mpn_display} "
@@ -913,9 +895,7 @@ def _collect_local_claims(
         if proj_part is not None:
             proj_offers = project_db.get_offers_for_part(proj_part.part_id)
             seen_ok = {(o.provider, o.distributor_sku) for o in offers}
-            offers.extend(
-                o for o in proj_offers if (o.provider, o.distributor_sku) not in seen_ok
-            )
+            offers.extend(o for o in proj_offers if (o.provider, o.distributor_sku) not in seen_ok)
             proj_claims = _load_active_claims(project_db, proj_part)
             seen_cids = {c.claim_id for c in claims}
             claims.extend(c for c in proj_claims if c.claim_id not in seen_cids)
@@ -1013,6 +993,7 @@ def search_parts(
     provider: ProviderAdapter | None = None,
     providers: Sequence[ProviderAdapter] | None = None,
     provider_factory: Callable[[], Sequence[ProviderAdapter]] | None = None,
+    close_factory_providers: bool = True,
     jlcpcb_catalog: JlcpcbCatalog | None = None,
     budgeter: RateLimitBudgeter | None = None,
     query: str = "",
@@ -1036,9 +1017,7 @@ def search_parts(
     """Run 3-tier search funnel: Local KB -> Offline JLCPCB -> Live DigiKey/Mouser."""
     src = _normalize_source_name(source)
     if sort is not None and sort.strip().lower() not in ("verdict", "price", "stock", "mpn"):
-        raise ValueError(
-            f"Invalid sort {sort!r}; expected 'verdict', 'price', 'stock', or 'mpn'."
-        )
+        raise ValueError(f"Invalid sort {sort!r}; expected 'verdict', 'price', 'stock', or 'mpn'.")
     bounded_limit = max(1, min(100, limit))
     parsed_constraints = [parse_constraint(expr) for expr in where]
 
@@ -1169,11 +1148,7 @@ def search_parts(
                 )
 
             # If any live provider degraded and JLCPCB wasn't checked yet, consult offline Tier 1.
-            if (
-                degraded
-                and not jlc_queried
-                and jlcpcb_catalog is not None
-            ):
+            if degraded and not jlc_queried and jlcpcb_catalog is not None:
                 jlc_hits, jlc_warnings, jlc_stale = _query_jlcpcb_tier(
                     jlcpcb_catalog,
                     global_db=global_db,
@@ -1202,7 +1177,7 @@ def search_parts(
                 elif last_fatal_exc is not None:
                     raise last_fatal_exc
     finally:
-        if factory_created:
+        if factory_created and close_factory_providers:
             _close_factory_providers(factory_created)
 
     now = clock()
@@ -1369,6 +1344,7 @@ def get_part_with_fallback(
     provider: ProviderAdapter | None = None,
     providers: Sequence[ProviderAdapter] | None = None,
     provider_factory: Callable[[], Sequence[ProviderAdapter]] | None = None,
+    close_factory_providers: bool = True,
     jlcpcb_catalog: JlcpcbCatalog | None = None,
     budgeter: RateLimitBudgeter | None = None,
     source: str = "auto",
@@ -1394,9 +1370,7 @@ def get_part_with_fallback(
 
     collected: list[PartCandidate] = []
     if local_hit is not None and src != "jlcpcb":
-        collected.append(
-            PartCandidate(part=local_hit[0], offers=local_hit[1], claims=local_hit[2])
-        )
+        collected.append(PartCandidate(part=local_hit[0], offers=local_hit[1], claims=local_hit[2]))
 
     jlc_queried = False
     if jlcpcb_catalog is not None and src in ("auto", "jlcpcb"):
@@ -1456,14 +1430,8 @@ def get_part_with_fallback(
                     )
                     warnings.append(f"UPSTREAM_ERROR: {exc}")
 
-            if (
-                degraded
-                and not jlc_queried
-                and jlcpcb_catalog is not None
-            ):
-                jlc_hits, jlc_warnings, jlc_stale = _lookup_jlcpcb_part(
-                    jlcpcb_catalog, mpn_or_sku
-                )
+            if degraded and not jlc_queried and jlcpcb_catalog is not None:
+                jlc_hits, jlc_warnings, jlc_stale = _lookup_jlcpcb_part(jlcpcb_catalog, mpn_or_sku)
                 warnings.extend(jlc_warnings)
                 stale = stale or jlc_stale
                 collected.extend(jlc_hits)
@@ -1476,7 +1444,7 @@ def get_part_with_fallback(
                 elif last_fatal_exc is not None:
                     raise last_fatal_exc
     finally:
-        if factory_created:
+        if factory_created and close_factory_providers:
             _close_factory_providers(factory_created)
 
     if not collected:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
-import re
 import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -30,6 +29,8 @@ from epf.bom.models import (
     LinePriceTier,
     OfferAllocation,
     RiskFlagCode,
+    contains_private_path,
+    sanitize_private_text,
 )
 from epf.core.db import Database
 from epf.core.models import (
@@ -51,17 +52,6 @@ from epf.silicon_truth.pinmap_store import get_pinmap, list_pinmaps
 from epf.silicon_truth.specs import SpecService
 
 _HASH_CHUNK_BYTES = 65536
-
-# Pattern matching private local paths (POSIX/Windows absolute, ~/, ../, UNC, file:/, .epf).
-_PRIVATE_PATH_RE = re.compile(
-    r"(?:file:/+[^\s'\"<>]+|"
-    r"(?:^|[\s'\"(,=])~[/\\][^\s'\"<>]+|"
-    r"(?:^|[\s'\"(,=])\.\.[/\\][^\s'\"<>]+|"
-    r"\\\\[^\s'\"<>\\]+\\[^\s'\"<>]+|"
-    r"(?:^|[\s'\"(,=])(?:/[A-Za-z0-9._-]+){2,}|"
-    r"[A-Za-z]:[/\\][^\s'\"<>]+|"
-    r"\.epf[/\\](?:blobs|local\.sqlite)[^\s'\"<>]*)"
-)
 
 _VERDICT_SEVERITY_RANK: dict[ConstraintVerdict, int] = {
     ConstraintVerdict.PASS: 0,
@@ -115,20 +105,12 @@ def _table_exists(db: Database, table_name: str) -> bool:
 
 
 def _contains_private_path(value: str) -> bool:
-    if not value:
-        return False
-    if Path(value).is_absolute():
-        return True
-    return bool(_PRIVATE_PATH_RE.search(value))
+    return contains_private_path(value)
 
 
 def _sanitize_nda_text(value: str | None) -> str | None:
     """Strip any local filesystem / ``.epf/blobs`` paths from NDA-scoped lockfile metadata."""
-    if value is None:
-        return None
-    if _contains_private_path(value):
-        return None
-    return value
+    return sanitize_private_text(value, replacement=None)
 
 
 def _sanitize_nda_allocation(alloc: OfferAllocation | None) -> OfferAllocation | None:
@@ -195,15 +177,28 @@ def _find_part_readonly(
     mpn_norm = normalize_mpn(mpn)
     if not mpn_norm:
         return None
+    explicit_mfr_norm: str | None = None
     if manufacturer is not None and manufacturer.strip():
         mfr_norm = canonicalize_manufacturer(manufacturer)
+        explicit_mfr_norm = mfr_norm if mfr_norm != "unknown" else None
         exact = db.find_part_by_mpn(mfr_norm, mpn_norm)
         if exact is not None:
             return exact
-    row = db.connection.execute(
-        "SELECT part_id FROM parts WHERE mpn_norm = ? ORDER BY updated_at DESC LIMIT 1",
-        (mpn_norm,),
-    ).fetchone()
+    if explicit_mfr_norm is not None:
+        # Never silently fall back to a different known manufacturer.
+        row = db.connection.execute(
+            """
+            SELECT part_id FROM parts
+            WHERE mpn_norm = ? AND manufacturer_norm = 'unknown'
+            ORDER BY updated_at DESC LIMIT 1
+            """,
+            (mpn_norm,),
+        ).fetchone()
+    else:
+        row = db.connection.execute(
+            "SELECT part_id FROM parts WHERE mpn_norm = ? ORDER BY updated_at DESC LIMIT 1",
+            (mpn_norm,),
+        ).fetchone()
     return db.get_part(str(row["part_id"])) if row is not None else None
 
 
@@ -215,11 +210,8 @@ def _resolve_part_overlay(
     global_db: Database | None,
     project_db: Database | None,
 ) -> CanonicalPart | None:
-    proj_part = _find_part_readonly(project_db, mpn, manufacturer)
-    if proj_part is not None:
-        return proj_part
     if scope == Scope.PROJECT:
-        return None
+        return _find_part_readonly(project_db, mpn, manufacturer)
     return _find_part_readonly(global_db, mpn, manufacturer)
 
 
@@ -281,9 +273,7 @@ def _lookup_pinmap_hash_readonly(
         else None
     )
     valid_project = (
-        project_db
-        if (project_db is not None and _table_exists(project_db, "pinmaps"))
-        else None
+        project_db if (project_db is not None and _table_exists(project_db, "pinmaps")) else None
     )
 
     primary = valid_global if valid_global is not None else valid_project
@@ -327,6 +317,8 @@ def build_bom_lockfile(
     locked_at: datetime | None = None,
 ) -> BomLockfile:
     """Build a deterministic, NDA-hygienic ``BomLockfile`` snapshot strictly read-only."""
+    if len({ln.line_id for ln in bom.lines}) != len(bom.lines):
+        raise BomSchemaError("Duplicate line_id / reference designator(s) in BOM.")
     if bom_path is not None:
         bom_sha256 = compute_file_sha256(bom_path)
     else:
@@ -374,13 +366,24 @@ def build_bom_lockfile(
             global_db=global_db,
             project_db=project_db,
         )
+        per_tier = line_pricing_by_id.get(line.line_id, {})
+        has_project_alloc = any(
+            lt_item.allocation is not None and lt_item.allocation.source_scope == Scope.PROJECT
+            for lt_item in per_tier.values()
+        )
         effective_scope = (
             Scope.PROJECT
-            if (line.scope == Scope.PROJECT or (part is not None and part.scope == Scope.PROJECT))
+            if (
+                line.scope == Scope.PROJECT
+                or has_project_alloc
+                or (part is not None and part.scope == Scope.PROJECT)
+            )
             else Scope.GLOBAL
         )
         is_custom_nda = bool(
-            effective_scope == Scope.PROJECT or (part is not None and part.is_custom_nda)
+            effective_scope == Scope.PROJECT
+            or has_project_alloc
+            or (part is not None and part.is_custom_nda)
         )
         mfr_norm = (
             part.manufacturer_norm
@@ -420,10 +423,10 @@ def build_bom_lockfile(
         raw_ecad = part.ecad_readiness_summary if part is not None else None
         ecad_readiness = _sanitize_nda_text(raw_ecad)
 
-        per_tier = line_pricing_by_id.get(line.line_id, {})
         tier_allocations: dict[str, OfferAllocation | None] = {}
         tier_amortized: dict[str, Decimal] = {}
         tier_outlay: dict[str, Decimal] = {}
+        unpriced_tiers: list[str] = []
         for t in sorted_tiers:
             t_key = str(t.build_qty)
             lt_opt = per_tier.get(t_key)
@@ -432,14 +435,15 @@ def build_bom_lockfile(
                 tier_amortized[t_key] = Decimal("0")
                 tier_outlay[t_key] = Decimal("0")
             else:
-                alloc = (
-                    _sanitize_nda_allocation(lt_opt.allocation)
-                    if is_custom_nda
-                    else lt_opt.allocation
-                )
+                alloc = _sanitize_nda_allocation(lt_opt.allocation)
                 tier_allocations[t_key] = alloc
-                tier_amortized[t_key] = lt_opt.amortized_per_board
-                tier_outlay[t_key] = lt_opt.total_outlay
+                if lt_opt.unpriced:
+                    unpriced_tiers.append(t_key)
+                    tier_amortized[t_key] = Decimal("0")
+                    tier_outlay[t_key] = Decimal("0")
+                else:
+                    tier_amortized[t_key] = lt_opt.amortized_per_board
+                    tier_outlay[t_key] = lt_opt.total_outlay
 
         line_audit_opt = audit_by_id.get(line.line_id)
         if line_audit_opt is not None:
@@ -472,8 +476,7 @@ def build_bom_lockfile(
                 derived_flags.add(RiskFlagCode.LIFECYCLE_NRND_EOL.value)
             risk_flags = sorted(derived_flags)
 
-        if is_custom_nda:
-            risk_flags = [f for f in risk_flags if not _contains_private_path(f)]
+        risk_flags = [f for f in risk_flags if not _contains_private_path(f)]
 
         lock_lines.append(
             BomLockLine(
@@ -495,6 +498,7 @@ def build_bom_lockfile(
                 tier_allocations=tier_allocations,
                 tier_amortized_per_board=tier_amortized,
                 tier_cash_outlay=tier_outlay,
+                unpriced_tiers=unpriced_tiers,
             )
         )
 
@@ -700,8 +704,7 @@ def diff_bom_lockfiles(old: BomLockfile, new: BomLockfile) -> BomLockDiffReport:
 
         if old_line.verdict != new_line.verdict:
             verdict_downgrade = (
-                _VERDICT_SEVERITY_RANK[new_line.verdict]
-                > _VERDICT_SEVERITY_RANK[old_line.verdict]
+                _VERDICT_SEVERITY_RANK[new_line.verdict] > _VERDICT_SEVERITY_RANK[old_line.verdict]
             )
             entries.append(
                 BomLockDiffEntry(
@@ -732,10 +735,7 @@ def diff_bom_lockfiles(old: BomLockfile, new: BomLockfile) -> BomLockDiffReport:
                     old_value=old_flags,
                     new_value=new_flags,
                     breaking=has_new_error_flag,
-                    summary=(
-                        f"Risk flags changed on {line_id}: "
-                        f"+{added_flags} -{removed_flags}."
-                    ),
+                    summary=(f"Risk flags changed on {line_id}: +{added_flags} -{removed_flags}."),
                 )
             )
 

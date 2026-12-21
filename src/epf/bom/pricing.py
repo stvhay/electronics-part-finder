@@ -18,6 +18,7 @@ from epf.bom.models import (
     PcbaFeeSchedule,
     PcbaProfile,
     compute_attrition,
+    contains_private_path,
 )
 from epf.core.db import Database
 from epf.core.models import (
@@ -102,6 +103,7 @@ def solve_offer_allocation(
     used_alternate: bool = False,
     now: datetime | None = None,
     allow_partial_stock: bool = False,
+    source_scope: Scope = Scope.GLOBAL,
 ) -> OfferAllocation | None:
     """Solve packaging-aware order quantity and exact ``Decimal`` outlay for a single offer.
 
@@ -144,8 +146,7 @@ def solve_offer_allocation(
 
     pcba_feeder_fee = Decimal("0")
     if pcba_profile == PcbaProfile.JLCPCB and (
-        offer.provider.strip().lower() in _JLCPCB_PROVIDERS
-        or offer.pcba_tier != PcbaTier.NONE
+        offer.provider.strip().lower() in _JLCPCB_PROVIDERS or offer.pcba_tier != PcbaTier.NONE
     ):
         schedule = fee_schedule if fee_schedule is not None else PcbaFeeSchedule()
         if schedule.currency.strip().upper() == selected_break.currency.strip().upper():
@@ -155,11 +156,14 @@ def solve_offer_allocation(
     excess_qty = max(0, order_qty - required_qty)
     now_utc = _as_utc(now) if now is not None else utc_now()
 
+    def _safe_field(val: str) -> str:
+        return "redacted" if contains_private_path(val) else val
+
     return OfferAllocation(
-        provider=offer.provider,
-        distributor_sku=offer.distributor_sku,
-        mpn=mpn,
-        manufacturer_norm=manufacturer_norm,
+        provider=_safe_field(offer.provider),
+        distributor_sku=_safe_field(offer.distributor_sku),
+        mpn=_safe_field(mpn),
+        manufacturer_norm=_safe_field(manufacturer_norm),
         packaging_type=offer.packaging_type,
         pcba_tier=offer.pcba_tier,
         used_alternate=used_alternate,
@@ -176,6 +180,7 @@ def solve_offer_allocation(
         lead_time_weeks=offer.lead_time_weeks,
         fetched_at=offer.fetched_at,
         is_stale=offer.check_stale(now_utc),
+        source_scope=source_scope,
     )
 
 
@@ -193,16 +198,29 @@ def _find_parts_for_mpn(
         return []
 
     parts: list[CanonicalPart] = []
+    explicit_mfr_norm: str | None = None
     if manufacturer is not None and manufacturer.strip():
         mfr_norm = canonicalize_manufacturer(manufacturer)
+        explicit_mfr_norm = mfr_norm if mfr_norm != "unknown" else None
         exact = db.find_part_by_mpn(mfr_norm, mpn_norm)
         if exact is not None:
             return [exact]
 
-    rows = db.connection.execute(
-        "SELECT part_id FROM parts WHERE mpn_norm = ? ORDER BY updated_at DESC",
-        (mpn_norm,),
-    ).fetchall()
+    if explicit_mfr_norm is not None:
+        # Never silently fall back to a different known manufacturer's part.
+        rows = db.connection.execute(
+            """
+            SELECT part_id FROM parts
+            WHERE mpn_norm = ? AND manufacturer_norm = 'unknown'
+            ORDER BY updated_at DESC
+            """,
+            (mpn_norm,),
+        ).fetchall()
+    else:
+        rows = db.connection.execute(
+            "SELECT part_id FROM parts WHERE mpn_norm = ? ORDER BY updated_at DESC",
+            (mpn_norm,),
+        ).fetchall()
     for row in rows:
         found = db.get_part(str(row["part_id"]))
         if found is not None:
@@ -212,16 +230,15 @@ def _find_parts_for_mpn(
         return parts
 
     # Fallback: check explicit cross-provider MPN aliases if table exists.
-    alias_mfr = (
-        canonicalize_manufacturer(manufacturer)
-        if manufacturer is not None and manufacturer.strip()
-        else "unknown"
-    )
+    alias_mfr = explicit_mfr_norm if explicit_mfr_norm is not None else "unknown"
     aliases = lookup_mpn_aliases(db, alias_mfr, mpn_norm)
     for alias in aliases:
         if alias.canonical_part_id is not None:
             aliased_part = db.get_part(alias.canonical_part_id)
-            if aliased_part is not None:
+            if aliased_part is not None and (
+                explicit_mfr_norm is None
+                or aliased_part.manufacturer_norm in (explicit_mfr_norm, "unknown")
+            ):
                 parts.append(aliased_part)
         else:
             alias_rows = db.connection.execute(
@@ -230,7 +247,10 @@ def _find_parts_for_mpn(
             ).fetchall()
             for arow in alias_rows:
                 aliased_part = db.get_part(str(arow["part_id"]))
-                if aliased_part is not None:
+                if aliased_part is not None and (
+                    explicit_mfr_norm is None
+                    or aliased_part.manufacturer_norm in (explicit_mfr_norm, "unknown")
+                ):
                     parts.append(aliased_part)
     return parts
 
@@ -284,64 +304,76 @@ def _collect_offers_readonly(
     global_db: Database | None,
     project_db: Database | None,
     jlcpcb_catalog: JlcpcbCatalog | None,
-) -> list[tuple[DistributorOffer, str, str]]:
-    """Collect deduplicated ``(offer, mpn, manufacturer_norm)`` strictly read-only.
+    warnings: list[str] | None = None,
+) -> list[tuple[DistributorOffer, str, str, Scope]]:
+    """Collect deduplicated ``(offer, mpn, manufacturer_norm, source_scope)`` read-only.
 
     Overlay precedence: ``project_db`` > ``global_db`` > ``jlcpcb_catalog``.
-    When a part is resolved as ``is_custom_nda=True`` in ``project_db``, only ``project_db``
-    offers are considered so public placeholders never contaminate confidential parts.
+    Strictly isolates ``project_db`` to ``Scope.PROJECT`` lines so global lines (and their
+    alternates) never pull confidential overlay offers.
     """
-    fallback_mfr = (
-        canonicalize_manufacturer(manufacturer)
-        if manufacturer is not None and manufacturer.strip()
-        else "unknown"
-    )
-    merged: dict[tuple[str, str], tuple[int, DistributorOffer, str, str]] = {}
+    explicit_mfr_norm: str | None = None
+    if manufacturer is not None and manufacturer.strip():
+        cand_mfr = canonicalize_manufacturer(manufacturer)
+        explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
+    fallback_mfr = explicit_mfr_norm if explicit_mfr_norm is not None else "unknown"
+    merged: dict[tuple[str, str], tuple[int, DistributorOffer, str, str, Scope]] = {}
 
-    def _add(priority: int, offer: DistributorOffer, o_mpn: str, o_mfr: str) -> None:
+    def _add(
+        priority: int,
+        offer: DistributorOffer,
+        o_mpn: str,
+        o_mfr: str,
+        o_scope: Scope,
+    ) -> None:
         key = (offer.provider.strip().lower(), offer.distributor_sku.strip().upper())
         existing = merged.get(key)
         if existing is None:
-            merged[key] = (priority, offer, o_mpn, o_mfr)
+            merged[key] = (priority, offer, o_mpn, o_mfr, o_scope)
             return
-        ex_prio, ex_offer, _ex_mpn, _ex_mfr = existing
+        ex_prio, ex_offer, _ex_mpn, _ex_mfr, _ex_scope = existing
         # Lower priority number wins (project_db=0 > global_db=1 > jlcpcb_catalog=2);
         # within the same tier, fresher fetched_at wins.
         if priority < ex_prio or (
             priority == ex_prio and _as_utc(offer.fetched_at) > _as_utc(ex_offer.fetched_at)
         ):
-            merged[key] = (priority, offer, o_mpn, o_mfr)
+            merged[key] = (priority, offer, o_mpn, o_mfr, o_scope)
 
     is_nda_shadowed = scope == Scope.PROJECT
-    if project_db is not None:
+    if project_db is not None and scope == Scope.PROJECT:
         proj_parts = _find_parts_for_mpn(project_db, mpn, manufacturer)
         for part in proj_parts:
             if part.is_custom_nda or part.scope == Scope.PROJECT:
                 is_nda_shadowed = True
             for offer in project_db.get_offers_for_part(part.part_id):
-                _add(0, offer, part.mpn_display, part.manufacturer_norm)
+                _add(0, offer, part.mpn_display, part.manufacturer_norm, Scope.PROJECT)
         if preferred_skus:
             for offer, o_mpn, o_mfr in _fetch_preferred_sku_offers_from_db(
                 project_db, preferred_skus, mpn, fallback_mfr
             ):
-                _add(0, offer, o_mpn, o_mfr)
+                _add(0, offer, o_mpn, o_mfr, Scope.PROJECT)
 
     if scope == Scope.PROJECT and is_nda_shadowed:
         return [
-            (offer, o_mpn, o_mfr)
-            for _prio, offer, o_mpn, o_mfr in (merged[k] for k in sorted(merged))
+            (offer, o_mpn, o_mfr, o_scope)
+            for _prio, offer, o_mpn, o_mfr, o_scope in (merged[k] for k in sorted(merged))
         ]
 
     if global_db is not None and not is_nda_shadowed:
         glob_parts = _find_parts_for_mpn(global_db, mpn, manufacturer)
         for part in glob_parts:
+            o_scope = (
+                Scope.PROJECT
+                if (part.is_custom_nda or part.scope == Scope.PROJECT)
+                else Scope.GLOBAL
+            )
             for offer in global_db.get_offers_for_part(part.part_id):
-                _add(1, offer, part.mpn_display, part.manufacturer_norm)
+                _add(1, offer, part.mpn_display, part.manufacturer_norm, o_scope)
         if preferred_skus:
             for offer, o_mpn, o_mfr in _fetch_preferred_sku_offers_from_db(
                 global_db, preferred_skus, mpn, fallback_mfr
             ):
-                _add(1, offer, o_mpn, o_mfr)
+                _add(1, offer, o_mpn, o_mfr, Scope.GLOBAL)
 
     if jlcpcb_catalog is not None and not is_nda_shadowed:
         try:
@@ -351,21 +383,42 @@ def _collect_offers_readonly(
                         cand = jlcpcb_catalog.get_by_lcsc(sku)
                         if cand is not None:
                             for offer in cand.offers:
-                                _add(2, offer, cand.part.mpn_display, cand.part.manufacturer_norm)
+                                _add(
+                                    2,
+                                    offer,
+                                    cand.part.mpn_display,
+                                    cand.part.manufacturer_norm,
+                                    Scope.GLOBAL,
+                                )
 
             jlc_candidates = jlcpcb_catalog.lookup_by_mpn(mpn, manufacturer)
             if not jlc_candidates and manufacturer is not None:
-                # JLCPCB mirror has blank/unknown manufacturer on ~33% of rows (FU-005).
-                jlc_candidates = jlcpcb_catalog.lookup_by_mpn(mpn)
+                # JLCPCB mirror has blank/unknown manufacturer on ~33% of rows (FU-005);
+                # never fall back to a different known manufacturer.
+                mpn_only = jlcpcb_catalog.lookup_by_mpn(mpn)
+                jlc_candidates = (
+                    [c for c in mpn_only if c.part.manufacturer_norm == "unknown"]
+                    if explicit_mfr_norm is not None
+                    else mpn_only
+                )
             for cand in jlc_candidates:
                 for offer in cand.offers:
-                    _add(2, offer, cand.part.mpn_display, cand.part.manufacturer_norm)
-        except sqlite3.OperationalError:
-            pass
+                    _add(
+                        2,
+                        offer,
+                        cand.part.mpn_display,
+                        cand.part.manufacturer_norm,
+                        Scope.GLOBAL,
+                    )
+        except sqlite3.OperationalError as exc:
+            if warnings is not None:
+                warnings.append(
+                    f"Offline JLCPCB catalog error ({exc}); skipped catalog lookup for {mpn}."
+                )
 
     return [
-        (offer, o_mpn, o_mfr)
-        for _prio, offer, o_mpn, o_mfr in (merged[k] for k in sorted(merged))
+        (offer, o_mpn, o_mfr, o_scope)
+        for _prio, offer, o_mpn, o_mfr, o_scope in (merged[k] for k in sorted(merged))
     ]
 
 
@@ -476,6 +529,7 @@ def price_bom_line(
         global_db=global_db,
         project_db=project_db,
         jlcpcb_catalog=jlcpcb_catalog,
+        warnings=warnings,
     )
 
     preferred_keys = {
@@ -486,7 +540,7 @@ def price_bom_line(
 
     primary_preferred_allocs: list[OfferAllocation] = []
     primary_other_allocs: list[OfferAllocation] = []
-    for offer, o_mpn, o_mfr in primary_entries:
+    for offer, o_mpn, o_mfr, o_scope in primary_entries:
         alloc = solve_offer_allocation(
             offer,
             mpn=o_mpn,
@@ -496,6 +550,7 @@ def price_bom_line(
             fee_schedule=fee_schedule,
             used_alternate=False,
             now=now_utc,
+            source_scope=o_scope,
         )
         if alloc is None:
             continue
@@ -526,7 +581,7 @@ def price_bom_line(
             line_id=line.line_id,
         )
 
-    primary_had_any_stock = any(offer.stock_qty > 0 for offer, _, _ in primary_entries)
+    primary_had_any_stock = any(offer.stock_qty > 0 for offer, _, _, _ in primary_entries)
     primary_lacked_stock = selected_alloc is None and bool(primary_entries)
     any_offer_had_stock = primary_had_any_stock
 
@@ -542,10 +597,11 @@ def price_bom_line(
                 global_db=global_db,
                 project_db=project_db,
                 jlcpcb_catalog=jlcpcb_catalog,
+                warnings=warnings,
             )
-            if any(offer.stock_qty > 0 for offer, _, _ in alt_entries):
+            if any(offer.stock_qty > 0 for offer, _, _, _ in alt_entries):
                 any_offer_had_stock = True
-            for offer, o_mpn, o_mfr in alt_entries:
+            for offer, o_mpn, o_mfr, o_scope in alt_entries:
                 alloc = solve_offer_allocation(
                     offer,
                     mpn=o_mpn,
@@ -555,6 +611,7 @@ def price_bom_line(
                     fee_schedule=fee_schedule,
                     used_alternate=True,
                     now=now_utc,
+                    source_scope=o_scope,
                 )
                 if alloc is not None:
                     alt_allocs.append(alloc)
@@ -728,6 +785,9 @@ def price_bom_ladder(
         adjusted_tiers: list[LinePriceTier] = []
         matching_tiers: list[LinePriceTier] = []
         for lt in line_tiers:
+            for w in lt.warnings:
+                if w.startswith("Offline JLCPCB catalog error"):
+                    report_warnings.append(w)
             if lt.allocation is not None:
                 alloc_cur = lt.allocation.currency.strip().upper()
                 if alloc_cur != target_cur:
@@ -762,11 +822,7 @@ def price_bom_ladder(
             Decimal("0"),
         )
         total_pcba_feeder_fees = sum(
-            (
-                lt.allocation.pcba_feeder_fee
-                for lt in matching_tiers
-                if lt.allocation is not None
-            ),
+            (lt.allocation.pcba_feeder_fee for lt in matching_tiers if lt.allocation is not None),
             Decimal("0"),
         )
         total_cash_outlay = sum((lt.total_outlay for lt in matching_tiers), Decimal("0"))
@@ -810,7 +866,7 @@ def price_bom_ladder(
         currency=bom.currency,
         evaluated_at=now_utc,
         tiers=tiers,
-        warnings=report_warnings,
+        warnings=list(dict.fromkeys(report_warnings)),
     )
 
 

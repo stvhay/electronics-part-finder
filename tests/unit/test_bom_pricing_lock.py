@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -27,6 +28,7 @@ from epf.bom.models import (
     BomLineAudit,
     BomSchemaError,
     ConstraintsDocument,
+    OfferAllocation,
     PcbaFeeSchedule,
     PcbaProfile,
     RiskDomain,
@@ -576,10 +578,9 @@ def test_jlcpcb_pcba_feeder_fees_basic_preferred_extended(tmp_path: Path) -> Non
         now=FIXED_NOW,
     )
     assert report_none.tiers[0].total_pcba_feeder_fees == Decimal("0")
-    assert (
-        report_jlc.tiers[0].total_cash_outlay - report_none.tiers[0].total_cash_outlay
-        == Decimal("3.00")
-    )
+    assert report_jlc.tiers[0].total_cash_outlay - report_none.tiers[
+        0
+    ].total_cash_outlay == Decimal("3.00")
 
 
 def test_build_ladder_stock_cliff_moq_penalty_alternate_fallback_and_amortized_vs_outlay(
@@ -1250,9 +1251,7 @@ def test_diff_bom_lockfiles_detects_all_changes_and_breaking_rules(tmp_path: Pat
                 "risk_flags": [RiskFlagCode.STOCK_CLIFF.value],
             }
         )
-        upgraded_lock = broken_lock.model_copy(
-            update={"lines": [c1_added, r1_old, u1_upgraded]}
-        )
+        upgraded_lock = broken_lock.model_copy(update={"lines": [c1_added, r1_old, u1_upgraded]})
         up_diff = diff_bom_lockfiles(broken_lock, upgraded_lock)
         assert up_diff.has_changes is True
         assert up_diff.has_breaking_changes is False
@@ -1340,3 +1339,200 @@ def test_preferred_skus_mixed_currency_and_in_memory_lockfile_hashing(tmp_path: 
         assert lock.constraints_sha256 is not None and len(lock.constraints_sha256) == 64
     finally:
         db.close()
+
+
+def test_pricing_lock_glue_r2_isolation_paths_mfr_catalog_and_eur(tmp_path: Path) -> None:
+    global_db_path = tmp_path / "kb.sqlite"
+    proj_db_path = tmp_path / "local.sqlite"
+    with Database(global_db_path) as gdb, Database(proj_db_path) as pdb:
+        gdb.migrate()
+        pdb.migrate()
+        # Global part owned by Acme (never matched when BOM asks for Texas Instruments)
+        acme_part = _make_part(
+            gdb,
+            manufacturer_norm="acme",
+            manufacturer_display="Acme",
+            mpn="AA101",
+            package_code="QFN-8",
+        )
+        gdb.upsert_offer(
+            _make_offer(
+                acme_part.part_id,
+                provider="digikey",
+                sku="DK-ACME",
+                stock_qty=100,
+                breaks=[(1, "1.00")],
+            )
+        )
+        # EUR-only part for lockfile unpriced_tiers check
+        eur_part = _make_part(
+            gdb,
+            manufacturer_norm="nxp",
+            manufacturer_display="NXP",
+            mpn="EURONLY1",
+            package_code="QFN-8",
+        )
+        gdb.upsert_offer(
+            _make_offer(
+                eur_part.part_id,
+                provider="farnell",
+                sku="FN-EUR-1",
+                stock_qty=100,
+                breaks=[(1, "0.50")],
+                currency="EUR",
+            )
+        )
+        # Project-only confidential part referenced as approved alternate on a GLOBAL line
+        nda_part = _make_part(
+            pdb,
+            manufacturer_norm="secret",
+            manufacturer_display="Secret Corp",
+            mpn="MODEM1",
+            package_code="LGA-64",
+            scope=Scope.PROJECT,
+            is_custom_nda=True,
+        )
+        pdb.upsert_offer(
+            _make_offer(
+                nda_part.part_id,
+                provider="direct",
+                sku="~/secret/PRIVATESKU",
+                stock_qty=50,
+                breaks=[(1, "9.00")],
+            )
+        )
+
+    # Corrupt JLCPCB catalog missing jlc_parts table
+    corrupt_jlc_path = tmp_path / "corrupt_jlc.sqlite"
+    conn = sqlite3.connect(str(corrupt_jlc_path))
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.commit()
+    conn.close()
+    corrupt_jlc = JlcpcbCatalog(corrupt_jlc_path)
+
+    # 1. All 5 private-path forms redacted by solve_offer_allocation (used by bom price & lock)
+    private_forms = [
+        "~/secret/foo",
+        "../nda/bar",
+        r"\\server\share\x",
+        "file:///Users/alice/x",
+        "C:/proj/x",
+    ]
+    for pform in private_forms:
+        fake_offer = _make_offer(
+            "part-x",
+            provider="digikey",
+            sku=pform,
+            stock_qty=10,
+            breaks=[(1, "1.00")],
+        )
+        alloc = solve_offer_allocation(
+            fake_offer,
+            mpn="PUB1",
+            manufacturer_norm="ti",
+            required_qty=1,
+            now=FIXED_NOW,
+        )
+        assert alloc is not None
+        assert alloc.distributor_sku == "redacted", pform
+
+    try:
+        with (
+            Database(global_db_path, read_only=True) as gdb_ro,
+            Database(proj_db_path, read_only=True) as pdb_ro,
+        ):
+            # 2. Global NOSUPPLY line with project-only MODEM1 alternate MUST stay unpriced
+            # 3. Explicit TI manufacturer MUST NOT match Acme AA101
+            # 4. Corrupt JLCPCB catalog emits visible warning
+            # 5. EUR-only line under USD BOM records unpriced_tiers=['10'] and 0 outlay
+            bom = BomDocument(
+                project_name="glue-r2",
+                lines=[
+                    BomLine(
+                        refdes=["U1"],
+                        mpn="NOSUPPLY",
+                        scope=Scope.GLOBAL,
+                        approved_alternates=[BomAlternateRef(mpn="MODEM1")],
+                    ),
+                    BomLine(
+                        refdes=["U2"],
+                        mpn="AA101",
+                        manufacturer="Texas Instruments",
+                        scope=Scope.GLOBAL,
+                    ),
+                    BomLine(
+                        refdes=["U3"],
+                        mpn="EURONLY1",
+                        manufacturer="NXP",
+                        scope=Scope.GLOBAL,
+                    ),
+                ],
+            )
+            pricing = price_bom_ladder(
+                bom,
+                build_quantities=[10],
+                global_db=gdb_ro,
+                project_db=pdb_ro,
+                jlcpcb_catalog=corrupt_jlc,
+                now=FIXED_NOW,
+            )
+            by_line = {lt.line_id: lt for lt in pricing.tiers[0].lines}
+            assert by_line["U1"].unpriced is True
+            assert by_line["U1"].allocation is None
+            assert by_line["U2"].unpriced is True
+            assert by_line["U2"].allocation is None
+            assert by_line["U3"].unpriced is True
+            assert any("Offline JLCPCB catalog error" in w for w in pricing.warnings)
+
+            lock = build_bom_lockfile(
+                bom,
+                pricing=pricing,
+                global_db=gdb_ro,
+                project_db=pdb_ro,
+                locked_at=FIXED_NOW,
+            )
+            lock_by_id = {ln.line_id: ln for ln in lock.lines}
+            assert "PRIVATESKU" not in orjson.dumps(lock.model_dump(mode="json")).decode()
+            assert lock_by_id["U2"].manufacturer_norm == "texas_instruments"
+            assert lock_by_id["U3"].unpriced_tiers == ["10"]
+            assert lock_by_id["U3"].tier_cash_outlay["10"] == Decimal("0")
+            assert lock_by_id["U3"].tier_amortized_per_board["10"] == Decimal("0")
+            assert lock_by_id["U3"].tier_allocations["10"] is not None
+            assert lock_by_id["U3"].tier_allocations["10"].currency == "EUR"
+
+            # 6. Pre-built OfferAllocation with source_scope=PROJECT promotes lock line to NDA
+            #    and redacts private SKU even when primary BomLine has scope=GLOBAL
+            injected_alloc = OfferAllocation(
+                provider="direct",
+                distributor_sku="~/secret/PRIVATESKU",
+                mpn="MODEM1",
+                manufacturer_norm="secret",
+                required_qty=10,
+                order_qty=10,
+                unit_price=Decimal("2.00"),
+                parts_cost=Decimal("20.00"),
+                total_outlay=Decimal("20.00"),
+                stock_qty=50,
+                source_scope=Scope.PROJECT,
+            )
+            patched_u1 = by_line["U1"].model_copy(
+                update={"allocation": injected_alloc, "unpriced": False, "in_stock": True}
+            )
+            patched_tier = pricing.tiers[0].model_copy(
+                update={"lines": [patched_u1, by_line["U2"], by_line["U3"]]}
+            )
+            patched_pricing = pricing.model_copy(update={"tiers": [patched_tier]})
+            lock_promoted = build_bom_lockfile(
+                bom,
+                pricing=patched_pricing,
+                global_db=gdb_ro,
+                project_db=pdb_ro,
+                locked_at=FIXED_NOW,
+            )
+            u1_lock = next(ln for ln in lock_promoted.lines if ln.line_id == "U1")
+            assert u1_lock.is_custom_nda is True
+            assert u1_lock.scope == Scope.PROJECT
+            assert u1_lock.tier_allocations["10"] is not None
+            assert u1_lock.tier_allocations["10"].distributor_sku == "redacted"
+    finally:
+        corrupt_jlc.close()

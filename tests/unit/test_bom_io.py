@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import sqlite3
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ from epf.core.models import (
     CanonicalPart,
     DistributorOffer,
     PackagingType,
+    PcbaTier,
     PriceBreak,
     Scope,
 )
@@ -471,8 +473,7 @@ def test_import_kicad_xml_grouping_dnp_and_libsource(tmp_path: Path) -> None:
         ),
         (
             "billion_laughs.xml",
-            '<?xml version="1.0"?>'
-            '<!ENTITY lol "lol"><export><components/></export>',
+            '<?xml version="1.0"?><!ENTITY lol "lol"><export><components/></export>',
             "DTD/ENTITY",
         ),
         (
@@ -719,7 +720,7 @@ def test_export_digikey_csv_sku_attrition_dnp_and_formula_guard(tmp_path: Path) 
                 refdes=["C1", "C2"],
                 mpn="CL05A106MQ5NUNC",
                 package_code="0402",
-                notes="=HYPERLINK(\"http://evil.example\",\"click\")",
+                notes='=HYPERLINK("http://evil.example","click")',
             ),
             BomLine(
                 refdes=["U1"],
@@ -1065,3 +1066,106 @@ def test_jlcpcb_preferred_sku_resolves_tier_from_catalog(tmp_path: Path) -> None
     assert rows[1][3] == "C1525"
     assert rows[1][4] == "basic"
 
+
+def test_nda_private_path_sku_redacted_across_all_exports(tmp_path: Path) -> None:
+    global_path, project_path = _seed_global_and_project_dbs(tmp_path)
+    # Seed a private-path SKU into project_db on the existing NDA part.
+    with Database(project_path) as pdb_rw:
+        part = pdb_rw.find_part_by_mpn("confidential_rf", "MODEM-X99-NDA")
+        assert part is not None
+        pdb_rw.connection.execute(
+            "DELETE FROM distributor_offers WHERE part_id = ?",
+            (part.part_id,),
+        )
+        pdb_rw.upsert_offer(
+            DistributorOffer(
+                part_id=part.part_id,
+                provider="digikey",
+                distributor_sku="~/secret/PRIVATESKU",
+                moq=1,
+                order_multiple=1,
+                stock_qty=10,
+                price_breaks=[PriceBreak(qty=1, unit_price=Decimal("5.00"))],
+                fetched_at=datetime.now(UTC),
+            )
+        )
+        pdb_rw.upsert_offer(
+            DistributorOffer(
+                part_id=part.part_id,
+                provider="lcsc",
+                distributor_sku="../nda/C999999",
+                moq=1,
+                order_multiple=1,
+                stock_qty=10,
+                pcba_tier=PcbaTier.EXTENDED,
+                price_breaks=[PriceBreak(qty=1, unit_price=Decimal("4.50"))],
+                fetched_at=datetime.now(UTC),
+            )
+        )
+
+    bom = BomDocument(
+        project_name="nda-path-sku",
+        lines=[
+            BomLine(
+                refdes=["U2"],
+                mpn="MODEM-X99-NDA",
+                manufacturer="Confidential RF Corp",
+                scope=Scope.PROJECT,
+            )
+        ],
+    )
+    with (
+        Database(global_path, read_only=True) as gdb_ro,
+        Database(project_path, read_only=True) as pdb_ro,
+    ):
+        for fmt in (
+            BomExportFormat.DIGIKEY,
+            BomExportFormat.JLCPCB,
+            BomExportFormat.CSV,
+            BomExportFormat.JSON,
+        ):
+            res = export_bom(bom, fmt, build_qty=1, global_db=gdb_ro, project_db=pdb_ro)
+            assert "~/secret/PRIVATESKU" not in res.content, fmt.value
+            assert "../nda/C999999" not in res.content, fmt.value
+            assert res.nda_redacted_count == 1
+        parsed = orjson.loads(export_bom_json(bom, global_db=gdb_ro, project_db=pdb_ro).content)
+        assert parsed["lines"][0]["digikey_sku"] is None
+        assert parsed["lines"][0]["lcsc_code"] is None
+        assert parsed["lines"][0]["pcba_tier"] == "missing"
+
+
+def test_importers_reject_duplicate_refdes(tmp_path: Path) -> None:
+    same_bucket = tmp_path / "dup_same.csv"
+    same_bucket.write_text(
+        "RefDes,MPN,Value,Footprint\nU1,AA101,AA101,QFN\nU1,AA101,AA101,QFN\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BomSchemaError, match="Duplicate reference designator"):
+        import_bom_csv(same_bucket)
+
+    cross_bucket = tmp_path / "dup_cross.csv"
+    cross_bucket.write_text(
+        "RefDes,MPN,Value,Footprint\nU1,AA101,AA101,QFN\nU1,BB202,BB202,QFN\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BomSchemaError, match="Duplicate reference designator"):
+        import_bom_csv(cross_bucket)
+
+    dup_xml = tmp_path / "dup.xml"
+    dup_xml.write_text(
+        "<export><components>"
+        "<comp ref='U1'><value>AA101</value></comp>"
+        "<comp ref='U1'><value>BB202</value></comp>"
+        "</components></export>",
+        encoding="utf-8",
+    )
+    with pytest.raises(BomSchemaError, match="Duplicate reference designator"):
+        import_bom_kicad_xml(dup_xml)
+
+    dup_json = tmp_path / "dup.json"
+    dup_json.write_text(
+        '[{"refdes": ["U1"], "mpn": "AA101"}, {"refdes": ["u1"], "mpn": "BB202"}]',
+        encoding="utf-8",
+    )
+    with pytest.raises(BomSchemaError, match="Duplicate reference designator"):
+        import_bom_json(dup_json)

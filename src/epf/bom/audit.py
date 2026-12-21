@@ -32,6 +32,7 @@ from epf.core.models import (
     DistributorOffer,
     LifecycleStatus,
     OpennessClass,
+    Scope,
     SourceTier,
     SpecClaim,
     ValueType,
@@ -56,17 +57,11 @@ from epf.sourcing.jlcpcb import JlcpcbCatalog
 from epf.sourcing.query import _load_active_claims, evaluate_part, parse_constraint
 
 # Compact voltage tokens such as 1V8, 3V3, 0V9, 2V85, VDD3V3 (excluding REV1V2).
-_COMPACT_VOLT_RE = re.compile(
-    r"(?<!REV)(?<!rev)(?<![0-9])(\d+)[vV](\d+)(?![0-9A-Za-z])"
-)
+_COMPACT_VOLT_RE = re.compile(r"(?<!REV)(?<!rev)(?<![0-9])(\d+)[vV](\d+)(?![0-9A-Za-z])")
 # Decimal or integer voltage tokens such as 3.3V, 1.8 V, 5V.
-_PLAIN_VOLT_RE = re.compile(
-    r"(?<![0-9A-Za-z])(\d+(?:\.\d+)?)\s*[vV](?![0-9A-Za-z])"
-)
+_PLAIN_VOLT_RE = re.compile(r"(?<![0-9A-Za-z])(\d+(?:\.\d+)?)\s*[vV](?![0-9A-Za-z])")
 
-_I2C_CLAIM_KEYS: frozenset[str] = frozenset(
-    {"i2c_address", "i2c_addresses", "i2c_addresses_json"}
-)
+_I2C_CLAIM_KEYS: frozenset[str] = frozenset({"i2c_address", "i2c_addresses", "i2c_addresses_json"})
 
 _IC_CATEGORIES: frozenset[str] = frozenset(
     {
@@ -117,20 +112,35 @@ def _find_part_readonly(
     mpn_norm = normalize_mpn(mpn)
     if not mpn_norm:
         return None
-    if manufacturer:
+    explicit_mfr_norm: str | None = None
+    if manufacturer and manufacturer.strip():
         mfg_norm = canonicalize_manufacturer(manufacturer)
+        explicit_mfr_norm = mfg_norm if mfg_norm != "unknown" else None
         exact = db.find_part_by_mpn(mfg_norm, mpn_norm)
         if exact is not None:
             return exact
-    row = db.connection.execute(
-        """
-        SELECT * FROM parts
-        WHERE mpn_norm = ? OR UPPER(mpn_display) = UPPER(?)
-        ORDER BY updated_at DESC
-        LIMIT 1
-        """,
-        (mpn_norm, mpn.strip()),
-    ).fetchone()
+    if explicit_mfr_norm is not None:
+        # Never silently fall back to a different known manufacturer's claims/offers.
+        row = db.connection.execute(
+            """
+            SELECT * FROM parts
+            WHERE (mpn_norm = ? OR UPPER(mpn_display) = UPPER(?))
+              AND manufacturer_norm = 'unknown'
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (mpn_norm, mpn.strip()),
+        ).fetchone()
+    else:
+        row = db.connection.execute(
+            """
+            SELECT * FROM parts
+            WHERE mpn_norm = ? OR UPPER(mpn_display) = UPPER(?)
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (mpn_norm, mpn.strip()),
+        ).fetchone()
     return db._row_to_part(row) if row is not None else None
 
 
@@ -156,7 +166,7 @@ def _resolve_line_artifacts(
     """Resolve part, offers, and active claims strictly read-only (project over global)."""
     proj_part = (
         _find_part_readonly(project_db, line.mpn, line.manufacturer)
-        if project_db is not None
+        if (project_db is not None and line.scope == Scope.PROJECT)
         else None
     )
     glob_part = (
@@ -170,7 +180,7 @@ def _resolve_line_artifacts(
     seen_offers: set[tuple[str, str]] = set()
     seen_claims: set[str] = set()
 
-    if proj_part is not None and project_db is not None:
+    if proj_part is not None and project_db is not None and line.scope == Scope.PROJECT:
         for o in _load_offers_readonly(project_db, proj_part.part_id):
             key = (o.provider, o.distributor_sku)
             if key not in seen_offers:
@@ -204,6 +214,10 @@ def _resolve_line_artifacts(
             if by_sku is not None:
                 jlc_hits.append(by_sku)
         if not jlc_hits:
+            explicit_mfr_norm: str | None = None
+            if line.manufacturer and line.manufacturer.strip():
+                cand_mfr = canonicalize_manufacturer(line.manufacturer)
+                explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
             jlc_hits = jlcpcb_catalog.lookup_by_mpn(
                 normalize_mpn(line.mpn),
                 manufacturer_norm=(
@@ -211,7 +225,12 @@ def _resolve_line_artifacts(
                 ),
             )
             if not jlc_hits and line.manufacturer:
-                jlc_hits = jlcpcb_catalog.lookup_by_mpn(normalize_mpn(line.mpn))
+                mpn_only = jlcpcb_catalog.lookup_by_mpn(normalize_mpn(line.mpn))
+                jlc_hits = (
+                    [c for c in mpn_only if c.part.manufacturer_norm == "unknown"]
+                    if explicit_mfr_norm is not None
+                    else mpn_only
+                )
         for cand in jlc_hits:
             if primary is None:
                 primary = cand.part
@@ -461,21 +480,25 @@ def _extract_pinmap_io_voltages(
     has_unlabeled_io_or_proto = False
 
     for pin in pinmap.pins:
-        if not pin.power_domain:
-            continue
         pin_upper = pin.pin_name.upper()
         alts_upper = [a.upper() for a in pin.alt_functions]
-        dom_upper = pin.power_domain.upper()
-
         is_proto_pin = bool(proto_tokens) and (
             any(tok in pin_upper for tok in proto_tokens)
             or any(any(tok in alt for tok in proto_tokens) for alt in alts_upper)
         )
+        is_io_pin = any(tok in pin_upper for tok in _IO_DOMAIN_HINTS)
+
+        if not pin.power_domain:
+            if is_proto_pin or is_io_pin:
+                has_unlabeled_io_or_proto = True
+            continue
+
+        dom_upper = pin.power_domain.upper()
         is_io_dom = any(tok in dom_upper for tok in _IO_DOMAIN_HINTS)
 
         volts = _parse_voltages_from_label(pin.power_domain)
         if not volts:
-            if is_proto_pin or is_io_dom:
+            if is_proto_pin or is_io_dom or is_io_pin:
                 has_unlabeled_io_or_proto = True
             continue
 
@@ -496,6 +519,22 @@ def _extract_pinmap_io_voltages(
     return any_matches
 
 
+def _format_bus_domain(
+    bus_min_v: float | None,
+    bus_max_v: float | None,
+    bus_nom_v: float | None,
+) -> str:
+    if bus_nom_v is not None:
+        return f"{bus_nom_v:g} V"
+    if bus_min_v is not None and bus_max_v is not None:
+        return f"[{bus_min_v:g}, {bus_max_v:g}] V"
+    if bus_min_v is not None:
+        return f">= {bus_min_v:g} V"
+    if bus_max_v is not None:
+        return f"<= {bus_max_v:g} V"
+    return "unknown V"
+
+
 def _voltage_range_compatible(
     *,
     dev_min_v: float | None,
@@ -506,9 +545,7 @@ def _voltage_range_compatible(
 ) -> bool:
     eps = 1e-6
     is_scalar = (
-        dev_min_v is not None
-        and dev_max_v is not None
-        and abs(dev_min_v - dev_max_v) <= eps
+        dev_min_v is not None and dev_max_v is not None and abs(dev_min_v - dev_max_v) <= eps
     )
     if is_scalar:
         assert dev_min_v is not None
@@ -563,6 +600,7 @@ def check_bus_consistency(
         bus_min_v, bus_max_v, bus_nom_v = _resolve_bus_voltage_domain(seg_name, bus_rule)
 
         addr_to_lines: dict[str, list[BomLine]] = {}
+        effective_addrs_by_line: dict[str, set[str]] = {}
 
         for line in seg_lines:
             part, _offers, claims, _found = _resolve_line_artifacts(
@@ -578,6 +616,7 @@ def check_bus_consistency(
                 if explicit_addrs
                 else set(_extract_i2c_addresses_from_claims(claims))
             )
+            effective_addrs_by_line[line.line_id] = set(line_addrs)
             for addr in sorted(line_addrs):
                 addr_to_lines.setdefault(addr, []).append(line)
 
@@ -604,7 +643,7 @@ def check_bus_consistency(
                     mismatch_reason = (
                         f"Line {line.line_id} ({line.mpn}) requires {line.io_voltage_v:g} V I/O "
                         f"on bus {seg_name!r} "
-                        f"({bus_nom_v if bus_nom_v is not None else bus_min_v:g} V domain)."
+                        f"({_format_bus_domain(bus_min_v, bus_max_v, bus_nom_v)} domain)."
                     )
                     mismatch_details.update(
                         {"source": "bom_line.io_voltage_v", "device_io_v": line.io_voltage_v}
@@ -720,16 +759,24 @@ def check_bus_consistency(
                 )
 
         # Emit I2C address collisions across distinct BOM lines or within a multi-qty line.
+        emitted_same_line: set[str] = set()
         for addr, colliding_lines in sorted(addr_to_lines.items()):
             if addr in allowed_shared:
                 continue
-            same_line_collision = (
-                len(colliding_lines) == 1
-                and max(len(colliding_lines[0].refdes), colliding_lines[0].qty_per_board)
-                > max(len(colliding_lines[0].all_i2c_addresses()), 1)
-            )
+            if len(colliding_lines) == 1:
+                ln0 = colliding_lines[0]
+                eff_addrs = effective_addrs_by_line.get(ln0.line_id, set())
+                qty_eff = max(len(ln0.refdes), ln0.qty_per_board)
+                same_line_collision = qty_eff > max(len(eff_addrs), 1)
+            else:
+                same_line_collision = False
             if len(colliding_lines) < 2 and not same_line_collision:
                 continue
+            if same_line_collision:
+                ln0 = colliding_lines[0]
+                if ln0.line_id in emitted_same_line:
+                    continue
+                emitted_same_line.add(ln0.line_id)
             all_refdes = sorted({r for ln in colliding_lines for r in ln.refdes})
             line_ids = [ln.line_id for ln in colliding_lines]
             mpns = [ln.mpn for ln in colliding_lines]
@@ -770,16 +817,18 @@ def check_bus_consistency(
     return findings
 
 
-def _matching_rules(
+def matching_constraint_rules(
     line: BomLine,
-    part: CanonicalPart,
     constraints: ConstraintsDocument | None,
+    *,
+    part_category: str | None = None,
 ) -> list[LineConstraintRule]:
+    """Return rules in ``constraints`` matching ``line`` (AND across specified selectors)."""
     if constraints is None:
         return []
     line_refdes_upper = {r.upper() for r in line.refdes}
     line_group_low = (line.group or "").strip().lower()
-    line_cat_low = (line.category or part.category or "").strip().lower()
+    line_cat_low = (line.category or part_category or "").strip().lower()
 
     matched: list[LineConstraintRule] = []
     for rule in constraints.rules:
@@ -793,6 +842,14 @@ def _matching_rules(
             continue
         matched.append(rule)
     return matched
+
+
+def _matching_rules(
+    line: BomLine,
+    part: CanonicalPart,
+    constraints: ConstraintsDocument | None,
+) -> list[LineConstraintRule]:
+    return matching_constraint_rules(line, constraints, part_category=part.category)
 
 
 def _has_approved_alternate_second_source(
@@ -1055,9 +1112,7 @@ def audit_bom(
                 r.require_ecad for r in matched_rules
             )
             lead_candidates = [global_max_lead_time] + [
-                r.max_lead_time_weeks
-                for r in matched_rules
-                if r.max_lead_time_weeks is not None
+                r.max_lead_time_weeks for r in matched_rules if r.max_lead_time_weeks is not None
             ]
             effective_max_lead_time = min(lead_candidates)
 
@@ -1554,9 +1609,7 @@ def audit_bom(
             ):
                 missing_ecad_items.append("symbol")
             if missing_ecad_items:
-                ecad_sev = (
-                    RiskSeverity.ERROR if effective_require_ecad else RiskSeverity.WARNING
-                )
+                ecad_sev = RiskSeverity.ERROR if effective_require_ecad else RiskSeverity.WARNING
                 line_flags.append(
                     RiskFlag(
                         code=RiskFlagCode.MISSING_ECAD,
@@ -1742,4 +1795,5 @@ def audit_bom(
 __all__ = [
     "audit_bom",
     "check_bus_consistency",
+    "matching_constraint_rules",
 ]

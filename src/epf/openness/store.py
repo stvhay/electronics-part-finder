@@ -225,9 +225,13 @@ class OpennessStore:
         self.path = resolve_openness_db_path() if path is None else path
         self._read_only = read_only
         if read_only:
-            uri = f"file:{quote(str(self.path.resolve()))}?mode=ro"
+            resolved = self.path.resolve()
+            has_wal_sidecar = Path(f"{resolved}-wal").exists() or Path(f"{resolved}-shm").exists()
+            query = "mode=ro" if has_wal_sidecar else "mode=ro&immutable=1"
+            uri = f"file:{quote(str(resolved))}?{query}"
             self._conn = sqlite3.connect(uri, uri=True, isolation_level=None)
             self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA query_only = ON;")
             self._conn.execute("PRAGMA busy_timeout = 5000;")
         else:
             if str(self.path) != ":memory:":

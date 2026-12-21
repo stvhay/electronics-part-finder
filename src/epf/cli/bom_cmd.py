@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from pydantic import ValidationError
 
 from epf.bom.alternates import find_alternates
-from epf.bom.audit import audit_bom
+from epf.bom.audit import _resolve_line_artifacts, audit_bom, matching_constraint_rules
 from epf.bom.io import export_bom, import_bom
 from epf.bom.lockfile import (
     build_bom_lockfile,
@@ -129,6 +130,7 @@ def _open_readonly_sources(
     """Open existing KB/project DBs strictly read-only without creating files or directories."""
     global_db: Database | None = None
     project_db: Database | None = None
+    jlcpcb_cat: JlcpcbCatalog | None = None
     try:
         if global_db_path.is_file():
             global_db = Database(global_db_path, read_only=True)
@@ -138,6 +140,8 @@ def _open_readonly_sources(
         openness_db = openness_path if openness_path.is_file() else None
         yield global_db, project_db, jlcpcb_cat, openness_db
     finally:
+        if jlcpcb_cat is not None:
+            jlcpcb_cat.close()
         if project_db is not None:
             project_db.close()
         if global_db is not None:
@@ -237,6 +241,15 @@ def bom_init_command(
     started = time.perf_counter()
     title = "epf bom init"
     json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    if bom_path.resolve() == constraints_path.resolve():
+        _fail(
+            "Refusing to write bom.yaml and constraints.yaml to the same path.",
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
 
     if not force and (bom_path.exists() or constraints_path.exists()):
         existing = [str(p) for p in (bom_path, constraints_path) if p.exists()]
@@ -370,9 +383,11 @@ def bom_add_command(
             i2c_address=norm_addr,
             io_voltage_v=io_voltage,
         )
-        updated = bom_doc.model_copy(update={"lines": [*bom_doc.lines, line]})
+        updated = BomDocument.model_validate(
+            {**bom_doc.model_dump(mode="python"), "lines": [*bom_doc.lines, line]}
+        )
         save_bom_yaml(updated, bom_path)
-    except (BomSchemaError, ValueError) as exc:
+    except (BomSchemaError, ValidationError, ValueError) as exc:
         _fail(
             str(exc),
             started=started,
@@ -434,11 +449,16 @@ def bom_import_command(
         )
         if merge and bom_path.is_file():
             existing = load_bom_yaml(bom_path)
-            result_doc = existing.model_copy(update={"lines": [*existing.lines, *imported.lines]})
+            result_doc = BomDocument.model_validate(
+                {
+                    **existing.model_dump(mode="python"),
+                    "lines": [*existing.lines, *imported.lines],
+                }
+            )
         else:
             result_doc = imported
         save_bom_yaml(result_doc, bom_path)
-    except (BomSchemaError, ValueError) as exc:
+    except (BomSchemaError, ValidationError, ValueError) as exc:
         _fail(
             str(exc),
             started=started,
@@ -1116,10 +1136,7 @@ def part_alternates_command(
             get_policy(openness)
 
         matched_line: BomLine | None = None
-        eff_where = list(where or [])
-        eff_openness = openness
-        eff_min_trust = min_trust_tier
-
+        constraints_doc: ConstraintsDocument | None = None
         if bom_line is not None:
             target_bom = bom_path if bom_path is not None else Path("bom.yaml")
             bom_doc = load_bom_yaml(target_bom)
@@ -1138,31 +1155,8 @@ def part_alternates_command(
             constraints_doc, _ = _load_optional_constraints(
                 eff_c, explicit=constraints_path is not None
             )
-            if constraints_doc is not None:
-                if eff_openness is None:
-                    eff_openness = constraints_doc.openness_policy
-                if eff_min_trust is None:
-                    eff_min_trust = constraints_doc.min_trust
-                for rule in constraints_doc.rules:
-                    ref_hit = bool(rule.refdes) and bool(
-                        {r.upper() for r in rule.refdes} & {r.upper() for r in matched_line.refdes}
-                    )
-                    grp_hit = (
-                        rule.group is not None
-                        and matched_line.group is not None
-                        and rule.group.strip().lower() == matched_line.group.strip().lower()
-                    )
-                    cat_hit = (
-                        rule.category is not None
-                        and matched_line.category is not None
-                        and rule.category.strip().lower() == matched_line.category.strip().lower()
-                    )
-                    if ref_hit or grp_hit or cat_hit:
-                        eff_where.extend(rule.where)
-                        if eff_openness is None and rule.openness_policy is not None:
-                            eff_openness = rule.openness_policy
-                        if eff_min_trust is None and rule.min_trust is not None:
-                            eff_min_trust = rule.min_trust
+        elif constraints_path is not None:
+            constraints_doc, _ = _load_optional_constraints(constraints_path, explicit=True)
     except (BomSchemaError, ValueError) as exc:
         _fail(
             str(exc),
@@ -1171,6 +1165,58 @@ def part_alternates_command(
             title=title,
             exit_code=ExitCode.USAGE_ERROR,
         )
+
+    def _resolve_effective_constraints(
+        eff_global_db: Database | None,
+        eff_project_db: Database | None,
+        eff_jlcpcb_cat: JlcpcbCatalog | None,
+    ) -> tuple[list[str], str | None, SourceTier | None]:
+        rule_where: list[str] = []
+        rule_openness: str | None = None
+        trust_candidates: list[SourceTier] = []
+        if constraints_doc is not None:
+            if constraints_doc.min_trust is not None:
+                trust_candidates.append(constraints_doc.min_trust)
+            if matched_line is not None:
+                part_cat: str | None = None
+                if matched_line.category is None:
+                    resolved_part, _o, _c, _found = _resolve_line_artifacts(
+                        matched_line,
+                        global_db=eff_global_db,
+                        project_db=eff_project_db,
+                        jlcpcb_catalog=eff_jlcpcb_cat,
+                    )
+                    part_cat = resolved_part.category
+                matched_rules = matching_constraint_rules(
+                    matched_line, constraints_doc, part_category=part_cat
+                )
+            else:
+                matched_rules = [
+                    r
+                    for r in constraints_doc.rules
+                    if not r.refdes and r.group is None and r.category is None
+                ]
+            for rule in matched_rules:
+                rule_where.extend(rule.where)
+                if rule_openness is None and rule.openness_policy is not None:
+                    rule_openness = rule.openness_policy
+                if rule.min_trust is not None:
+                    trust_candidates.append(rule.min_trust)
+        combined_where = list(dict.fromkeys([*rule_where, *(where or [])]))
+        eff_open = (
+            openness
+            if openness is not None
+            else (
+                rule_openness
+                or (constraints_doc.openness_policy if constraints_doc is not None else None)
+            )
+        )
+        eff_trust = (
+            min_trust_tier
+            if min_trust_tier is not None
+            else (min(trust_candidates, key=lambda t: t.rank) if trust_candidates else None)
+        )
+        return combined_where, eff_open, eff_trust
 
     cfg, epf_home, global_db_path, project_db_path, jlcpcb_path, openness_path = (
         _load_runtime_paths(
@@ -1184,11 +1230,15 @@ def part_alternates_command(
             with Database(global_db_path) as global_db:
                 global_db.migrate()
                 project_db: Database | None = None
+                jlcpcb_cat: JlcpcbCatalog | None = None
                 providers: list[ProviderAdapter] = []
                 try:
                     if project_db_path.is_file():
                         project_db = Database(project_db_path, read_only=True)
                     jlcpcb_cat = JlcpcbCatalog(jlcpcb_path) if jlcpcb_path.is_file() else None
+                    eff_where, eff_openness, eff_min_trust = _resolve_effective_constraints(
+                        global_db, project_db, jlcpcb_cat
+                    )
                     providers = _build_live_providers(global_db, cfg, epf_home, source=src_norm)
                     report = find_alternates(
                         mpn,
@@ -1205,18 +1255,26 @@ def part_alternates_command(
                     )
                 finally:
                     _close_providers(providers)
+                    if jlcpcb_cat is not None:
+                        jlcpcb_cat.close()
                     if project_db is not None:
                         project_db.close()
         else:
             # FU-014: offline auto/local/jlcpcb modes stay strictly read-only with 0 secret hooks!
             with _open_readonly_sources(
                 global_db_path, project_db_path, jlcpcb_path, openness_path
-            ) as (global_db, project_db, jlcpcb_cat, openness_db):
+            ) as (ro_global_db, ro_project_db, ro_jlcpcb_cat, openness_db):
+                eff_gdb = None if src_norm in ("jlcpcb", "lcsc") else ro_global_db
+                eff_pdb = None if src_norm in ("jlcpcb", "lcsc") else ro_project_db
+                eff_jlc = None if src_norm == "local" else ro_jlcpcb_cat
+                eff_where, eff_openness, eff_min_trust = _resolve_effective_constraints(
+                    eff_gdb, eff_pdb, eff_jlc
+                )
                 report = find_alternates(
                     mpn,
-                    global_db=None if src_norm in ("jlcpcb", "lcsc") else global_db,
-                    project_db=None if src_norm in ("jlcpcb", "lcsc") else project_db,
-                    jlcpcb_catalog=None if src_norm == "local" else jlcpcb_cat,
+                    global_db=eff_gdb,
+                    project_db=eff_pdb,
+                    jlcpcb_catalog=eff_jlc,
                     providers=None,
                     bom_line=matched_line,
                     where=eff_where,

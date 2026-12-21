@@ -455,9 +455,7 @@ def search_command(
                 _OPENNESS_POLICY_VALIDATOR(openness)
             elif openness.strip().lower() not in _DEFAULT_OPENNESS_POLICIES:
                 valid = ", ".join(sorted(_DEFAULT_OPENNESS_POLICIES))
-                raise ValueError(
-                    f"Unknown openness policy {openness!r}; expected one of: {valid}"
-                )
+                raise ValueError(f"Unknown openness policy {openness!r}; expected one of: {valid}")
         except ValueError as exc:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             emit_envelope(
@@ -487,19 +485,13 @@ def search_command(
                     project_db = Database(project_db_path, read_only=True)
                 jlcpcb_cat = _build_jlcpcb_catalog(epf_home)
                 if src_norm != "auto":
-                    providers = _build_live_providers(
-                        global_db, cfg, epf_home, source=src_norm
-                    )
+                    providers = _build_live_providers(global_db, cfg, epf_home, source=src_norm)
                 resp = search_parts(
                     global_db,
                     project_db=project_db,
                     providers=providers if providers else None,
                     provider_factory=(
-                        (
-                            lambda: _build_live_providers(
-                                global_db, cfg, epf_home, source=src_norm
-                            )
-                        )
+                        (lambda: _build_live_providers(global_db, cfg, epf_home, source=src_norm))
                         if src_norm == "auto"
                         else None
                     ),
@@ -522,6 +514,8 @@ def search_command(
                 )
             finally:
                 _close_providers(providers)
+                if jlcpcb_cat is not None:
+                    jlcpcb_cat.close()
                 if project_db is not None:
                     project_db.close()
     except MissingCredentialsError as exc:
@@ -694,20 +688,14 @@ def part_get_command(
                     project_db = Database(project_db_path, read_only=True)
                 jlcpcb_cat = _build_jlcpcb_catalog(epf_home)
                 if src_norm != "auto":
-                    providers = _build_live_providers(
-                        global_db, cfg, epf_home, source=src_norm
-                    )
+                    providers = _build_live_providers(global_db, cfg, epf_home, source=src_norm)
                 resp = get_part_with_fallback(
                     global_db,
                     mpn,
                     project_db=project_db,
                     providers=providers if providers else None,
                     provider_factory=(
-                        (
-                            lambda: _build_live_providers(
-                                global_db, cfg, epf_home, source=src_norm
-                            )
-                        )
+                        (lambda: _build_live_providers(global_db, cfg, epf_home, source=src_norm))
                         if src_norm == "auto"
                         else None
                     ),
@@ -717,6 +705,8 @@ def part_get_command(
                 )
             finally:
                 _close_providers(providers)
+                if jlcpcb_cat is not None:
+                    jlcpcb_cat.close()
                 if project_db is not None:
                     project_db.close()
     except MissingCredentialsError as exc:
@@ -926,16 +916,12 @@ def part_compare_command(
                     project_db = Database(project_db_path, read_only=True)
                 jlcpcb_cat = _build_jlcpcb_catalog(epf_home)
                 if src_norm != "auto":
-                    providers = _build_live_providers(
-                        global_db, cfg, epf_home, source=src_norm
-                    )
+                    providers = _build_live_providers(global_db, cfg, epf_home, source=src_norm)
 
                 def _lazy_compare_providers() -> list[ProviderAdapter]:
                     if not providers:
                         providers.extend(
-                            _build_live_providers(
-                                global_db, cfg, epf_home, source=src_norm
-                            )
+                            _build_live_providers(global_db, cfg, epf_home, source=src_norm)
                         )
                     return providers
 
@@ -945,9 +931,8 @@ def part_compare_command(
                         mpn,
                         project_db=project_db,
                         providers=providers if providers else None,
-                        provider_factory=(
-                            _lazy_compare_providers if src_norm == "auto" else None
-                        ),
+                        provider_factory=(_lazy_compare_providers if src_norm == "auto" else None),
+                        close_factory_providers=False,
                         jlcpcb_catalog=jlcpcb_cat,
                         source=src_norm,
                     )
@@ -981,6 +966,8 @@ def part_compare_command(
                         attr_matrix.setdefault(attr_key, {})[res.part.mpn_display] = entry
             finally:
                 _close_providers(providers)
+                if jlcpcb_cat is not None:
+                    jlcpcb_cat.close()
                 if project_db is not None:
                     project_db.close()
     except MissingCredentialsError as exc:

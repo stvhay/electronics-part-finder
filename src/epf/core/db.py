@@ -461,8 +461,7 @@ def _dumps(obj: Any) -> str:
 
 def _dumps_price_breaks(breaks: list[PriceBreak]) -> str:
     payload = [
-        {"qty": pb.qty, "unit_price": str(pb.unit_price), "currency": pb.currency}
-        for pb in breaks
+        {"qty": pb.qty, "unit_price": str(pb.unit_price), "currency": pb.currency} for pb in breaks
     ]
     return _dumps(payload)
 
@@ -486,9 +485,13 @@ class Database:
         self.path = path
         self._read_only = read_only
         if read_only:
-            uri = f"file:{quote(str(path.resolve()))}?mode=ro"
+            resolved = path.resolve()
+            has_wal_sidecar = Path(f"{resolved}-wal").exists() or Path(f"{resolved}-shm").exists()
+            query = "mode=ro" if has_wal_sidecar else "mode=ro&immutable=1"
+            uri = f"file:{quote(str(resolved))}?{query}"
             self._conn = sqlite3.connect(uri, uri=True, isolation_level=None)
             self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA query_only = ON;")
             self._conn.execute("PRAGMA busy_timeout = 5000;")
         else:
             if str(path) != ":memory:":

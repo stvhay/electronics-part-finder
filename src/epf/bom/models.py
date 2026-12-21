@@ -27,10 +27,41 @@ from epf.core.models import (
 )
 from epf.silicon_truth.pinmap_models import PinCompatibilityClass
 
-_I2C_HEX_RE = re.compile(
-    r"^(?:0[xX])?([0-9A-Fa-f]{1,2})[hH]?(?:\s*\([^)]*\))?$"
-)
+_I2C_HEX_RE = re.compile(r"^(?:0[xX])?([0-9A-Fa-f]{1,2})[hH]?(?:\s*\([^)]*\))?$")
 _I2C_DEC_RE = re.compile(r"^([0-9]{1,3})(?:\s*\([^)]*\))?$")
+
+# Pattern matching private local paths (POSIX/Windows absolute, ~/, ../, UNC, file:/, .epf).
+_PRIVATE_PATH_RE = re.compile(
+    r"(?:file:/+[^\s'\"<>]+|"
+    r"(?:^|[\s'\"(,=])~[/\\][^\s'\"<>]+|"
+    r"(?:^|[\s'\"(,=])\.\.[/\\][^\s'\"<>]+|"
+    r"\\\\[^\s'\"<>\\]+\\[^\s'\"<>]+|"
+    r"(?:^|[\s'\"(,=])(?:/[A-Za-z0-9._-]+){2,}|"
+    r"(?:^|[\s'\"(,=])[A-Za-z]:[/\\][^\s'\"<>]+|"
+    r"\.epf[/\\](?:blobs|local\.sqlite)[^\s'\"<>]*)"
+)
+
+
+def contains_private_path(value: str) -> bool:
+    """Return True if ``value`` looks like or embeds a private local filesystem path."""
+    if not value:
+        return False
+    if Path(value).is_absolute():
+        return True
+    return bool(_PRIVATE_PATH_RE.search(value))
+
+
+def sanitize_private_text(
+    value: str | None,
+    *,
+    replacement: str | None = None,
+) -> str | None:
+    """Replace ``value`` with ``replacement`` when it contains a private local path."""
+    if value is None:
+        return None
+    if contains_private_path(value):
+        return replacement
+    return value
 
 
 class BomSchemaError(ValueError):
@@ -110,13 +141,18 @@ class RiskFlagCode(StrEnum):
     UNKNOWN_OPENNESS = "UNKNOWN_OPENNESS"
 
 
-def normalize_i2c_address(raw: str | int) -> str:
+def normalize_i2c_address(raw: str | int | float) -> str:
     """Normalize a 7-bit I2C address to lowercase hex ``'0x68'``."""
     if isinstance(raw, bool):
         raise BomSchemaError(f"Invalid I2C address: {raw!r}")
     if isinstance(raw, int):
         addr = raw
-    else:
+    elif isinstance(raw, float):
+        if math.isfinite(raw) and raw.is_integer():
+            addr = int(raw)
+        else:
+            raise BomSchemaError(f"Invalid I2C address: {raw!r}")
+    elif isinstance(raw, str):
         text = raw.strip()
         if not text:
             raise BomSchemaError("Empty I2C address.")
@@ -132,10 +168,10 @@ def normalize_i2c_address(raw: str | int) -> str:
             if not dec_match:
                 raise BomSchemaError(f"Invalid I2C address: {raw!r}")
             addr = int(dec_match.group(1), 10)
+    else:
+        raise BomSchemaError(f"Invalid I2C address: {raw!r}")
     if not (0x00 <= addr <= 0x7F):
-        raise BomSchemaError(
-            f"I2C address {raw!r} (0x{addr:x}) is out of 7-bit range 0x00..0x7f."
-        )
+        raise BomSchemaError(f"I2C address {raw!r} (0x{addr:x}) is out of 7-bit range 0x00..0x7f.")
     return f"0x{addr:02x}"
 
 
@@ -232,9 +268,7 @@ def compute_attrition(
     if chosen.pct == Decimal("0") and chosen.min_extra == 0:
         return 0
 
-    pct_extra = int(
-        (Decimal(base_qty) * chosen.pct).to_integral_value(rounding=ROUND_CEILING)
-    )
+    pct_extra = int((Decimal(base_qty) * chosen.pct).to_integral_value(rounding=ROUND_CEILING))
     extra = max(pct_extra, chosen.min_extra)
     if chosen.max_extra is not None:
         extra = min(extra, chosen.max_extra)
@@ -315,9 +349,11 @@ class BomLine(EpfModel):
     def _norm_i2c_addrs(cls, value: Any) -> list[str]:
         if value is None:
             return []
-        if isinstance(value, (str, int)):
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
             return [normalize_i2c_address(value)]
-        return [normalize_i2c_address(item) for item in value]
+        if isinstance(value, (list, tuple, set)):
+            return [normalize_i2c_address(item) for item in value]
+        raise BomSchemaError(f"Invalid I2C address list: {value!r}")
 
     @field_validator("io_voltage_v", mode="after")
     @classmethod
@@ -366,6 +402,22 @@ class BomDocument(EpfModel):
         if any(q < 1 for q in cleaned):
             raise ValueError("all build quantities must be >= 1")
         return cleaned
+
+    @model_validator(mode="after")
+    def _validate_unique_refdes(self) -> BomDocument:
+        seen: set[str] = set()
+        duplicates: set[str] = set()
+        for line in self.lines:
+            for ref in line.refdes:
+                key = ref.upper()
+                if key in seen:
+                    duplicates.add(ref)
+                else:
+                    seen.add(key)
+        if duplicates:
+            joined = ", ".join(sorted(duplicates))
+            raise ValueError(f"Duplicate reference designator(s) across BOM lines: {joined}")
+        return self
 
 
 class BusConstraint(EpfModel):
@@ -450,6 +502,7 @@ class OfferAllocation(EpfModel):
     lead_time_weeks: float | None = None
     fetched_at: datetime | None = None
     is_stale: bool = False
+    source_scope: Scope = Scope.GLOBAL
 
 
 class LinePriceTier(EpfModel):
@@ -573,6 +626,7 @@ class BomLockLine(EpfModel):
     tier_allocations: dict[str, OfferAllocation | None] = Field(default_factory=dict)
     tier_amortized_per_board: dict[str, Decimal] = Field(default_factory=dict)
     tier_cash_outlay: dict[str, Decimal] = Field(default_factory=dict)
+    unpriced_tiers: list[str] = Field(default_factory=list)
 
 
 class BomLockfile(EpfModel):
@@ -753,10 +807,12 @@ __all__ = [
     "RiskFlagCode",
     "RiskSeverity",
     "compute_attrition",
+    "contains_private_path",
     "default_attrition_rules",
     "load_bom_yaml",
     "load_constraints_yaml",
     "normalize_i2c_address",
+    "sanitize_private_text",
     "save_bom_yaml",
     "save_constraints_yaml",
 ]

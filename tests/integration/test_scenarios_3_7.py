@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from datetime import UTC, datetime
@@ -47,6 +48,7 @@ from epf.core.models import (
     SpecClaim,
     ValueType,
 )
+from epf.openness.store import OpennessStore
 from epf.silicon_truth.pinmap_models import PinCompatibilityClass, PinDirection, PinMap, PinRecord
 from epf.silicon_truth.pinmap_store import upsert_pinmap
 from epf.sourcing.base import MissingCredentialsError
@@ -746,3 +748,274 @@ def test_scenario7_mixed_source_ladder_lock_diff_alternates_and_nda_isolation(
         with Database(proj / ".epf" / "local.sqlite", read_only=True) as pdb_ro:
             gen_csv = export_bom_csv(bom, global_db=gdb_ro, project_db=pdb_ro)
         assert nda_secret_marker not in gen_csv.content
+
+
+def test_m5_glue_r2_cli_and_ro_zero_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    epf_home = tmp_path / "epf_home"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.chdir(proj)
+
+    # 1. bom init rejects identical --bom and --constraints destination
+    same_path = proj / "same.yaml"
+    r_same = runner.invoke(
+        app,
+        [
+            "bom",
+            "init",
+            "--bom",
+            str(same_path),
+            "--constraints",
+            str(same_path),
+            "--json",
+        ],
+    )
+    assert r_same.exit_code == int(ExitCode.USAGE_ERROR), r_same.output
+    assert not same_path.exists()
+
+    # 2. bom add rejects duplicate refdes across lines (including cross-scope)
+    r_add1 = runner.invoke(app, ["bom", "add", "U1", "AA101", "--json"])
+    assert r_add1.exit_code == int(ExitCode.OK), r_add1.output
+    r_add2 = runner.invoke(app, ["bom", "add", "U1", "MODEM1", "--scope", "project", "--json"])
+    assert r_add2.exit_code == int(ExitCode.USAGE_ERROR), r_add2.output
+
+    # 3. Seed idle WAL-mode global, project, and openness DBs (closed -> zero sidecars)
+    kb_path = epf_home / "kb.sqlite"
+    proj_db_path = proj / ".epf" / "local.sqlite"
+    open_path = epf_home / "openness" / "upstream.sqlite"
+    with Database(kb_path) as gdb:
+        gdb.migrate()
+        p_main = CanonicalPart(
+            manufacturer_norm="texas_instruments",
+            manufacturer_display="Texas Instruments",
+            mpn_norm="REG500",
+            mpn_display="REG500",
+            base_electrical_key="ti:REG500",
+            category="power_ics",
+        )
+        p_weak = CanonicalPart(
+            manufacturer_norm="texas_instruments",
+            manufacturer_display="Texas Instruments",
+            mpn_norm="REG100",
+            mpn_display="REG100",
+            base_electrical_key="ti:REG100",
+            category="power_ics",
+        )
+        for part, i_out in ((p_main, 0.5), (p_weak, 0.1)):
+            gdb.upsert_part(part)
+            gdb.upsert_offer(
+                DistributorOffer(
+                    part_id=part.part_id,
+                    provider="digikey",
+                    distributor_sku=f"DK-{part.mpn_norm}",
+                    packaging_type=PackagingType.CT,
+                    moq=1,
+                    order_multiple=1,
+                    stock_qty=100,
+                    price_breaks=[PriceBreak(qty=1, unit_price=Decimal("0.50"))],
+                )
+            )
+            gdb.insert_claim(
+                SpecClaim(
+                    subject_key=part.base_electrical_key,
+                    attr_key="i_out_max_a",
+                    value_type=ValueType.SCALAR,
+                    value_json={"value": i_out, "unit": "A"},
+                    source_tier=SourceTier.DATASHEET_VERIFIED,
+                    source_ref=SourceRef(source_doc_sha256="a" * 64, page_num=1),
+                    verbatim_quote=f"Iout max {i_out} A",
+                    extractor_id="test",
+                )
+            )
+        p_pm_main = PinMap(
+            base_electrical_key="ti:REG500",
+            package_code="SOT23-5",
+            pin_count=2,
+            primary_source_tier=SourceTier.DATASHEET_VERIFIED,
+            pins=[
+                PinRecord(
+                    pin_number="1",
+                    pin_name="VIN",
+                    direction=PinDirection.POWER_IN,
+                    source_tier=SourceTier.DATASHEET_VERIFIED,
+                ),
+                PinRecord(
+                    pin_number="2",
+                    pin_name="GND",
+                    direction=PinDirection.POWER_IN,
+                    source_tier=SourceTier.DATASHEET_VERIFIED,
+                ),
+            ],
+        )
+        upsert_pinmap(gdb, p_pm_main)
+        upsert_pinmap(
+            gdb,
+            p_pm_main.model_copy(
+                update={"pinmap_id": "pm-reg100", "base_electrical_key": "ti:REG100"}
+            ),
+        )
+
+    with Database(proj_db_path) as pdb:
+        pdb.migrate()
+        pdb.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="acme",
+                manufacturer_display="Acme",
+                mpn_norm="MODEM1",
+                mpn_display="MODEM1",
+                base_electrical_key="acme:MODEM1",
+                scope=Scope.PROJECT,
+                is_custom_nda=True,
+            )
+        )
+    with OpennessStore(open_path):
+        pass
+
+    # Selector-free rule & combined-selector rule agreement between bom check and part alternates
+    bom_doc = BomDocument(
+        project_name="glue-r2",
+        lines=[
+            BomLine(
+                refdes=["U1"],
+                mpn="REG500",
+                manufacturer="Texas Instruments",
+                package_code="SOT23-5",
+                group="power",
+            ),
+            BomLine(
+                refdes=["U2"],
+                mpn="REG100",
+                manufacturer="Texas Instruments",
+                package_code="SOT23-5",
+                group="power",
+            ),
+        ],
+    )
+    bom_yaml = proj / "bom.yaml"
+    save_bom_yaml(bom_doc, bom_yaml)
+
+    c_sel_free = proj / "c_free.yaml"
+    c_sel_free.write_text(
+        "schema_version: epf.constraints.v1\nrules:\n  - where:\n      - 'i_out_max_a >= 0.5A'\n",
+        encoding="utf-8",
+    )
+    c_combined = proj / "c_comb.yaml"
+    c_combined.write_text(
+        "schema_version: epf.constraints.v1\n"
+        "rules:\n"
+        "  - refdes: [U1]\n"
+        "    group: other\n"
+        "    where:\n"
+        "      - 'i_out_max_a >= 0.5A'\n",
+        encoding="utf-8",
+    )
+
+    def _snapshot(paths: list[Path]) -> dict[Path, tuple[str, int]]:
+        return {
+            p: (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns) for p in paths
+        }
+
+    db_paths = [kb_path, proj_db_path, open_path]
+    for dbp in db_paths:
+        assert not Path(f"{dbp}-wal").exists()
+        assert not Path(f"{dbp}-shm").exists()
+    before = _snapshot(db_paths)
+
+    r_free = runner.invoke(
+        app,
+        [
+            "part",
+            "alternates",
+            "REG500",
+            "--bom",
+            str(bom_yaml),
+            "--bom-line",
+            "U1",
+            "--constraints",
+            str(c_sel_free),
+            "--source",
+            "local",
+            "--json",
+        ],
+    )
+    assert r_free.exit_code == int(ExitCode.OK), r_free.output
+    free_cands = {c["mpn"]: c["verdict"] for c in orjson.loads(r_free.output)["data"]["candidates"]}
+    assert free_cands["REG100"] == "FAIL"
+
+    r_chk_free = runner.invoke(
+        app,
+        [
+            "bom",
+            "check",
+            "--bom",
+            str(bom_yaml),
+            "--constraints",
+            str(c_sel_free),
+            "--json",
+        ],
+    )
+    assert r_chk_free.exit_code == int(ExitCode.GATE_FAIL), r_chk_free.output
+    chk_lines = {
+        ln["line_id"]: ln["verdict"] for ln in orjson.loads(r_chk_free.output)["data"]["lines"]
+    }
+    assert chk_lines["U2"] == "FAIL"
+
+    # Combined selector (refdes=[U1], group=other) must NOT match U1 (group=power)
+    r_comb = runner.invoke(
+        app,
+        [
+            "part",
+            "alternates",
+            "REG500",
+            "--bom",
+            str(bom_yaml),
+            "--bom-line",
+            "U1",
+            "--constraints",
+            str(c_combined),
+            "--source",
+            "local",
+            "--json",
+        ],
+    )
+    assert r_comb.exit_code == int(ExitCode.OK), r_comb.output
+    comb_cands = {c["mpn"]: c["verdict"] for c in orjson.loads(r_comb.output)["data"]["candidates"]}
+    assert comb_cands["REG100"] == "PASS"
+
+    # Run remaining offline read-only commands and verify zero sidecars + unchanged hash/mtime
+    for args in (
+        ["bom", "export", "--format", "json", "--bom", str(bom_yaml), "--json"],
+        ["bom", "price", "--qty", "5", "--bom", str(bom_yaml), "--json"],
+        [
+            "bom",
+            "risk",
+            "--bom",
+            str(bom_yaml),
+            "--constraints",
+            str(c_combined),
+            "--json",
+        ],
+        [
+            "bom",
+            "lock",
+            "--bom",
+            str(bom_yaml),
+            "--constraints",
+            str(c_combined),
+            "--out",
+            str(proj / "bom.lock.json"),
+            "--json",
+        ],
+    ):
+        res = runner.invoke(app, args)
+        assert res.exit_code == int(ExitCode.OK), f"{args}: {res.output}"
+
+    after = _snapshot(db_paths)
+    assert after == before
+    for dbp in db_paths:
+        assert not Path(f"{dbp}-wal").exists()
+        assert not Path(f"{dbp}-shm").exists()

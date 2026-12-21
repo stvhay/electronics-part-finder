@@ -316,3 +316,75 @@ command = "python3 -c 'from pathlib import Path; Path({str(marker)!r}).touch(); 
     payload = orjson.loads(res.output)
     assert payload["data"]["count"] == 2
     assert not marker.exists()
+
+
+def test_fu014_part_compare_reuses_lazy_providers_until_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from epf.cli import sourcing_cmd
+    from epf.core.models import (
+        CanonicalPart,
+        DistributorOffer,
+        PackagingType,
+        PriceBreak,
+    )
+    from epf.sourcing.base import PartDetailsResult
+
+    home = tmp_path / "epf_home"
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("EPF_HOME", str(home))
+    monkeypatch.setenv("EPF_CONFIG", str(cfg))
+    monkeypatch.chdir(tmp_path)
+    _seed_kb(home)
+
+    events: list[str] = []
+    factory_calls = 0
+
+    class _FakeLiveProvider:
+        provider_name = "digikey"
+
+        def __init__(self) -> None:
+            self.closed = False
+
+        def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
+            events.append(f"get:{mpn_or_sku}:closed={self.closed}")
+            if self.closed:
+                raise RuntimeError("provider used after close")
+            part = CanonicalPart(
+                manufacturer_norm="acme",
+                manufacturer_display="Acme",
+                mpn_norm=mpn_or_sku.upper(),
+                mpn_display=mpn_or_sku.upper(),
+                base_electrical_key=f"acme:{mpn_or_sku.upper()}",
+            )
+            offer = DistributorOffer(
+                part_id=part.part_id,
+                provider="digikey",
+                distributor_sku=f"DK-{mpn_or_sku.upper()}",
+                packaging_type=PackagingType.CT,
+                moq=1,
+                order_multiple=1,
+                stock_qty=100,
+                price_breaks=[PriceBreak(qty=1, unit_price="1.00")],  # type: ignore[arg-type]
+            )
+            return PartDetailsResult(provider="digikey", part=part, offers=[offer], claims=[])
+
+        def close(self) -> None:
+            events.append("close")
+            self.closed = True
+
+    def _fake_build_live(*args: object, **kwargs: object) -> list[_FakeLiveProvider]:
+        nonlocal factory_calls
+        factory_calls += 1
+        return [_FakeLiveProvider()]
+
+    monkeypatch.setattr(sourcing_cmd, "_build_live_providers", _fake_build_live)
+
+    app = _build_test_app()
+    res = runner.invoke(
+        app,
+        ["part", "compare", "UNSEEN1", "UNSEEN2", "--source", "auto", "--json"],
+    )
+    assert res.exit_code == int(ExitCode.OK), res.output
+    assert factory_calls == 1
+    assert events == ["get:UNSEEN1:closed=False", "get:UNSEEN2:closed=False", "close"]

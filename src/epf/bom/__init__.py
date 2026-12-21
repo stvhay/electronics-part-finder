@@ -1,7 +1,7 @@
 """BOM schemas, pricing solver, lockfiles, risk auditing, alternates & open IO (M5)."""
 
 from epf.bom.alternates import find_alternates
-from epf.bom.audit import audit_bom, check_bus_consistency
+from epf.bom.audit import audit_bom, check_bus_consistency, matching_constraint_rules
 from epf.bom.io import (
     BomExportResult,
     export_bom,
@@ -54,10 +54,12 @@ from epf.bom.models import (
     RiskFlagCode,
     RiskSeverity,
     compute_attrition,
+    contains_private_path,
     default_attrition_rules,
     load_bom_yaml,
     load_constraints_yaml,
     normalize_i2c_address,
+    sanitize_private_text,
     save_bom_yaml,
     save_constraints_yaml,
 )
@@ -103,6 +105,7 @@ __all__ = [
     "compute_active_claims_sha256",
     "compute_attrition",
     "compute_file_sha256",
+    "contains_private_path",
     "default_attrition_rules",
     "diff_bom_lockfiles",
     "export_bom",
@@ -120,9 +123,11 @@ __all__ = [
     "load_bom_lockfile",
     "load_bom_yaml",
     "load_constraints_yaml",
+    "matching_constraint_rules",
     "normalize_i2c_address",
     "price_bom_ladder",
     "price_bom_line",
+    "sanitize_private_text",
     "save_bom_yaml",
     "save_constraints_yaml",
     "solve_offer_allocation",

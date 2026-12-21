@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from epf.bom.models import (
     BomDocument,
@@ -142,3 +143,34 @@ def test_bom_and_constraints_yaml_roundtrip_and_errors(tmp_path: Path) -> None:
     bad_list.write_text("- a\n- b\n", encoding="utf-8")
     with pytest.raises(BomSchemaError):
         load_constraints_yaml(bad_list)
+
+
+def test_float_i2c_address_and_invalid_types_raise_schema_error() -> None:
+    assert normalize_i2c_address(72.0) == "0x48"
+    line = BomLine(
+        refdes=["U1"],
+        mpn="TMP102",
+        i2c_address=72.0,  # type: ignore[arg-type]
+        i2c_addresses=[72.0, 73],  # type: ignore[list-item]
+    )
+    assert line.i2c_address == "0x48"
+    assert line.i2c_addresses == ["0x48", "0x49"]
+
+    bad_inputs: tuple[object, ...] = (72.5, float("inf"), float("nan"), {}, True)
+    for bad_addr in bad_inputs:
+        with pytest.raises(BomSchemaError):
+            normalize_i2c_address(bad_addr)  # type: ignore[arg-type]
+
+    with pytest.raises((BomSchemaError, ValidationError)):
+        BomLine(refdes=["U2"], mpn="BAD", i2c_addresses={})  # type: ignore[arg-type]
+
+
+def test_bom_document_rejects_duplicate_refdes_across_lines() -> None:
+    with pytest.raises(ValidationError, match="Duplicate reference designator"):
+        BomDocument(
+            project_name="dup-ref",
+            lines=[
+                BomLine(refdes=["U1"], mpn="AA101"),
+                BomLine(refdes=["u1"], mpn="BB202"),
+            ],
+        )
