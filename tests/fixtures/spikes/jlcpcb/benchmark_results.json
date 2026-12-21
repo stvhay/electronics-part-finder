@@ -1,0 +1,580 @@
+{
+  "mirror_metadata": {
+    "checked_at_utc": "2026-12-21T01:50:55.932198+00:00",
+    "github_repos": {
+      "CDFER/jlcpcb-parts-database": {
+        "license": "MIT",
+        "pushed_at": "2026-12-20T05:53:19Z",
+        "default_branch": "main",
+        "stars": 68,
+        "description": "Automatically updated sqlite database of JLCPCB parts, filtered to only include components in stock. Includes a CSV file of basic and preferred parts.",
+        "release_count": 0
+      },
+      "yaqwsx/jlcparts": {
+        "license": "MIT",
+        "pushed_at": "2026-12-20T23:10:16Z",
+        "default_branch": "master",
+        "stars": 857,
+        "description": "Better parametric search for components available for JLC PCB assembly",
+        "release_count": 0
+      },
+      "tscircuit/jlcsearch": {
+        "license": "MIT",
+        "pushed_at": "2026-12-10T13:20:53Z",
+        "default_branch": "main",
+        "stars": 45,
+        "description": "Find parts from JLCPCB matching design constraints (resistance values, capacitance, tolerance etc.)",
+        "release_count": 0
+      }
+    },
+    "cdfer_assets": {
+      "sqlite3": {
+        "url": "https://cdfer.github.io/jlcpcb-parts-database/jlcpcb-components.sqlite3",
+        "status": 206,
+        "uncompressed_bytes": 514994176,
+        "last_modified": "Sun, 20 Dec 2026 05:55:53 GMT",
+        "etag": "\"6b276de9-1eb23000\""
+      },
+      "basic_preferred_csv": {
+        "url": "https://cdfer.github.io/jlcpcb-parts-database/jlcpcb-components-basic-preferred.csv",
+        "status": 206,
+        "uncompressed_bytes": 1260635,
+        "last_modified": "Sun, 20 Dec 2026 05:55:53 GMT",
+        "etag": "\"6b276de9-133c5b\""
+      }
+    },
+    "jlcparts_archive": {
+      "base_url": "https://yaqwsx.github.io/jlcparts/data",
+      "volume_count": 10,
+      "total_compressed_bytes": 490002931,
+      "last_modified": "Sun, 20 Dec 2026 23:12:12 GMT"
+    },
+    "jlcsearch_checks": {
+      "res_10k_str": {
+        "url": "https://jlcsearch.tscircuit.com/resistors/list.json?package=0402&resistance=10k",
+        "status": 200,
+        "latency_ms": 56.4,
+        "cache_control": "public, max-age=300, s-maxage=300, stale-while-revalidate=60, stale-if-error=300",
+        "x_cache": "HIT",
+        "result_count": 100,
+        "sample_first": {
+          "lcsc": 324772,
+          "mfr": "RC-02K10R0FT",
+          "package": "0402",
+          "resistance": 10,
+          "power_watts": 62.5,
+          "tolerance_fraction": 0.01,
+          "is_basic": false,
+          "is_preferred": false,
+          "price1": 0.0016
+        }
+      },
+      "res_10000_num": {
+        "url": "https://jlcsearch.tscircuit.com/resistors/list.json?package=0402&resistance=10000",
+        "status": 200,
+        "latency_ms": 35.5,
+        "cache_control": "public, max-age=300, s-maxage=300, stale-while-revalidate=60, stale-if-error=300",
+        "x_cache": "HIT",
+        "result_count": 100,
+        "sample_first": {
+          "lcsc": 2906885,
+          "mfr": "FRC0402J103 TS",
+          "package": "0402",
+          "resistance": 10000,
+          "power_watts": 62.5,
+          "tolerance_fraction": 0.05,
+          "is_basic": false,
+          "is_preferred": false,
+          "price1": 0.0022
+        }
+      },
+      "cap_10uF_str": {
+        "url": "https://jlcsearch.tscircuit.com/capacitors/list.json?package=0402&capacitance=10uF",
+        "status": 200,
+        "latency_ms": 31.6,
+        "cache_control": "public, max-age=300, s-maxage=300, stale-while-revalidate=60, stale-if-error=300",
+        "x_cache": "HIT",
+        "result_count": 0,
+        "sample_first": null
+      },
+      "cap_1e-5_num": {
+        "url": "https://jlcsearch.tscircuit.com/capacitors/list.json?package=0402&capacitance=0.00001",
+        "status": 200,
+        "latency_ms": 31.6,
+        "cache_control": "public, max-age=300, s-maxage=300, stale-while-revalidate=60, stale-if-error=300",
+        "x_cache": "HIT",
+        "result_count": 56,
+        "sample_first": {
+          "lcsc": 6119763,
+          "mfr": "CGA0402X5R106M100GT",
+          "package": "0402",
+          "capacitance_farads": 9.999999999999999e-06,
+          "voltage_rating": null,
+          "tolerance_fraction": 0.2,
+          "is_basic": false,
+          "is_preferred": false,
+          "price1": 0.0297
+        }
+      }
+    }
+  },
+  "field_completeness": {
+    "category_nonempty": {
+      "count": 450730,
+      "pct": 73.75
+    },
+    "subcategory_nonempty": {
+      "count": 450713,
+      "pct": 73.75
+    },
+    "mfr_nonempty": {
+      "count": 611138,
+      "pct": 100.0
+    },
+    "manufacturer_nonempty": {
+      "count": 409930,
+      "pct": 67.08
+    },
+    "package_nonempty": {
+      "count": 611138,
+      "pct": 100.0
+    },
+    "description_nonempty": {
+      "count": 548731,
+      "pct": 89.79
+    },
+    "datasheet_nonempty": {
+      "count": 506041,
+      "pct": 82.8
+    },
+    "price_nonempty": {
+      "count": 611136,
+      "pct": 100.0
+    },
+    "attributes_nonempty": {
+      "count": 568385,
+      "pct": 93.0
+    },
+    "attrition_nonempty": {
+      "count": 593641,
+      "pct": 97.14
+    },
+    "rohs_eq_1": {
+      "count": 608605,
+      "pct": 99.59
+    },
+    "assembly_process_nonempty": {
+      "count": 593552,
+      "pct": 97.12
+    },
+    "eccn_nonempty": {
+      "count": 503482,
+      "pct": 82.38
+    }
+  },
+  "top_categories": [
+    {
+      "category": "",
+      "count": 160408
+    },
+    {
+      "category": "Resistors",
+      "count": 87910
+    },
+    {
+      "category": "Connectors",
+      "count": 77141
+    },
+    {
+      "category": "Capacitors",
+      "count": 44236
+    },
+    {
+      "category": "Transistors/Thyristors",
+      "count": 29559
+    },
+    {
+      "category": "Circuit Protection",
+      "count": 28884
+    },
+    {
+      "category": "Inductors, Coils, Chokes",
+      "count": 27494
+    },
+    {
+      "category": "Diodes",
+      "count": 24794
+    },
+    {
+      "category": "Power Management (PMIC)",
+      "count": 24577
+    },
+    {
+      "category": "Switches",
+      "count": 13280
+    },
+    {
+      "category": "Crystals, Oscillators, Resonators",
+      "count": 10976
+    },
+    {
+      "category": "Amplifiers/Comparators",
+      "count": 8366
+    },
+    {
+      "category": "Logic",
+      "count": 7538
+    },
+    {
+      "category": "Embedded Processors & Controllers",
+      "count": 7093
+    },
+    {
+      "category": "Interface",
+      "count": 6084
+    }
+  ],
+  "assembly_processes": [
+    {
+      "assembly_process": "SMT",
+      "count": 377928
+    },
+    {
+      "assembly_process": "THT",
+      "count": 215624
+    },
+    {
+      "assembly_process": null,
+      "count": 17586
+    }
+  ],
+  "parse_rates": {
+    "offer_fields_sample_10k": {
+      "rows_checked": 9881,
+      "price_ok": 9881,
+      "price_ok_pct": 100.0,
+      "price_empty": 0,
+      "price_errors_sample": {},
+      "attrition_ok": 9594,
+      "attrition_ok_pct": 97.1,
+      "attrition_missing": 287,
+      "attrition_keys": {
+        "leastNumber": 9594,
+        "leastPatchNumber": 9594,
+        "lossNumber": 9594,
+        "minPurchaseNum": 9593
+      },
+      "manufacturer_nonempty_pct": 66.87
+    },
+    "mlcc_sample_1000": {
+      "n": 1000,
+      "stats": {
+        "cap_combined": {
+          "count": 979,
+          "pct": 97.9
+        },
+        "cap_from_attr": {
+          "count": 979,
+          "pct": 97.9
+        },
+        "diel_combined": {
+          "count": 928,
+          "pct": 92.8
+        },
+        "diel_from_attr": {
+          "count": 928,
+          "pct": 92.8
+        },
+        "empty_attrs": {
+          "count": 21,
+          "pct": 2.1
+        },
+        "pkg_present": {
+          "count": 1000,
+          "pct": 100.0
+        },
+        "tol_pct_from_attr": {
+          "count": 861,
+          "pct": 86.1
+        },
+        "volt_combined": {
+          "count": 977,
+          "pct": 97.7
+        },
+        "volt_from_attr": {
+          "count": 977,
+          "pct": 97.7
+        }
+      },
+      "tolerance_kinds": {
+        "pct": 861,
+        "none": 139
+      },
+      "top_attr_keys": {
+        "Capacitance": 979,
+        "Voltage Rating": 977,
+        "Temperature Coefficient": 935,
+        "Tolerance": 861,
+        "Operating Temperature": 3,
+        "Application Grade": 2
+      },
+      "missing_examples": {
+        "cap": [
+          "C527992: attr=None desc=''",
+          "C48579652: attr=None desc=''",
+          "C48579275: attr=None desc=''"
+        ],
+        "volt": [
+          "C527992: attr=None desc=''",
+          "C48579652: attr=None desc=''",
+          "C48579275: attr=None desc=''"
+        ],
+        "diel": [
+          "C2170036: attr=None desc='22pF 50V ±5% 0402 Multilayer Ceramic Capacitors MLCC - SMD/SMT ROHS'",
+          "C527992: attr=None desc=''",
+          "C7094194: attr=None desc=''"
+        ],
+        "tol": [
+          "C2189344: attr=None desc='3.8pF 50V C0G 0402 Multilayer Ceramic Capacitors MLCC - SMD/SMT ROHS'",
+          "C527992: attr=None desc=''",
+          "C48579652: attr=None desc=''"
+        ]
+      }
+    },
+    "resistor_sample_1000": {
+      "n": 1000,
+      "stats": {
+        "pkg_present": {
+          "count": 1000,
+          "pct": 100.0
+        },
+        "power_from_attr": {
+          "count": 998,
+          "pct": 99.8
+        },
+        "res_combined": {
+          "count": 999,
+          "pct": 99.9
+        },
+        "res_from_attr": {
+          "count": 999,
+          "pct": 99.9
+        },
+        "tcr_from_attr": {
+          "count": 983,
+          "pct": 98.3
+        },
+        "tol_from_attr": {
+          "count": 995,
+          "pct": 99.5
+        },
+        "volt_max_from_attr": {
+          "count": 878,
+          "pct": 87.8
+        }
+      },
+      "top_attr_keys": {
+        "Resistance": 999,
+        "Power(Watts)": 998,
+        "Tolerance": 995,
+        "Operating Temperature": 989,
+        "Type": 988,
+        "Temperature Coefficient": 983,
+        "Voltage-Supply(Max)": 878,
+        "Voltage Rating": 2,
+        "Mounting Type": 2,
+        "Current Rating": 1
+      },
+      "missing_examples": {
+        "res": [
+          "C25168645: attr=None desc='600A SMD SMD,16x3mm Current Sense Resistors / Shunt Resistors ROHS'"
+        ],
+        "tol": [
+          "C190119: attr=None desc='-55℃~+155℃ 0Ω 50V 62.5mW Thick Film Resistor 0402 Chip Resistor - Surf'",
+          "C2074805: attr=None desc='-55℃~+155℃ 0Ω 200V 750mW Thick Film Resistor 0612 Chip Resistor - Surf'",
+          "C1860676: attr=None desc='-55℃~+155℃ 0Ω 750mW Thick Film Resistor 1812 Chip Resistor - Surface M'"
+        ],
+        "power": [
+          "C22468033: attr=None desc=''",
+          "C25168645: attr=None desc='600A SMD SMD,16x3mm Current Sense Resistors / Shunt Resistors ROHS'"
+        ],
+        "tcr": [
+          "C458745: attr=None",
+          "C280038: attr=None",
+          "C190119: attr=None"
+        ]
+      }
+    },
+    "mosfet_sample_500": {
+      "n": 500,
+      "stats": {
+        "id_from_attr": {
+          "count": 487,
+          "pct": 97.4
+        },
+        "polarity_from_attr": {
+          "count": 498,
+          "pct": 99.6
+        },
+        "rdson_from_attr": {
+          "count": 496,
+          "pct": 99.2
+        },
+        "rdson_vgs_cond_from_attr": {
+          "count": 491,
+          "pct": 98.2
+        },
+        "vds_from_attr": {
+          "count": 498,
+          "pct": 99.6
+        },
+        "vgsth_from_attr": {
+          "count": 494,
+          "pct": 98.8
+        }
+      },
+      "top_attr_keys": {
+        "Current - Continuous Drain(Id)": 498,
+        "Drain to Source Voltage": 498,
+        "Number": 496,
+        "RDS(on)": 496,
+        "Gate Threshold Voltage (Vgs(th))": 494,
+        "Pd - Power Dissipation": 485,
+        "Gate Charge(Qg)": 481,
+        "Input Capacitance(Ciss)": 478,
+        "Reverse Transfer Capacitance (Crss@Vds)": 461,
+        "Operating Temperature": 461,
+        "Type": 435,
+        "Output Capacitance(Coss)": 428,
+        "Vgs": 211,
+        "Configuration": 25,
+        "Forward Current(If)": 1
+      }
+    }
+  },
+  "prototype_build": {
+    "rows_ingested": 611138,
+    "etl_seconds": 6.54,
+    "index_build_seconds": 1.69,
+    "total_build_seconds": 8.23,
+    "table_only_bytes": 234663936,
+    "indexed_db_bytes": 265142272,
+    "added_index_bytes": 30478336,
+    "raw_db_bytes": 514994176,
+    "size_delta_vs_raw_bytes": -249851904,
+    "materialized_counts": {
+      "mlcc_with_cap_f": 20012,
+      "resistors_with_ohm": 77282,
+      "mosfets_with_rdson": 21122
+    }
+  },
+  "benchmarks": {
+    "raw_cdfer_schema": {
+      "mlcc_0402_10uf_bp_stock100": {
+        "runs": 20,
+        "row_count": 1,
+        "min_ms": 114.402,
+        "median_ms": 115.361,
+        "p95_ms": 118.623,
+        "max_ms": 119.724,
+        "query_plan": [
+          "SCAN jlc_components"
+        ]
+      },
+      "mlcc_0402_10uf_any_tier_stock100": {
+        "runs": 20,
+        "row_count": 40,
+        "min_ms": 116.085,
+        "median_ms": 118.158,
+        "p95_ms": 123.346,
+        "max_ms": 126.064,
+        "query_plan": [
+          "SCAN jlc_components"
+        ]
+      },
+      "res_0402_10k_1pct_basic": {
+        "runs": 20,
+        "row_count": 1,
+        "min_ms": 116.92,
+        "median_ms": 120.809,
+        "p95_ms": 126.261,
+        "max_ms": 128.506,
+        "query_plan": [
+          "SCAN jlc_components"
+        ]
+      },
+      "mosfet_n_instock_scan": {
+        "runs": 20,
+        "row_count": 50,
+        "min_ms": 0.195,
+        "median_ms": 0.2,
+        "p95_ms": 0.207,
+        "max_ms": 0.207,
+        "query_plan": [
+          "SCAN jlc_components"
+        ]
+      }
+    },
+    "prototype_si_indexed": {
+      "mlcc_0402_10uf_ge10v_x5r_x7r_bp": {
+        "runs": 20,
+        "row_count": 0,
+        "min_ms": 0.013,
+        "median_ms": 0.014,
+        "p95_ms": 0.016,
+        "max_ms": 0.016,
+        "query_plan": [
+          "SEARCH parts USING INDEX idx_parts_mlcc (package_norm=? AND capacitance_f>? AND capacitance_f<?)",
+          "USE TEMP B-TREE FOR ORDER BY"
+        ]
+      },
+      "mlcc_0402_10uf_ge10v_x5r_x7r_any": {
+        "runs": 20,
+        "row_count": 14,
+        "min_ms": 0.045,
+        "median_ms": 0.046,
+        "p95_ms": 0.047,
+        "max_ms": 0.051,
+        "query_plan": [
+          "SEARCH parts USING INDEX idx_parts_mlcc (package_norm=? AND capacitance_f>? AND capacitance_f<?)",
+          "USE TEMP B-TREE FOR ORDER BY"
+        ]
+      },
+      "res_0402_10k_1pct_basic": {
+        "runs": 20,
+        "row_count": 1,
+        "min_ms": 0.028,
+        "median_ms": 0.028,
+        "p95_ms": 0.029,
+        "max_ms": 0.034,
+        "query_plan": [
+          "SEARCH parts USING INDEX idx_parts_res (package_norm=? AND resistance_ohm>? AND resistance_ohm<?)",
+          "USE TEMP B-TREE FOR ORDER BY"
+        ]
+      },
+      "mosfet_n_logic_low_rdson_instock": {
+        "runs": 20,
+        "row_count": 50,
+        "min_ms": 0.141,
+        "median_ms": 0.143,
+        "p95_ms": 0.147,
+        "max_ms": 0.15,
+        "query_plan": [
+          "SEARCH parts USING INDEX idx_parts_mosfet (polarity=? AND rdson_ohm<?)"
+        ]
+      },
+      "mpn_exact_lookup": {
+        "runs": 20,
+        "row_count": 1,
+        "min_ms": 0.006,
+        "median_ms": 0.006,
+        "p95_ms": 0.007,
+        "max_ms": 0.007,
+        "query_plan": [
+          "SEARCH parts USING INDEX idx_parts_mpn (mpn=?)"
+        ]
+      },
+      "mlcc_0402_10uf_ge10v_x5r_x7r_bp_sample_rows": []
+    }
+  }
+}
