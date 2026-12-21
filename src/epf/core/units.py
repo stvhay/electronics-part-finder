@@ -5,163 +5,191 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, Overflow
 from typing import Any
 
 import orjson
 
 # Unit translation table mapping exact suffix -> (canonical_unit, dimension, scale, offset).
-# Value in canonical unit = raw_value * scale + offset.
-_UNIT_MAP: dict[str, tuple[str, str, float, float]] = {
+# Value in canonical unit = raw_value * scale + offset (exact Decimal arithmetic).
+_UNIT_MAP: dict[str, tuple[str, str, Decimal, Decimal]] = {
     # Resistance -> ohm
-    "μΩ": ("ohm", "resistance", 1e-6, 0.0),
-    "µΩ": ("ohm", "resistance", 1e-6, 0.0),
-    "uΩ": ("ohm", "resistance", 1e-6, 0.0),
-    "uohm": ("ohm", "resistance", 1e-6, 0.0),
-    "mΩ": ("ohm", "resistance", 1e-3, 0.0),
-    "mohm": ("ohm", "resistance", 1e-3, 0.0),
-    "Ω": ("ohm", "resistance", 1.0, 0.0),
-    "ω": ("ohm", "resistance", 1.0, 0.0),
-    "ohm": ("ohm", "resistance", 1.0, 0.0),
-    "ohms": ("ohm", "resistance", 1.0, 0.0),
-    "R": ("ohm", "resistance", 1.0, 0.0),
-    "kΩ": ("ohm", "resistance", 1e3, 0.0),
-    "kohm": ("ohm", "resistance", 1e3, 0.0),
-    "KΩ": ("ohm", "resistance", 1e3, 0.0),
-    "Kohm": ("ohm", "resistance", 1e3, 0.0),
-    "MΩ": ("ohm", "resistance", 1e6, 0.0),
-    "Mohm": ("ohm", "resistance", 1e6, 0.0),
-    "GΩ": ("ohm", "resistance", 1e9, 0.0),
-    "Gohm": ("ohm", "resistance", 1e9, 0.0),
+    "μΩ": ("ohm", "resistance", Decimal("1e-6"), Decimal("0")),
+    "µΩ": ("ohm", "resistance", Decimal("1e-6"), Decimal("0")),
+    "uΩ": ("ohm", "resistance", Decimal("1e-6"), Decimal("0")),
+    "μω": ("ohm", "resistance", Decimal("1e-6"), Decimal("0")),
+    "µω": ("ohm", "resistance", Decimal("1e-6"), Decimal("0")),
+    "uω": ("ohm", "resistance", Decimal("1e-6"), Decimal("0")),
+    "uohm": ("ohm", "resistance", Decimal("1e-6"), Decimal("0")),
+    "mΩ": ("ohm", "resistance", Decimal("1e-3"), Decimal("0")),
+    "mω": ("ohm", "resistance", Decimal("1e-3"), Decimal("0")),
+    "mohm": ("ohm", "resistance", Decimal("1e-3"), Decimal("0")),
+    "Ω": ("ohm", "resistance", Decimal("1"), Decimal("0")),
+    "ω": ("ohm", "resistance", Decimal("1"), Decimal("0")),
+    "ohm": ("ohm", "resistance", Decimal("1"), Decimal("0")),
+    "ohms": ("ohm", "resistance", Decimal("1"), Decimal("0")),
+    "R": ("ohm", "resistance", Decimal("1"), Decimal("0")),
+    "k": ("ohm", "resistance", Decimal("1e3"), Decimal("0")),
+    "kΩ": ("ohm", "resistance", Decimal("1e3"), Decimal("0")),
+    "kω": ("ohm", "resistance", Decimal("1e3"), Decimal("0")),
+    "kohm": ("ohm", "resistance", Decimal("1e3"), Decimal("0")),
+    "KΩ": ("ohm", "resistance", Decimal("1e3"), Decimal("0")),
+    "Kω": ("ohm", "resistance", Decimal("1e3"), Decimal("0")),
+    "Kohm": ("ohm", "resistance", Decimal("1e3"), Decimal("0")),
+    "M": ("ohm", "resistance", Decimal("1e6"), Decimal("0")),
+    "MΩ": ("ohm", "resistance", Decimal("1e6"), Decimal("0")),
+    "Mω": ("ohm", "resistance", Decimal("1e6"), Decimal("0")),
+    "Mohm": ("ohm", "resistance", Decimal("1e6"), Decimal("0")),
+    "GΩ": ("ohm", "resistance", Decimal("1e9"), Decimal("0")),
+    "Gω": ("ohm", "resistance", Decimal("1e9"), Decimal("0")),
+    "Gohm": ("ohm", "resistance", Decimal("1e9"), Decimal("0")),
     # Capacitance -> F
-    "pF": ("F", "capacitance", 1e-12, 0.0),
-    "nF": ("F", "capacitance", 1e-9, 0.0),
-    "µF": ("F", "capacitance", 1e-6, 0.0),
-    "μF": ("F", "capacitance", 1e-6, 0.0),
-    "uF": ("F", "capacitance", 1e-6, 0.0),
-    "mF": ("F", "capacitance", 1e-3, 0.0),
-    "F": ("F", "capacitance", 1.0, 0.0),
+    "pF": ("F", "capacitance", Decimal("1e-12"), Decimal("0")),
+    "nF": ("F", "capacitance", Decimal("1e-9"), Decimal("0")),
+    "µF": ("F", "capacitance", Decimal("1e-6"), Decimal("0")),
+    "μF": ("F", "capacitance", Decimal("1e-6"), Decimal("0")),
+    "uF": ("F", "capacitance", Decimal("1e-6"), Decimal("0")),
+    "mF": ("F", "capacitance", Decimal("1e-3"), Decimal("0")),
+    "F": ("F", "capacitance", Decimal("1"), Decimal("0")),
     # Inductance -> H
-    "pH": ("H", "inductance", 1e-12, 0.0),
-    "nH": ("H", "inductance", 1e-9, 0.0),
-    "µH": ("H", "inductance", 1e-6, 0.0),
-    "μH": ("H", "inductance", 1e-6, 0.0),
-    "uH": ("H", "inductance", 1e-6, 0.0),
-    "mH": ("H", "inductance", 1e-3, 0.0),
-    "H": ("H", "inductance", 1.0, 0.0),
+    "pH": ("H", "inductance", Decimal("1e-12"), Decimal("0")),
+    "nH": ("H", "inductance", Decimal("1e-9"), Decimal("0")),
+    "µH": ("H", "inductance", Decimal("1e-6"), Decimal("0")),
+    "μH": ("H", "inductance", Decimal("1e-6"), Decimal("0")),
+    "uH": ("H", "inductance", Decimal("1e-6"), Decimal("0")),
+    "mH": ("H", "inductance", Decimal("1e-3"), Decimal("0")),
+    "H": ("H", "inductance", Decimal("1"), Decimal("0")),
     # Voltage -> V
-    "nV": ("V", "voltage", 1e-9, 0.0),
-    "µV": ("V", "voltage", 1e-6, 0.0),
-    "μV": ("V", "voltage", 1e-6, 0.0),
-    "uV": ("V", "voltage", 1e-6, 0.0),
-    "mV": ("V", "voltage", 1e-3, 0.0),
-    "V": ("V", "voltage", 1.0, 0.0),
-    "kV": ("V", "voltage", 1e3, 0.0),
+    "nV": ("V", "voltage", Decimal("1e-9"), Decimal("0")),
+    "µV": ("V", "voltage", Decimal("1e-6"), Decimal("0")),
+    "μV": ("V", "voltage", Decimal("1e-6"), Decimal("0")),
+    "uV": ("V", "voltage", Decimal("1e-6"), Decimal("0")),
+    "mV": ("V", "voltage", Decimal("1e-3"), Decimal("0")),
+    "V": ("V", "voltage", Decimal("1"), Decimal("0")),
+    "kV": ("V", "voltage", Decimal("1e3"), Decimal("0")),
+    "MV": ("V", "voltage", Decimal("1e6"), Decimal("0")),
     # Current -> A
-    "nA": ("A", "current", 1e-9, 0.0),
-    "µA": ("A", "current", 1e-6, 0.0),
-    "μA": ("A", "current", 1e-6, 0.0),
-    "uA": ("A", "current", 1e-6, 0.0),
-    "mA": ("A", "current", 1e-3, 0.0),
-    "A": ("A", "current", 1.0, 0.0),
+    "nA": ("A", "current", Decimal("1e-9"), Decimal("0")),
+    "µA": ("A", "current", Decimal("1e-6"), Decimal("0")),
+    "μA": ("A", "current", Decimal("1e-6"), Decimal("0")),
+    "uA": ("A", "current", Decimal("1e-6"), Decimal("0")),
+    "mA": ("A", "current", Decimal("1e-3"), Decimal("0")),
+    "A": ("A", "current", Decimal("1"), Decimal("0")),
+    "MA": ("A", "current", Decimal("1e6"), Decimal("0")),
     # Power -> W
-    "µW": ("W", "power", 1e-6, 0.0),
-    "μW": ("W", "power", 1e-6, 0.0),
-    "uW": ("W", "power", 1e-6, 0.0),
-    "mW": ("W", "power", 1e-3, 0.0),
-    "W": ("W", "power", 1.0, 0.0),
-    "kW": ("W", "power", 1e3, 0.0),
+    "µW": ("W", "power", Decimal("1e-6"), Decimal("0")),
+    "μW": ("W", "power", Decimal("1e-6"), Decimal("0")),
+    "uW": ("W", "power", Decimal("1e-6"), Decimal("0")),
+    "mW": ("W", "power", Decimal("1e-3"), Decimal("0")),
+    "W": ("W", "power", Decimal("1"), Decimal("0")),
+    "kW": ("W", "power", Decimal("1e3"), Decimal("0")),
+    "MW": ("W", "power", Decimal("1e6"), Decimal("0")),
     # Frequency -> Hz
-    "Hz": ("Hz", "frequency", 1.0, 0.0),
-    "kHz": ("Hz", "frequency", 1e3, 0.0),
-    "MHz": ("Hz", "frequency", 1e6, 0.0),
-    "GHz": ("Hz", "frequency", 1e9, 0.0),
+    "mHz": ("Hz", "frequency", Decimal("1e-3"), Decimal("0")),
+    "Hz": ("Hz", "frequency", Decimal("1"), Decimal("0")),
+    "kHz": ("Hz", "frequency", Decimal("1e3"), Decimal("0")),
+    "MHz": ("Hz", "frequency", Decimal("1e6"), Decimal("0")),
+    "GHz": ("Hz", "frequency", Decimal("1e9"), Decimal("0")),
     # Data rate -> bps
-    "bps": ("bps", "data_rate", 1.0, 0.0),
-    "kbps": ("bps", "data_rate", 1e3, 0.0),
-    "Mbps": ("bps", "data_rate", 1e6, 0.0),
-    "Gbps": ("bps", "data_rate", 1e9, 0.0),
+    "bps": ("bps", "data_rate", Decimal("1"), Decimal("0")),
+    "kbps": ("bps", "data_rate", Decimal("1e3"), Decimal("0")),
+    "Mbps": ("bps", "data_rate", Decimal("1e6"), Decimal("0")),
+    "Gbps": ("bps", "data_rate", Decimal("1e9"), Decimal("0")),
     # Length -> m
-    "nm": ("m", "length", 1e-9, 0.0),
-    "µm": ("m", "length", 1e-6, 0.0),
-    "μm": ("m", "length", 1e-6, 0.0),
-    "um": ("m", "length", 1e-6, 0.0),
-    "mm": ("m", "length", 1e-3, 0.0),
-    "cm": ("m", "length", 1e-2, 0.0),
-    "m": ("m", "length", 1.0, 0.0),
-    "mil": ("m", "length", 2.54e-5, 0.0),
-    "mils": ("m", "length", 2.54e-5, 0.0),
-    "in": ("m", "length", 0.0254, 0.0),
-    "inch": ("m", "length", 0.0254, 0.0),
+    "nm": ("m", "length", Decimal("1e-9"), Decimal("0")),
+    "µm": ("m", "length", Decimal("1e-6"), Decimal("0")),
+    "μm": ("m", "length", Decimal("1e-6"), Decimal("0")),
+    "um": ("m", "length", Decimal("1e-6"), Decimal("0")),
+    "mm": ("m", "length", Decimal("1e-3"), Decimal("0")),
+    "cm": ("m", "length", Decimal("1e-2"), Decimal("0")),
+    "m": ("m", "length", Decimal("1"), Decimal("0")),
+    "mil": ("m", "length", Decimal("2.54e-5"), Decimal("0")),
+    "mils": ("m", "length", Decimal("2.54e-5"), Decimal("0")),
+    "in": ("m", "length", Decimal("0.0254"), Decimal("0")),
+    "inch": ("m", "length", Decimal("0.0254"), Decimal("0")),
     # Temperature -> C
-    "°C": ("C", "temperature", 1.0, 0.0),
-    "C": ("C", "temperature", 1.0, 0.0),
-    "K": ("C", "temperature", 1.0, -273.15),
+    "°C": ("C", "temperature", Decimal("1"), Decimal("0")),
+    "C": ("C", "temperature", Decimal("1"), Decimal("0")),
+    "K": ("C", "temperature", Decimal("1"), Decimal("-273.15")),
     # Thermal resistance -> C_per_W
-    "°C/W": ("C_per_W", "thermal_resistance", 1.0, 0.0),
-    "C/W": ("C_per_W", "thermal_resistance", 1.0, 0.0),
-    "K/W": ("C_per_W", "thermal_resistance", 1.0, 0.0),
+    "°C/W": ("C_per_W", "thermal_resistance", Decimal("1"), Decimal("0")),
+    "C/W": ("C_per_W", "thermal_resistance", Decimal("1"), Decimal("0")),
+    "K/W": ("C_per_W", "thermal_resistance", Decimal("1"), Decimal("0")),
     # TCR -> ppm_per_C
-    "ppm/°C": ("ppm_per_C", "tcr", 1.0, 0.0),
-    "ppm/C": ("ppm_per_C", "tcr", 1.0, 0.0),
-    "ppm/K": ("ppm_per_C", "tcr", 1.0, 0.0),
+    "ppm/°C": ("ppm_per_C", "tcr", Decimal("1"), Decimal("0")),
+    "ppm/C": ("ppm_per_C", "tcr", Decimal("1"), Decimal("0")),
+    "ppm/K": ("ppm_per_C", "tcr", Decimal("1"), Decimal("0")),
     # Ratio / RF
-    "%": ("pct", "ratio", 1.0, 0.0),
-    "ppm": ("ppm", "ratio", 1.0, 0.0),
-    "dB": ("dB", "ratio_db", 1.0, 0.0),
-    "dBm": ("dBm", "power_dbm", 1.0, 0.0),
+    "%": ("pct", "ratio", Decimal("1"), Decimal("0")),
+    "ppm": ("ppm", "ratio", Decimal("1"), Decimal("0")),
+    "dB": ("dB", "ratio_db", Decimal("1"), Decimal("0")),
+    "dBm": ("dBm", "power_dbm", Decimal("1"), Decimal("0")),
     # Time -> s
-    "ps": ("s", "time", 1e-12, 0.0),
-    "ns": ("s", "time", 1e-9, 0.0),
-    "µs": ("s", "time", 1e-6, 0.0),
-    "μs": ("s", "time", 1e-6, 0.0),
-    "us": ("s", "time", 1e-6, 0.0),
-    "ms": ("s", "time", 1e-3, 0.0),
-    "s": ("s", "time", 1.0, 0.0),
+    "ps": ("s", "time", Decimal("1e-12"), Decimal("0")),
+    "ns": ("s", "time", Decimal("1e-9"), Decimal("0")),
+    "µs": ("s", "time", Decimal("1e-6"), Decimal("0")),
+    "μs": ("s", "time", Decimal("1e-6"), Decimal("0")),
+    "us": ("s", "time", Decimal("1e-6"), Decimal("0")),
+    "ms": ("s", "time", Decimal("1e-3"), Decimal("0")),
+    "s": ("s", "time", Decimal("1"), Decimal("0")),
     # Charge -> C (prefixed forms to disambiguate from Celsius 'C')
-    "pC": ("C", "charge", 1e-12, 0.0),
-    "nC": ("C", "charge", 1e-9, 0.0),
-    "µC": ("C", "charge", 1e-6, 0.0),
-    "μC": ("C", "charge", 1e-6, 0.0),
-    "uC": ("C", "charge", 1e-6, 0.0),
-    "mC": ("C", "charge", 1e-3, 0.0),
+    "pC": ("C", "charge", Decimal("1e-12"), Decimal("0")),
+    "nC": ("C", "charge", Decimal("1e-9"), Decimal("0")),
+    "µC": ("C", "charge", Decimal("1e-6"), Decimal("0")),
+    "μC": ("C", "charge", Decimal("1e-6"), Decimal("0")),
+    "uC": ("C", "charge", Decimal("1e-6"), Decimal("0")),
+    "mC": ("C", "charge", Decimal("1e-3"), Decimal("0")),
 }
 
 # Lowercase fallback for units whose prefix does not collide in case-sensitive form.
-_CASE_INSENSITIVE_UNITS: dict[str, tuple[str, str, float, float]] = {
-    "hz": ("Hz", "frequency", 1.0, 0.0),
-    "khz": ("Hz", "frequency", 1e3, 0.0),
-    "mhz": ("Hz", "frequency", 1e6, 0.0),
-    "ghz": ("Hz", "frequency", 1e9, 0.0),
-    "db": ("dB", "ratio_db", 1.0, 0.0),
-    "dbm": ("dBm", "power_dbm", 1.0, 0.0),
-    "bps": ("bps", "data_rate", 1.0, 0.0),
-    "kbps": ("bps", "data_rate", 1e3, 0.0),
-    "mbps": ("bps", "data_rate", 1e6, 0.0),
-    "gbps": ("bps", "data_rate", 1e9, 0.0),
-    "pf": ("F", "capacitance", 1e-12, 0.0),
-    "nf": ("F", "capacitance", 1e-9, 0.0),
-    "uf": ("F", "capacitance", 1e-6, 0.0),
-    "ph": ("H", "inductance", 1e-12, 0.0),
-    "nh": ("H", "inductance", 1e-9, 0.0),
-    "uh": ("H", "inductance", 1e-6, 0.0),
-    "ns": ("s", "time", 1e-9, 0.0),
-    "us": ("s", "time", 1e-6, 0.0),
-    "ms": ("s", "time", 1e-3, 0.0),
-    "ps": ("s", "time", 1e-12, 0.0),
-    "pc": ("C", "charge", 1e-12, 0.0),
-    "nc": ("C", "charge", 1e-9, 0.0),
-    "uc": ("C", "charge", 1e-6, 0.0),
-    "degc": ("C", "temperature", 1.0, 0.0),
-    "degc/w": ("C_per_W", "thermal_resistance", 1.0, 0.0),
-    "ppm/degc": ("ppm_per_C", "tcr", 1.0, 0.0),
+# Intentionally excludes 'm'/'M' prefixed ambiguous units (e.g. mhz/mohm) so m=milli and M=mega.
+_CASE_INSENSITIVE_UNITS: dict[str, tuple[str, str, Decimal, Decimal]] = {
+    "hz": ("Hz", "frequency", Decimal("1"), Decimal("0")),
+    "khz": ("Hz", "frequency", Decimal("1e3"), Decimal("0")),
+    "ghz": ("Hz", "frequency", Decimal("1e9"), Decimal("0")),
+    "db": ("dB", "ratio_db", Decimal("1"), Decimal("0")),
+    "dbm": ("dBm", "power_dbm", Decimal("1"), Decimal("0")),
+    "bps": ("bps", "data_rate", Decimal("1"), Decimal("0")),
+    "kbps": ("bps", "data_rate", Decimal("1e3"), Decimal("0")),
+    "gbps": ("bps", "data_rate", Decimal("1e9"), Decimal("0")),
+    "pf": ("F", "capacitance", Decimal("1e-12"), Decimal("0")),
+    "nf": ("F", "capacitance", Decimal("1e-9"), Decimal("0")),
+    "uf": ("F", "capacitance", Decimal("1e-6"), Decimal("0")),
+    "ph": ("H", "inductance", Decimal("1e-12"), Decimal("0")),
+    "nh": ("H", "inductance", Decimal("1e-9"), Decimal("0")),
+    "uh": ("H", "inductance", Decimal("1e-6"), Decimal("0")),
+    "ns": ("s", "time", Decimal("1e-9"), Decimal("0")),
+    "us": ("s", "time", Decimal("1e-6"), Decimal("0")),
+    "ms": ("s", "time", Decimal("1e-3"), Decimal("0")),
+    "ps": ("s", "time", Decimal("1e-12"), Decimal("0")),
+    "pc": ("C", "charge", Decimal("1e-12"), Decimal("0")),
+    "nc": ("C", "charge", Decimal("1e-9"), Decimal("0")),
+    "uc": ("C", "charge", Decimal("1e-6"), Decimal("0")),
+    "degc": ("C", "temperature", Decimal("1"), Decimal("0")),
+    "degc/w": ("C_per_W", "thermal_resistance", Decimal("1"), Decimal("0")),
+    "ppm/degc": ("ppm_per_C", "tcr", Decimal("1"), Decimal("0")),
 }
+
+_CONDITION_SUFFIX_DIMENSIONS: tuple[tuple[str, str], ...] = (
+    ("_ohm", "resistance"),
+    ("_hz", "frequency"),
+    ("_v", "voltage"),
+    ("_a", "current"),
+    ("_c", "temperature"),
+    ("_f", "capacitance"),
+    ("_h", "inductance"),
+    ("_w", "power"),
+    ("_m", "length"),
+    ("_s", "time"),
+)
 
 _NUMBER_RE = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _QUANTITY_RE = re.compile(rf"^\s*(?P<num>{_NUMBER_RE})\s*(?P<unit>[^\s\d]+)?\s*$")
-_RKM_RESISTANCE_RE = re.compile(r"^\s*(?P<lead>\d+)(?P<sep>[RkKmM])(?P<frac>\d+)\s*$")
+_RKM_RESISTANCE_RE = re.compile(r"^\s*(?P<lead>\d+)(?P<sep>[rRkKmM])(?P<frac>\d+)\s*$")
 
 _RANGE_SEP_RE = re.compile(
-    r"\s*(?:~|\.\.|\bto\b|[\u2013\u2014]|(?<=[0-9°a-zA-ZΩω%])\s+-\s+|(?<=[0-9°a-zA-ZΩω%])-(?=[+-]?\d))\s*",
+    r"\s*(?:~|\.\.|\bto\b|[\u2013\u2014]|(?<=[0-9°a-zA-ZΩω%])\s+-\s+"
+    r"|(?<=[0-9°a-zA-ZΩω%])(?<!\d[eE])-(?=[+-]?\d))\s*",
     re.IGNORECASE,
 )
 
@@ -211,7 +239,7 @@ def normalize_unit_text(text: str) -> str:
     return " ".join(cleaned.strip().split())
 
 
-def _lookup_unit(raw_unit: str) -> tuple[str, str, float, float]:
+def _lookup_unit(raw_unit: str) -> tuple[str, str, Decimal, Decimal]:
     unit = raw_unit.strip()
     if unit in _UNIT_MAP:
         return _UNIT_MAP[unit]
@@ -221,39 +249,90 @@ def _lookup_unit(raw_unit: str) -> tuple[str, str, float, float]:
     raise UnitParseError(f"Unknown or unsupported SI unit: {raw_unit!r}")
 
 
-def parse_quantity(text: str, *, default_unit: str | None = None) -> ParsedQuantity:
-    """Parse an EE quantity string (e.g., ``'10 µF'``, ``'4.7 mΩ'``, ``'4R7'``) to SI."""
+def _decimal_to_canonical_float(value: Decimal, raw_text: str) -> float:
+    if not value.is_finite():
+        raise UnitParseError(f"Non-finite converted quantity: {raw_text!r}")
+    if value == 0:
+        return 0.0
+    try:
+        fval = float(value.normalize())
+    except (InvalidOperation, Overflow, ValueError) as exc:
+        raise UnitParseError(f"Non-finite converted quantity: {raw_text!r}") from exc
+    if not math.isfinite(fval):
+        raise UnitParseError(f"Non-finite converted quantity: {raw_text!r}")
+    return 0.0 if fval == 0.0 else fval
+
+
+def _parse_quantity_decimal(
+    text: str,
+    *,
+    default_unit: str | None = None,
+) -> tuple[Decimal, str, str]:
     normalized = normalize_unit_text(text)
     if not normalized:
         raise UnitParseError("Empty quantity string")
 
-    # Handle compact RKM resistor notation (e.g., 4R7 -> 4.7 ohm, 10k2 -> 10.2 kohm)
+    # Handle compact RKM resistor notation (e.g., 4R7 -> 4.7 ohm, 4m7 -> 0.0047 ohm,
+    # 10k2 -> 10.2 kohm, 4M7 -> 4.7 Mohm). Case-sensitive: m = milli, M = mega.
     rkm = _RKM_RESISTANCE_RE.match(normalized)
     if rkm:
         lead = rkm.group("lead")
         sep = rkm.group("sep")
         frac = rkm.group("frac")
-        raw_num = float(f"{lead}.{frac}")
-        scale = 1.0 if sep == "R" else (1e3 if sep in ("k", "K") else 1e6)
-        return ParsedQuantity(value=raw_num * scale, unit="ohm", dimension="resistance")
+        try:
+            raw_num = Decimal(f"{lead}.{frac}")
+        except InvalidOperation as exc:
+            raise UnitParseError(f"Cannot parse quantity: {text!r}") from exc
+        if sep in ("r", "R"):
+            scale = Decimal("1")
+        elif sep == "m":
+            scale = Decimal("1e-3")
+        elif sep in ("k", "K"):
+            scale = Decimal("1e3")
+        else:
+            scale = Decimal("1e6")
+        return raw_num * scale, "ohm", "resistance"
 
     match = _QUANTITY_RE.match(normalized)
     if not match:
         raise UnitParseError(f"Cannot parse quantity: {text!r}")
 
-    raw_val = float(match.group("num"))
-    if not math.isfinite(raw_val):
+    try:
+        raw_val = Decimal(match.group("num"))
+    except InvalidOperation as exc:
+        raise UnitParseError(f"Cannot parse quantity: {text!r}") from exc
+    if not raw_val.is_finite():
         raise UnitParseError(f"Non-finite quantity value: {text!r}")
 
     raw_unit = match.group("unit") or default_unit
     if raw_unit is None:
-        return ParsedQuantity(value=raw_val, unit="", dimension="dimensionless")
+        return (Decimal("0") if raw_val == 0 else raw_val), "", "dimensionless"
 
     canonical_unit, dimension, scale, offset = _lookup_unit(raw_unit)
-    si_val = raw_val * scale + offset
-    if not math.isfinite(si_val):
+    try:
+        si_val = raw_val * scale + offset
+    except (InvalidOperation, Overflow) as exc:
+        raise UnitParseError(f"Non-finite converted quantity: {text!r}") from exc
+    if not si_val.is_finite():
         raise UnitParseError(f"Non-finite converted quantity: {text!r}")
-    return ParsedQuantity(value=si_val, unit=canonical_unit, dimension=dimension)
+    return (Decimal("0") if si_val == 0 else si_val), canonical_unit, dimension
+
+
+def parse_quantity(text: str, *, default_unit: str | None = None) -> ParsedQuantity:
+    """Parse an EE quantity string (e.g., ``'10 µF'``, ``'4.7 mΩ'``, ``'4R7'``) to SI."""
+    si_dec, canonical_unit, dimension = _parse_quantity_decimal(text, default_unit=default_unit)
+    return ParsedQuantity(
+        value=_decimal_to_canonical_float(si_dec, text),
+        unit=canonical_unit,
+        dimension=dimension,
+    )
+
+
+def _extract_raw_unit(text: str) -> str | None:
+    match = _QUANTITY_RE.match(text)
+    if match and match.group("unit"):
+        return match.group("unit")
+    return None
 
 
 def parse_range(text: str) -> ParsedRange:
@@ -267,44 +346,53 @@ def parse_range(text: str) -> ParsedRange:
         raise UnitParseError(f"Cannot parse range (expected two bounds): {text!r}")
 
     left_raw, right_raw = parts
-    # Parse right side first so its unit can propagate to a unitless left side.
-    right = parse_quantity(right_raw)
-    if not right.unit:
-        left = parse_quantity(left_raw)
-        if left.unit:
-            right = ParsedQuantity(
-                value=right.value,
-                unit=left.unit,
-                dimension=left.dimension,
-            )
-    else:
-        left_match = _QUANTITY_RE.match(left_raw)
-        if left_match and not left_match.group("unit"):
-            # Extract original right unit so e.g. "-40 to 125 K" or "1.8 to 3.3 mV" works.
-            right_match = _QUANTITY_RE.match(right_raw)
-            right_orig_unit = right_match.group("unit") if right_match else right.unit
-            left = parse_quantity(left_raw, default_unit=right_orig_unit)
-        else:
-            left = parse_quantity(left_raw)
+    # Parse right side first so its full unit (including SI prefix) can propagate left.
+    right_dec, right_unit, right_dim = _parse_quantity_decimal(right_raw)
+    left_unit_raw = _extract_raw_unit(left_raw)
+    right_unit_raw = _extract_raw_unit(right_raw)
 
-    if left.dimension != right.dimension:
-        raise UnitParseError(
-            f"Mismatched range dimensions: {left.dimension!r} vs {right.dimension!r} in {text!r}"
+    if not right_unit:
+        left_dec, left_unit, left_dim = _parse_quantity_decimal(left_raw)
+        if left_unit:
+            # Propagate the original left unit (including SI prefix, e.g. 'mV', not bare 'V').
+            right_dec, right_unit, right_dim = _parse_quantity_decimal(
+                right_raw,
+                default_unit=left_unit_raw or left_unit,
+            )
+    elif left_unit_raw is None and _QUANTITY_RE.match(left_raw):
+        # Propagate the original right unit (including SI prefix, e.g. 'mV', not bare 'V').
+        left_dec, left_unit, left_dim = _parse_quantity_decimal(
+            left_raw,
+            default_unit=right_unit_raw or right_unit,
         )
-    if left.value >= right.value:
+    else:
+        left_dec, left_unit, left_dim = _parse_quantity_decimal(left_raw)
+
+    if left_dim != right_dim:
         raise UnitParseError(
-            f"Range minimum ({left.value}) must be less than maximum ({right.value}) in {text!r}"
+            f"Mismatched range dimensions: {left_dim!r} vs {right_dim!r} in {text!r}"
+        )
+    if left_dec >= right_dec:
+        raise UnitParseError(
+            f"Range minimum ({left_dec}) must be less than maximum ({right_dec}) in {text!r}"
         )
     return ParsedRange(
-        min_value=left.value,
-        max_value=right.value,
-        unit=right.unit,
-        dimension=right.dimension,
+        min_value=_decimal_to_canonical_float(left_dec, text),
+        max_value=_decimal_to_canonical_float(right_dec, text),
+        unit=right_unit,
+        dimension=right_dim,
     )
 
 
+def _expected_condition_dimension(norm_key: str) -> str | None:
+    for suffix, dim in _CONDITION_SUFFIX_DIMENSIONS:
+        if norm_key.endswith(suffix):
+            return dim
+    return None
+
+
 def normalize_conditions(conditions: dict[str, Any] | None) -> dict[str, Any]:
-    """Normalize a condition mapping to sorted keys with SI-normalized scalar values."""
+    """Normalize a condition mapping to sorted keys with exact SI-normalized scalar values."""
     if not conditions:
         return {}
     out: dict[str, Any] = {}
@@ -313,18 +401,24 @@ def normalize_conditions(conditions: dict[str, Any] | None) -> dict[str, Any]:
         val = conditions[key]
         if isinstance(val, str):
             try:
-                pq = parse_quantity(val)
+                si_dec, _unit, dim = _parse_quantity_decimal(val)
             except UnitParseError:
                 out[norm_key] = val.strip()
             else:
-                out[norm_key] = pq.value
+                expected_dim = _expected_condition_dimension(norm_key)
+                if expected_dim is not None and dim != "dimensionless" and dim != expected_dim:
+                    raise UnitParseError(
+                        f"Condition {norm_key!r} expects dimension {expected_dim!r}, "
+                        f"got {dim!r} from {val!r}"
+                    )
+                out[norm_key] = _decimal_to_canonical_float(si_dec, val)
         elif isinstance(val, bool):
             out[norm_key] = val
         elif isinstance(val, (int, float)):
             fval = float(val)
             if not math.isfinite(fval):
                 raise UnitParseError(f"Non-finite condition value for {norm_key!r}: {val!r}")
-            out[norm_key] = fval
+            out[norm_key] = 0.0 if fval == 0.0 else fval
         else:
             out[norm_key] = val
     return out
@@ -373,8 +467,8 @@ _MANUFACTURER_ALIASES: dict[str, str] = {
     "samsung electro mechanics": "samsung_electro_mechanics",
     "bosch": "bosch_sensortec",
     "bosch sensortec": "bosch_sensortec",
-    "mps": "monolithic_power_systems",
-    "monolithic power systems": "monolithic_power_systems",
+    "mps": "mps",
+    "monolithic power systems": "mps",
     "onsemi": "onsemi",
     "on semiconductor": "onsemi",
     "diodes": "diodes_inc",
@@ -398,10 +492,14 @@ _MANUFACTURER_ALIASES: dict[str, str] = {
     "qorvo": "qorvo",
 }
 
-_CORP_SUFFIX_RE = re.compile(
+_LEGAL_SUFFIX_RE = re.compile(
     r"\b(?:inc|incorporated|corp|corporation|co|company|ltd|limited|llc|gmbh|ag|sa|nv|plc|"
-    r"electronics|electric|semiconductor|semiconductors|technologies|technology|"
-    r"systems|america|americas|usa|group|holdings)\b\.?",
+    r"america|americas|usa|group|holdings)\b\.?",
+    re.IGNORECASE,
+)
+
+_DESCRIPTOR_SUFFIX_RE = re.compile(
+    r"\b(?:electronics|electric|semiconductor|semiconductors|technologies|technology|systems)\b\.?",
     re.IGNORECASE,
 )
 
@@ -415,12 +513,16 @@ def canonicalize_manufacturer(name: str) -> str:
     if cleaned in _MANUFACTURER_ALIASES:
         return _MANUFACTURER_ALIASES[cleaned]
 
-    stripped = " ".join(_CORP_SUFFIX_RE.sub("", cleaned).split())
-    if stripped in _MANUFACTURER_ALIASES:
-        return _MANUFACTURER_ALIASES[stripped]
+    legal_stripped = " ".join(_LEGAL_SUFFIX_RE.sub("", cleaned).split())
+    if legal_stripped in _MANUFACTURER_ALIASES:
+        return _MANUFACTURER_ALIASES[legal_stripped]
 
-    # Fallback: check full stripped slug or keep sanitized snake_case of original (sans corp).
-    target = stripped or cleaned
+    desc_stripped = " ".join(_DESCRIPTOR_SUFFIX_RE.sub("", legal_stripped).split())
+    if desc_stripped in _MANUFACTURER_ALIASES:
+        return _MANUFACTURER_ALIASES[desc_stripped]
+
+    # Fallback: keep sanitized snake_case of stripped name.
+    target = desc_stripped or legal_stripped or cleaned
     slug = re.sub(r"[^a-z0-9]+", "_", target).strip("_")
     return slug or "unknown"
 

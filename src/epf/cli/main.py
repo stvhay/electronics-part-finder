@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import platform
+import sqlite3
+import sys
 import time
 from typing import Annotated
 
@@ -15,7 +17,6 @@ from epf.core.config import ConfigError, load_config, resolve_config_path, write
 from epf.core.db import (
     Database,
     resolve_epf_home,
-    resolve_global_db_path,
     resolve_project_db_path,
 )
 from epf.core.models import EnvelopeMeta, ExitCode
@@ -33,6 +34,23 @@ config_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(config_app, name="config")
+
+
+def _resolve_json_output(*, json_flag: bool, fmt: str | None, started: float, title: str) -> bool:
+    try:
+        return should_emit_json(json_flag=json_flag, fmt=fmt)
+    except ValueError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        emit_envelope(
+            {"error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_flag or not sys.stdout.isatty(),
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        raise AssertionError("unreachable") from None
 
 
 def _version_callback(value: bool) -> None:
@@ -73,15 +91,77 @@ def config_init(
 ) -> None:
     """Initialize default user config and global KB database schema."""
     started = time.perf_counter()
-    json_out = should_emit_json(json_flag=json_flag, fmt=fmt)
+    json_out = _resolve_json_output(
+        json_flag=json_flag, fmt=fmt, started=started, title="epf config init"
+    )
     cfg_path = resolve_config_path()
     existed = cfg_path.exists()
-    written_path = write_default_config(cfg_path, force=force)
 
-    db_path = resolve_global_db_path()
-    with Database(db_path) as db:
-        applied = db.migrate()
-        schema_ver = db.schema_version()
+    if existed and not force:
+        try:
+            cfg = load_config(cfg_path)
+        except ConfigError as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            emit_envelope(
+                {
+                    "config_path": str(cfg_path),
+                    "config_valid": False,
+                    "error": str(exc),
+                },
+                ok=False,
+                warnings=[str(exc)],
+                meta=EnvelopeMeta(timing_ms=elapsed_ms),
+                json_output=json_out,
+                title="epf config init",
+                exit_code=ExitCode.CONFIG_ERROR,
+            )
+            return
+        written_path = cfg_path
+    else:
+        written_path = write_default_config(cfg_path, force=force)
+        try:
+            cfg = load_config(written_path)
+        except ConfigError as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            emit_envelope(
+                {
+                    "config_path": str(written_path),
+                    "config_valid": False,
+                    "error": str(exc),
+                },
+                ok=False,
+                warnings=[str(exc)],
+                meta=EnvelopeMeta(timing_ms=elapsed_ms),
+                json_output=json_out,
+                title="epf config init",
+                exit_code=ExitCode.CONFIG_ERROR,
+            )
+            return
+
+    epf_home = cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()
+    db_path = epf_home / "kb.sqlite"
+    try:
+        with Database(db_path) as db:
+            applied = db.migrate()
+            schema_ver = db.schema_version()
+    except sqlite3.DatabaseError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        emit_envelope(
+            {
+                "config_path": str(written_path),
+                "epf_home": str(epf_home),
+                "global_db_path": str(db_path),
+                "global_db_valid": False,
+                "error": f"Database error initializing {db_path}: {exc}",
+            },
+            ok=False,
+            warnings=[f"Database error initializing {db_path}: {exc}"],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_out,
+            title="epf config init",
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+        return
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     warnings: list[str] = []
@@ -92,7 +172,7 @@ def config_init(
         {
             "config_path": str(written_path),
             "config_created": (not existed) or force,
-            "epf_home": str(resolve_epf_home()),
+            "epf_home": str(epf_home),
             "global_db_path": str(db_path),
             "schema_version": schema_ver,
             "migrations_applied": applied,
@@ -117,7 +197,9 @@ def config_doctor(
 ) -> None:
     """Inspect local configuration, SQLite spine status, and secret-source configuration."""
     started = time.perf_counter()
-    json_out = should_emit_json(json_flag=json_flag, fmt=fmt)
+    json_out = _resolve_json_output(
+        json_flag=json_flag, fmt=fmt, started=started, title="epf config doctor"
+    )
     cfg_path = resolve_config_path()
     warnings: list[str] = []
 
@@ -145,8 +227,29 @@ def config_doctor(
     global_db_exists = global_db_path.is_file()
     global_schema_version = 0
     if global_db_exists:
-        with Database(global_db_path) as db:
-            global_schema_version = db.schema_version()
+        try:
+            with Database(global_db_path, read_only=True) as db:
+                global_schema_version = db.schema_version()
+        except sqlite3.DatabaseError as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            emit_envelope(
+                {
+                    "config_path": str(cfg_path),
+                    "config_valid": True,
+                    "epf_home": str(epf_home),
+                    "global_db_path": str(global_db_path),
+                    "global_db_exists": True,
+                    "global_db_valid": False,
+                    "error": f"Database error reading {global_db_path}: {exc}",
+                },
+                ok=False,
+                warnings=[f"Database error reading {global_db_path}: {exc}"],
+                meta=EnvelopeMeta(timing_ms=elapsed_ms),
+                json_output=json_out,
+                title="epf config doctor",
+                exit_code=ExitCode.CONFIG_ERROR,
+            )
+            return
     else:
         warnings.append("Global KB not initialized; run `epf config init`.")
 

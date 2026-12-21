@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -21,6 +22,7 @@ from epf.core.models import (
     PackagingType,
     PcbaTier,
     PriceBreak,
+    Scope,
     SourceTier,
     SpecClaim,
     VerificationStatus,
@@ -160,3 +162,202 @@ def test_claim_conflict_retention_and_resolution(
     )
     assert rejected is not None and rejected.superseded_by == c_ds.claim_id
     assert rejected.resolution_note == "Verified against Table 5 p.4"
+
+
+def test_upsert_part_conflict_returns_persisted_part_id(tmp_db: Database) -> None:
+    p1 = CanonicalPart(
+        manufacturer_norm="texas_instruments",
+        manufacturer_display="Texas Instruments",
+        mpn_norm="TPS62840YBGR",
+        mpn_display="TPS62840YBGR",
+        base_electrical_key="texas_instruments:TPS62840YBGR",
+    )
+    p2 = CanonicalPart(
+        manufacturer_norm="texas_instruments",
+        manufacturer_display="TI",
+        mpn_norm="TPS62840YBGR",
+        mpn_display="TPS62840YBGR",
+        base_electrical_key="texas_instruments:TPS62840YBGR",
+        description="Updated description",
+    )
+    assert p1.part_id != p2.part_id
+    saved1 = tmp_db.upsert_part(p1)
+    saved2 = tmp_db.upsert_part(p2)
+    assert saved2.part_id == saved1.part_id
+
+    offer = DistributorOffer(
+        provider="digikey",
+        distributor_sku="296-TPS62840YBGR-ND",
+        part_id=saved2.part_id,
+    )
+    tmp_db.upsert_offer(offer)
+    loaded = tmp_db.get_offers_for_part(saved1.part_id)
+    assert len(loaded) == 1
+
+
+def test_claim_condition_decimal_conflict_detection(
+    tmp_db: Database,
+    make_claim: Callable[..., SpecClaim],
+) -> None:
+    c1 = make_claim(
+        value_json={"value": 0.05, "unit": "ohm"},
+        conditions_json={"vgs_v": "3300 mV"},
+        source_tier=SourceTier.DISTRIBUTOR_API,
+    )
+    c2 = make_claim(
+        value_json={"value": 0.09, "unit": "ohm"},
+        conditions_json={"vgs_v": "3.3 V"},
+        source_tier=SourceTier.DATASHEET_VERIFIED,
+    )
+    tmp_db.insert_claim(c1)
+    tmp_db.insert_claim(c2)
+
+    group = tmp_db.get_claim_group(
+        c1.subject_key,
+        c1.attr_key,
+        conditions_json={"vgs_v": 3.3},
+    )
+    assert len(group.active_claims) == 2
+    assert group.has_conflict is True
+    assert all(c.has_conflict for c in group.claims)
+
+
+def test_resolve_claim_integrity_and_recompute_conflict(
+    tmp_db: Database,
+    make_claim: Callable[..., SpecClaim],
+) -> None:
+    a = make_claim(
+        value_json={"value": 1.0, "unit": "ohm"},
+        source_tier=SourceTier.DATASHEET_VERIFIED,
+    )
+    b = make_claim(
+        value_json={"value": 2.0, "unit": "ohm"},
+        source_tier=SourceTier.DISTRIBUTOR_API,
+    )
+    c = make_claim(
+        value_json={"value": 1.0, "unit": "ohm"},
+        source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+    )
+    other_group = make_claim(
+        attr_key="other_attr",
+        value_json={"value": 5.0, "unit": "ohm"},
+        source_tier=SourceTier.DISTRIBUTOR_API,
+    )
+    for item in (a, b, c, other_group):
+        tmp_db.insert_claim(item)
+
+    with pytest.raises(ValueError, match="not found"):
+        tmp_db.resolve_claim("missing-claim")
+    with pytest.raises(ValueError, match="Cannot reject accepted"):
+        tmp_db.resolve_claim(a.claim_id, reject_ids=[a.claim_id])
+    with pytest.raises(ValueError, match="not found"):
+        tmp_db.resolve_claim(a.claim_id, reject_ids=["missing-reject"])
+    with pytest.raises(ValueError, match="same claim group"):
+        tmp_db.resolve_claim(a.claim_id, reject_ids=[other_group.claim_id])
+
+    # Partial resolution rejecting only B leaves identical A and C active -> conflict clears.
+    resolved = tmp_db.resolve_claim(a.claim_id, reject_ids=[b.claim_id], note="drop bad B")
+    assert resolved.has_conflict is False
+    assert all(cl.has_conflict is False for cl in resolved.active_claims)
+    assert len(resolved.active_claims) == 2
+
+    # Accepting superseded B or rejecting superseded B must fail (prevents A->B->A cycles).
+    with pytest.raises(ValueError, match="superseded"):
+        tmp_db.resolve_claim(b.claim_id, reject_ids=[a.claim_id])
+    with pytest.raises(ValueError, match="superseded"):
+        tmp_db.resolve_claim(a.claim_id, reject_ids=[b.claim_id])
+
+
+def test_insert_claim_concurrent_begin_immediate(
+    tmp_path: Path,
+    make_claim: Callable[..., SpecClaim],
+) -> None:
+    db_path = tmp_path / "concurrent.sqlite"
+    with Database(db_path) as init_db:
+        init_db.migrate()
+
+    c1 = make_claim(
+        value_json={"value": 10.0, "unit": "ohm"},
+        source_tier=SourceTier.DISTRIBUTOR_API,
+    )
+    c2 = make_claim(
+        value_json={"value": 25.0, "unit": "ohm"},
+        source_tier=SourceTier.DATASHEET_VERIFIED,
+    )
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def writer(claim: SpecClaim) -> None:
+        try:
+            with Database(db_path) as db:
+                barrier.wait(timeout=5.0)
+                db.insert_claim(claim)
+        except BaseException as exc:  # pragma: no cover - asserted empty below
+            errors.append(exc)
+
+    t1 = threading.Thread(target=writer, args=(c1,))
+    t2 = threading.Thread(target=writer, args=(c2,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert errors == []
+    with Database(db_path) as db:
+        group = db.get_claim_group(
+            c1.subject_key,
+            c1.attr_key,
+            conditions_json=c1.conditions_json,
+        )
+        assert len(group.active_claims) == 2
+        assert group.has_conflict is True
+        assert all(c.has_conflict for c in group.claims)
+
+
+def test_claim_scope_isolation(
+    tmp_db: Database,
+    make_claim: Callable[..., SpecClaim],
+) -> None:
+    g_claim = make_claim(
+        scope=Scope.GLOBAL,
+        value_json={"value": 10.0, "unit": "ohm"},
+        source_tier=SourceTier.DISTRIBUTOR_API,
+    )
+    p_claim = make_claim(
+        scope=Scope.PROJECT,
+        value_json={"value": 50.0, "unit": "ohm"},
+        source_tier=SourceTier.DATASHEET_VERIFIED,
+    )
+    tmp_db.insert_claim(g_claim)
+    tmp_db.insert_claim(p_claim)
+
+    g_group = tmp_db.get_claim_group(
+        g_claim.subject_key,
+        g_claim.attr_key,
+        scope=Scope.GLOBAL,
+        conditions_json=g_claim.conditions_json,
+    )
+    p_group = tmp_db.get_claim_group(
+        p_claim.subject_key,
+        p_claim.attr_key,
+        scope=Scope.PROJECT,
+        conditions_json=p_claim.conditions_json,
+    )
+    assert len(g_group.active_claims) == 1
+    assert len(p_group.active_claims) == 1
+    assert g_group.has_conflict is False
+    assert p_group.has_conflict is False
+
+    # Resolving inside project scope cannot reject global claim.
+    with pytest.raises(ValueError, match="same claim group"):
+        tmp_db.resolve_claim(p_claim.claim_id, reject_ids=[g_claim.claim_id])
+
+
+def test_insert_claim_rejects_model_copy_nan_bypass(
+    tmp_db: Database,
+    make_claim: Callable[..., SpecClaim],
+) -> None:
+    base = make_claim(value_json={"value": 1.0, "unit": "ohm"})
+    bad = base.model_copy(update={"value_json": {"value": float("nan"), "unit": "ohm"}})
+    with pytest.raises(ValueError, match="Non-finite"):
+        tmp_db.insert_claim(bad)

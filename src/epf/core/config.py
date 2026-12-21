@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field, ValidationError
+from pydantic import ConfigDict, Field, ValidationError
 
 from epf.core.models import EpfModel
 
@@ -20,11 +20,25 @@ class ConfigError(RuntimeError):
 class SecretHookConfig(EpfModel):
     """Command hook definition for resolving a credential without plaintext storage."""
 
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+        str_strip_whitespace=True,
+        hide_input_in_errors=True,
+    )
+
     command: str
 
 
 class EpfConfig(EpfModel):
     """Typed user configuration for electronics-part-finder."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+        str_strip_whitespace=True,
+        hide_input_in_errors=True,
+    )
 
     epf_home: Path | None = None
     default_limit: int = Field(default=20, ge=1, le=100)
@@ -35,34 +49,28 @@ class EpfConfig(EpfModel):
     providers: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
-DEFAULT_CONFIG_TOML = """\
-# electronics-part-finder configuration
-# Zero plaintext secrets are stored here; use EPF_* env vars or [secrets.*] command hooks.
-
-default_limit = 20
-offer_ttl_seconds = 3600
-negative_cache_ttl_seconds = 86400
-taxonomy_cache_ttl_seconds = 604800
-
-# Example secret hook using dev-pass (uncomment and adjust path as needed):
-# [secrets.digikey_client_id]
-# command = (
-#     "PASSWORD_STORE_DIR=$HOME/.local/share/dev-pass "
-#     "pass show projects/electronics-part-finder/digikey/client-id"
-# )
-#
-# [secrets.digikey_client_secret]
-# command = (
-#     "PASSWORD_STORE_DIR=$HOME/.local/share/dev-pass "
-#     "pass show projects/electronics-part-finder/digikey/client-secret"
-# )
-#
-# [secrets.mouser_api_key]
-# command = (
-#     "PASSWORD_STORE_DIR=$HOME/.local/share/dev-pass "
-#     "pass show projects/electronics-part-finder/mouser/api-key"
-# )
-"""
+DEFAULT_CONFIG_TOML = (
+    "# electronics-part-finder configuration\n"
+    "# Zero plaintext secrets are stored here; use EPF_* env vars or [secrets.*] command hooks.\n"
+    "\n"
+    "default_limit = 20\n"
+    "offer_ttl_seconds = 3600\n"
+    "negative_cache_ttl_seconds = 86400\n"
+    "taxonomy_cache_ttl_seconds = 604800\n"
+    "\n"
+    "# Example secret hook using dev-pass (uncomment and adjust path as needed):\n"
+    "# [secrets.digikey_client_id]\n"
+    '# command = "PASSWORD_STORE_DIR=$HOME/.local/share/dev-pass '
+    'pass show projects/electronics-part-finder/digikey/client-id"\n'
+    "#\n"
+    "# [secrets.digikey_client_secret]\n"
+    '# command = "PASSWORD_STORE_DIR=$HOME/.local/share/dev-pass '
+    'pass show projects/electronics-part-finder/digikey/client-secret"\n'
+    "#\n"
+    "# [secrets.mouser_api_key]\n"
+    '# command = "PASSWORD_STORE_DIR=$HOME/.local/share/dev-pass '
+    'pass show projects/electronics-part-finder/mouser/api-key"\n'
+)
 
 
 def resolve_config_path(environ: Mapping[str, str] | None = None) -> Path:
@@ -78,8 +86,19 @@ def resolve_config_path(environ: Mapping[str, str] | None = None) -> Path:
 def _parse_int_env(name: str, raw: str) -> int:
     try:
         return int(raw.strip())
-    except ValueError as exc:
-        raise ConfigError(f"Invalid integer for {name}: {raw!r}") from exc
+    except ValueError:
+        raise ConfigError(f"Invalid integer for {name}") from None
+
+
+def _sanitize_validation_error(exc: ValidationError) -> str:
+    """Format Pydantic validation errors without echoing raw input values."""
+    parts: list[str] = []
+    for err in exc.errors(include_input=False, include_url=False):
+        loc = ".".join(str(segment) for segment in err.get("loc", ())) or "<root>"
+        err_type = str(err.get("type", "validation_error"))
+        msg = str(err.get("msg", err_type))
+        parts.append(f"{loc}: {msg}")
+    return "; ".join(parts) if parts else "Invalid configuration schema"
 
 
 def load_config(
@@ -97,7 +116,10 @@ def load_config(
             with cfg_path.open("rb") as handle:
                 raw = tomllib.load(handle)
         except tomllib.TOMLDecodeError as exc:
-            raise ConfigError(f"Malformed TOML in {cfg_path}: {exc}") from exc
+            lineno = getattr(exc, "lineno", None)
+            colno = getattr(exc, "colno", None)
+            loc = f" (line {lineno}, column {colno})" if lineno is not None else ""
+            raise ConfigError(f"Malformed TOML in {cfg_path}{loc}") from None
 
     # Apply EPF_* environment variable overrides.
     if env.get("EPF_HOME"):
@@ -120,7 +142,7 @@ def load_config(
     try:
         return EpfConfig.model_validate(raw)
     except ValidationError as exc:
-        raise ConfigError(f"Invalid configuration: {exc}") from exc
+        raise ConfigError(f"Invalid configuration: {_sanitize_validation_error(exc)}") from None
 
 
 def write_default_config(path: Path | None = None, *, force: bool = False) -> Path:

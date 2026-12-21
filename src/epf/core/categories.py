@@ -403,8 +403,17 @@ def check_physics_invariants(specs: Mapping[str, Any]) -> list[InvariantViolatio
                 )
             )
 
-    # 7. Basic positivity checks on passive values
-    for pos_key in ("resistance_ohm", "capacitance_f", "inductance_h"):
+    # 7. Basic positivity / non-negativity checks on passive values (0 ohm jumpers allowed)
+    r_val = _num(specs, "resistance_ohm")
+    if r_val is not None and r_val < 0.0:
+        violations.append(
+            InvariantViolation(
+                rule="resistance_ohm_non_negative",
+                message=f"resistance_ohm ({r_val}) must be >= 0",
+                attrs=("resistance_ohm",),
+            )
+        )
+    for pos_key in ("capacitance_f", "inductance_h"):
         val = _num(specs, pos_key)
         if val is not None and val <= 0.0:
             violations.append(

@@ -2,13 +2,97 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import IntEnum, StrEnum
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+
+
+def _assert_finite_json(obj: Any, path: str) -> None:
+    """Recursively reject NaN, +Inf, and -Inf in JSON-like claim payloads."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float at {path}: {obj!r}")
+        return
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"Non-finite Decimal at {path}: {obj!r}")
+        return
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            _assert_finite_json(value, f"{path}.{key}")
+        return
+    if isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            _assert_finite_json(item, f"{path}[{idx}]")
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def validate_spec_claim_payload(
+    value_type: ValueType,
+    value_json: dict[str, Any],
+    conditions_json: dict[str, Any],
+) -> None:
+    """Validate finite JSON values and value_type-specific structure for a SpecClaim."""
+    _assert_finite_json(conditions_json, "conditions_json")
+    _assert_finite_json(value_json, "value_json")
+
+    if value_type == ValueType.SCALAR:
+        if "value" not in value_json or not _is_finite_number(value_json["value"]):
+            raise ValueError("scalar claim value_json must contain a finite numeric 'value'")
+        if "unit" not in value_json or not isinstance(value_json["unit"], str):
+            raise ValueError("scalar claim value_json must contain a string 'unit'")
+    elif value_type == ValueType.RANGE:
+        lo = value_json.get("min")
+        hi = value_json.get("max")
+        if lo is None and hi is None:
+            raise ValueError("range claim value_json must specify 'min' and/or 'max'")
+        if lo is not None and not _is_finite_number(lo):
+            raise ValueError("range claim 'min' must be a finite number")
+        if hi is not None and not _is_finite_number(hi):
+            raise ValueError("range claim 'max' must be a finite number")
+        if lo is not None and hi is not None and float(lo) > float(hi):
+            raise ValueError(f"range claim 'min' ({lo}) must be <= 'max' ({hi})")
+        if "unit" in value_json and not isinstance(value_json["unit"], str):
+            raise ValueError("range claim 'unit' must be a string")
+    elif value_type == ValueType.BOOL:
+        if "value" not in value_json or not isinstance(value_json["value"], bool):
+            raise ValueError("bool claim value_json must contain a boolean 'value'")
+    elif value_type == ValueType.ENUM:
+        if "value" not in value_json or not isinstance(value_json["value"], str):
+            raise ValueError("enum claim value_json must contain a string 'value'")
+    elif value_type == ValueType.LIST:
+        if "values" in value_json:
+            if not isinstance(value_json["values"], list):
+                raise ValueError("list claim 'values' must be a list")
+        elif "value" in value_json:
+            if not isinstance(value_json["value"], list):
+                raise ValueError("list claim 'value' must be a list")
+        else:
+            raise ValueError("list claim value_json must contain a list under 'values' or 'value'")
+    elif value_type == ValueType.CURVE:
+        if "points" in value_json:
+            if not isinstance(value_json["points"], list):
+                raise ValueError("curve claim 'points' must be a list")
+        elif not (
+            isinstance(value_json.get("x"), list) and isinstance(value_json.get("y"), list)
+        ):
+            raise ValueError("curve claim value_json must contain 'points' or 'x'/'y' lists")
+    elif value_type == ValueType.TABLE and (
+        "rows" not in value_json or not isinstance(value_json["rows"], list)
+    ):
+        raise ValueError("table claim value_json must contain a 'rows' list")
 
 
 def utc_now() -> datetime:
@@ -297,6 +381,11 @@ class SpecClaim(EpfModel):
     superseded_by: str | None = None
     resolution_note: str | None = None
 
+    @model_validator(mode="after")
+    def _validate_payload(self) -> SpecClaim:
+        validate_spec_claim_payload(self.value_type, self.value_json, self.conditions_json)
+        return self
+
     @property
     def is_active(self) -> bool:
         """Return True when this claim has not been superseded."""
@@ -359,8 +448,9 @@ def claims_disagree(
 
 
 class ClaimGroup(EpfModel):
-    """Group of claims sharing (subject_key, package_code, attr_key, conditions_json)."""
+    """Group of claims sharing (scope, subject_key, package_code, attr_key, conditions_json)."""
 
+    scope: Scope = Scope.GLOBAL
     subject_key: str
     package_code: str | None = None
     attr_key: str

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import orjson
 
@@ -30,6 +32,7 @@ from epf.core.models import (
     VerificationStatus,
     claims_disagree,
     utc_now,
+    validate_spec_claim_payload,
 )
 from epf.core.units import canonical_conditions_json
 
@@ -205,7 +208,7 @@ CREATE TABLE IF NOT EXISTS spec_claims (
 );
 
 CREATE INDEX IF NOT EXISTS idx_claims_lookup
-    ON spec_claims(subject_key, COALESCE(package_code, ''), attr_key, conditions_json);
+    ON spec_claims(scope, subject_key, COALESCE(package_code, ''), attr_key, conditions_json);
 CREATE INDEX IF NOT EXISTS idx_claims_conflict ON spec_claims(has_conflict);
 
 CREATE TABLE IF NOT EXISTS blobs (
@@ -279,15 +282,36 @@ def _loads_price_breaks(raw: str) -> list[PriceBreak]:
 class Database:
     """SQLite WAL + foreign_keys + FTS5 storage spine for global and project KBs."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self.path = path
-        if str(path) != ":memory:":
-            path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path))
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL;")
-        self._conn.execute("PRAGMA foreign_keys = ON;")
-        self._conn.execute("PRAGMA busy_timeout = 5000;")
+        self._read_only = read_only
+        if read_only:
+            uri = f"file:{quote(str(path.resolve()))}?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
+        else:
+            if str(path) != ":memory:":
+                path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(path), isolation_level=None)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        if self._read_only:
+            raise sqlite3.OperationalError("Database is opened in read-only mode")
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            self._conn.execute("COMMIT")
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -322,7 +346,7 @@ class Database:
             if version in existing:
                 continue
             self._conn.executescript(sql)
-            with self._conn:
+            with self._write_tx():
                 self._conn.execute(
                     "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                     (version, name, utc_now().isoformat()),
@@ -343,7 +367,7 @@ class Database:
         return int(vrow["v"]) if vrow is not None else 0
 
     def upsert_family(self, family: DeviceFamily) -> DeviceFamily:
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO device_families (
@@ -370,8 +394,8 @@ class Database:
         return family
 
     def upsert_part(self, part: CanonicalPart) -> CanonicalPart:
-        with self._conn:
-            self._conn.execute(
+        with self._write_tx():
+            row = self._conn.execute(
                 """
                 INSERT INTO parts (
                     part_id, manufacturer_norm, manufacturer_display, mpn_norm, mpn_display,
@@ -411,6 +435,7 @@ class Database:
                     openness_class_summary = excluded.openness_class_summary,
                     description = excluded.description,
                     updated_at = excluded.updated_at
+                RETURNING part_id
                 """,
                 (
                     part.part_id,
@@ -443,7 +468,11 @@ class Database:
                     part.created_at.isoformat(),
                     part.updated_at.isoformat(),
                 ),
-            )
+            ).fetchone()
+        assert row is not None
+        persisted_id = str(row["part_id"])
+        if persisted_id != part.part_id:
+            return part.model_copy(update={"part_id": persisted_id})
         return part
 
     def _row_to_part(self, row: sqlite3.Row) -> CanonicalPart:
@@ -491,7 +520,7 @@ class Database:
         return self._row_to_part(row) if row is not None else None
 
     def delete_part(self, part_id: str) -> bool:
-        with self._conn:
+        with self._write_tx():
             cur = self._conn.execute("DELETE FROM parts WHERE part_id = ?", (part_id,))
         return cur.rowcount > 0
 
@@ -518,7 +547,7 @@ class Database:
         return [self._row_to_part(row) for row in rows]
 
     def upsert_offer(self, offer: DistributorOffer) -> DistributorOffer:
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO distributor_offers (
@@ -617,21 +646,23 @@ class Database:
         abs_tol: float = 1e-18,
     ) -> SpecClaim:
         """Insert a SpecClaim, retaining disagreements and flagging ``has_conflict``."""
+        validate_spec_claim_payload(claim.value_type, claim.value_json, claim.conditions_json)
         cond_str = canonical_conditions_json(claim.conditions_json)
         norm_cond = orjson.loads(cond_str)
         pkg_key = claim.package_code or ""
 
-        with self._conn:
+        with self._write_tx():
             existing_rows = self._conn.execute(
                 """
                 SELECT * FROM spec_claims
-                WHERE subject_key = ?
+                WHERE scope = ?
+                  AND subject_key = ?
                   AND COALESCE(package_code, '') = ?
                   AND attr_key = ?
                   AND conditions_json = ?
                   AND superseded_by IS NULL
                 """,
-                (claim.subject_key, pkg_key, claim.attr_key, cond_str),
+                (claim.scope.value, claim.subject_key, pkg_key, claim.attr_key, cond_str),
             ).fetchall()
             existing = [self._row_to_claim(r) for r in existing_rows]
 
@@ -697,6 +728,7 @@ class Database:
         subject_key: str,
         attr_key: str,
         *,
+        scope: Scope = Scope.GLOBAL,
         conditions_json: dict[str, Any] | None = None,
         package_code: str | None = None,
         rel_tol: float = 0.01,
@@ -708,16 +740,18 @@ class Database:
         rows = self._conn.execute(
             """
             SELECT * FROM spec_claims
-            WHERE subject_key = ?
+            WHERE scope = ?
+              AND subject_key = ?
               AND COALESCE(package_code, '') = ?
               AND attr_key = ?
               AND conditions_json = ?
             ORDER BY created_at ASC
             """,
-            (subject_key, pkg_key, attr_key, cond_str),
+            (scope.value, subject_key, pkg_key, attr_key, cond_str),
         ).fetchall()
         claims = [self._row_to_claim(r) for r in rows]
         return ClaimGroup(
+            scope=scope,
             subject_key=subject_key,
             package_code=package_code,
             attr_key=attr_key,
@@ -733,36 +767,81 @@ class Database:
         *,
         note: str | None = None,
         reject_ids: list[str] | None = None,
+        rel_tol: float = 0.01,
+        abs_tol: float = 1e-18,
     ) -> ClaimGroup:
         """Accept one claim and supersede conflicting siblings while retaining full history."""
-        accepted = self.get_claim(accepted_claim_id)
-        if accepted is None:
-            raise KeyError(f"Claim not found: {accepted_claim_id!r}")
+        with self._write_tx():
+            accepted_row = self._conn.execute(
+                "SELECT * FROM spec_claims WHERE claim_id = ?",
+                (accepted_claim_id,),
+            ).fetchone()
+            if accepted_row is None:
+                raise ValueError(f"Claim not found: {accepted_claim_id!r}")
+            if accepted_row["superseded_by"] is not None:
+                raise ValueError(f"Cannot accept already superseded claim: {accepted_claim_id!r}")
 
-        cond_str = canonical_conditions_json(accepted.conditions_json)
-        pkg_key = accepted.package_code or ""
-        with self._conn:
+            accepted = self._row_to_claim(accepted_row)
+            cond_str = str(accepted_row["conditions_json"])
+            pkg_key = accepted.package_code or ""
+            group_key = (
+                accepted.scope.value,
+                accepted.subject_key,
+                pkg_key,
+                accepted.attr_key,
+                cond_str,
+            )
+
             if reject_ids is None:
                 siblings = self._conn.execute(
                     """
                     SELECT claim_id FROM spec_claims
-                    WHERE subject_key = ?
+                    WHERE scope = ?
+                      AND subject_key = ?
                       AND COALESCE(package_code, '') = ?
                       AND attr_key = ?
                       AND conditions_json = ?
                       AND superseded_by IS NULL
                       AND claim_id != ?
                     """,
-                    (accepted.subject_key, pkg_key, accepted.attr_key, cond_str, accepted_claim_id),
+                    (*group_key, accepted_claim_id),
                 ).fetchall()
                 to_reject = [str(r["claim_id"]) for r in siblings]
             else:
-                to_reject = [cid for cid in reject_ids if cid != accepted_claim_id]
+                to_reject = []
+                seen: set[str] = set()
+                for cid in reject_ids:
+                    if cid == accepted_claim_id:
+                        raise ValueError(f"Cannot reject accepted claim: {cid!r}")
+                    if cid in seen:
+                        continue
+                    seen.add(cid)
+                    rej_row = self._conn.execute(
+                        "SELECT * FROM spec_claims WHERE claim_id = ?",
+                        (cid,),
+                    ).fetchone()
+                    if rej_row is None:
+                        raise ValueError(f"Rejected claim not found: {cid!r}")
+                    if rej_row["superseded_by"] is not None:
+                        raise ValueError(f"Rejected claim is already superseded: {cid!r}")
+                    rej_key = (
+                        str(rej_row["scope"]),
+                        str(rej_row["subject_key"]),
+                        str(rej_row["package_code"] or ""),
+                        str(rej_row["attr_key"]),
+                        str(rej_row["conditions_json"]),
+                    )
+                    if rej_key != group_key:
+                        raise ValueError(
+                            f"Rejected claim {cid!r} does not belong to the same claim group "
+                            f"as {accepted_claim_id!r}"
+                        )
+                    to_reject.append(cid)
 
             self._conn.execute(
                 """
                 UPDATE spec_claims
-                SET verification_status = ?, has_conflict = 0, resolution_note = ?
+                SET verification_status = ?, resolution_note = ?
                 WHERE claim_id = ?
                 """,
                 (VerificationStatus.HUMAN_VERIFIED.value, note, accepted_claim_id),
@@ -778,11 +857,45 @@ class Database:
                     [accepted_claim_id, note, *to_reject],
                 )
 
+            # Recompute has_conflict across all remaining active claims in the group.
+            active_rows = self._conn.execute(
+                """
+                SELECT * FROM spec_claims
+                WHERE scope = ?
+                  AND subject_key = ?
+                  AND COALESCE(package_code, '') = ?
+                  AND attr_key = ?
+                  AND conditions_json = ?
+                  AND superseded_by IS NULL
+                """,
+                group_key,
+            ).fetchall()
+            active_claims = [self._row_to_claim(r) for r in active_rows]
+            group_has_conflict = False
+            for idx, head in enumerate(active_claims):
+                if any(
+                    claims_disagree(head, other, rel_tol=rel_tol, abs_tol=abs_tol)
+                    for other in active_claims[idx + 1 :]
+                ):
+                    group_has_conflict = True
+                    break
+
+            if active_claims:
+                active_ids = [c.claim_id for c in active_claims]
+                placeholders = ",".join("?" for _ in active_ids)
+                self._conn.execute(
+                    f"UPDATE spec_claims SET has_conflict = ? WHERE claim_id IN ({placeholders})",
+                    [int(group_has_conflict), *active_ids],
+                )
+
         return self.get_claim_group(
             accepted.subject_key,
             accepted.attr_key,
+            scope=accepted.scope,
             conditions_json=accepted.conditions_json,
             package_code=accepted.package_code,
+            rel_tol=rel_tol,
+            abs_tol=abs_tol,
         )
 
     def register_blob(
@@ -795,7 +908,7 @@ class Database:
         source_url: str | None = None,
         scope: Scope = Scope.GLOBAL,
     ) -> None:
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO blobs(

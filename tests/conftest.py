@@ -61,6 +61,7 @@ def make_claim() -> Callable[..., SpecClaim]:
 
     def _factory(
         *,
+        scope: Scope = Scope.GLOBAL,
         subject_key: str = "texas_instruments:ESD123",
         attr_key: str = "capacitance_j_f",
         value_type: ValueType = ValueType.SCALAR,
@@ -73,6 +74,7 @@ def make_claim() -> Callable[..., SpecClaim]:
         verbatim_quote: str | None = None,
     ) -> SpecClaim:
         return SpecClaim(
+            scope=scope,
             subject_key=subject_key,
             package_code=package_code,
             attr_key=attr_key,

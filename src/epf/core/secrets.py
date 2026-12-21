@@ -75,12 +75,14 @@ def resolve_secret(
             check=False,
             env=dict(env),
         )
-    except subprocess.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired:
         raise SecretResolutionError(
             f"Secret command for '{name}' timed out after {timeout_s}s"
-        ) from exc
-    except OSError as exc:
-        raise SecretResolutionError(f"Secret command for '{name}' failed to execute") from exc
+        ) from None
+    except subprocess.SubprocessError:
+        raise SecretResolutionError(f"Secret command for '{name}' failed") from None
+    except OSError:
+        raise SecretResolutionError(f"Secret command for '{name}' failed to execute") from None
 
     if proc.returncode != 0:
         raise SecretResolutionError(

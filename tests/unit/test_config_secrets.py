@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from epf.core.config import ConfigError, load_config, write_default_config
+from epf.core.config import DEFAULT_CONFIG_TOML, ConfigError, load_config, write_default_config
 from epf.core.secrets import SecretResolutionError, SecretValue, resolve_secret
 
 
@@ -120,3 +121,52 @@ def test_resolve_secret_error_never_leaks_output(monkeypatch: pytest.MonkeyPatch
     assert "leaked-stdout-secret" not in msg
     assert "leaked-stderr-secret" not in msg
     assert "status 1" in msg
+
+
+def test_default_config_uncommented_examples_parse_as_valid_toml() -> None:
+    uncommented_lines: list[str] = []
+    for line in DEFAULT_CONFIG_TOML.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("# [secrets.") or stripped.startswith("# command ="):
+            uncommented_lines.append(stripped[2:])
+        else:
+            uncommented_lines.append(line)
+    parsed = tomllib.loads("\n".join(uncommented_lines))
+    assert "digikey_client_id" in parsed["secrets"]
+    assert "digikey_client_secret" in parsed["secrets"]
+    assert "mouser_api_key" in parsed["secrets"]
+
+
+def test_config_validation_error_hides_secret_marker(tmp_path: Path) -> None:
+    marker = "SYNTH_SECRET_MARKER_XYZ_987"
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f"""
+[secrets.digikey_client_id]
+command = "echo ok"
+extra_field = "{marker}"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(cfg_path, environ={})
+    assert marker not in str(exc_info.value)
+
+
+def test_resolve_secret_timeout_has_no_chained_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = "CMD_SECRET_MARKER_TIMEOUT_123"
+
+    def timeout_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(
+            cmd=f"echo {marker}",
+            timeout=1.0,
+            output=marker,
+            stderr=marker,
+        )
+
+    monkeypatch.setattr(subprocess, "run", timeout_run)
+    with pytest.raises(SecretResolutionError) as exc_info:
+        resolve_secret("digikey_client_id", command=f"echo {marker}", environ={}, timeout_s=1.0)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+    assert marker not in str(exc_info.value)

@@ -21,6 +21,7 @@ def should_emit_json(*, json_flag: bool = False, fmt: str | None = None) -> bool
             return True
         if normalized == "table":
             return False
+        raise ValueError(f"Invalid format {fmt!r}; expected 'json' or 'table'.")
     if json_flag:
         return True
     return not sys.stdout.isatty()

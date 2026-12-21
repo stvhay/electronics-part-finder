@@ -32,6 +32,12 @@ from epf.core.units import (
         ("4.7 kohm", 4700.0, "ohm", "resistance"),
         ("1 MΩ", 1e6, "ohm", "resistance"),
         ("2.2 Mohm", 2.2e6, "ohm", "resistance"),
+        ("4m7", 0.0047, "ohm", "resistance"),
+        ("4M7", 4.7e6, "ohm", "resistance"),
+        ("10k", 10000.0, "ohm", "resistance"),
+        ("4.7k", 4700.0, "ohm", "resistance"),
+        ("22 mω", 0.022, "ohm", "resistance"),
+        ("10kω", 10000.0, "ohm", "resistance"),
         # Capacitance
         ("0.65 pF", 0.65e-12, "F", "capacitance"),
         ("100 nF", 100e-9, "F", "capacitance"),
@@ -65,8 +71,10 @@ from epf.core.units import (
         ("125 mW", 0.125, "W", "power"),
         ("2 W", 2.0, "W", "power"),
         # Frequency / Data rate
+        ("1 mHz", 0.001, "Hz", "frequency"),
         ("100 Hz", 100.0, "Hz", "frequency"),
         ("400 kHz", 4e5, "Hz", "frequency"),
+        ("1 MHz", 1e6, "Hz", "frequency"),
         ("2.4 MHz", 2.4e6, "Hz", "frequency"),
         ("5.8 GHz", 5.8e9, "Hz", "frequency"),
         ("9600 bps", 9600.0, "bps", "data_rate"),
@@ -133,6 +141,10 @@ def test_parse_quantity_errors() -> None:
         ("2.7V - 5.5V", 2.7, 5.5, "V"),
         ("-40 to -10 °C", -40.0, -10.0, "C"),
         ("100 mV to 1.8 V", 0.1, 1.8, "V"),
+        ("1e-6 V to 2e-6 V", 1e-6, 2e-6, "V"),
+        ("-1e-3 A ~ 2e-3 A", -1e-3, 2e-3, "A"),
+        ("1 mV to 2", 0.001, 0.002, "V"),
+        ("1 to 2 mV", 0.001, 0.002, "V"),
     ],
 )
 def test_parse_range(
@@ -157,6 +169,18 @@ def test_canonical_conditions_json_sorted_and_normalized() -> None:
     assert c1 == c2
     assert c1 == '{"id_a":1.0,"tj_c":25.0,"vgs_v":1.8}'
     assert normalize_conditions({"Mode": "typ"}) == {"mode": "typ"}
+    # Exact Decimal conversion avoids 3300 * 0.001 == 3.3000000000000003.
+    assert canonical_conditions_json({"vgs_v": "3300 mV"}) == '{"vgs_v":3.3}'
+    assert canonical_conditions_json({"vgs_v": "3.3 V"}) == '{"vgs_v":3.3}'
+
+
+def test_normalize_conditions_rejects_dimension_mismatch() -> None:
+    with pytest.raises(ValueError, match="voltage"):
+        normalize_conditions({"vgs_v": "3.3 A"})
+    with pytest.raises(ValueError, match="frequency"):
+        normalize_conditions({"freq_hz": "5 mV"})
+    with pytest.raises(ValueError, match="current"):
+        normalize_conditions({"id_a": "10 ohm"})
 
 
 @pytest.mark.parametrize(
@@ -171,6 +195,8 @@ def test_canonical_conditions_json_sorted_and_normalized() -> None:
         ("STMicroelectronics", "stmicroelectronics"),
         ("Analog Devices Inc.", "analog_devices"),
         ("Infineon Technologies AG", "infineon"),
+        ("ON Semiconductor Inc.", "onsemi"),
+        ("Monolithic Power Systems, Inc.", "mps"),
         ("Custom Foundry Labs LLC", "custom_foundry_labs"),
     ],
 )

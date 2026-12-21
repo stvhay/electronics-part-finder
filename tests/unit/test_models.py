@@ -209,3 +209,35 @@ def test_cli_envelope_roundtrip() -> None:
     assert dumped["ok"] is True
     assert dumped["meta"]["schema_version"] == "1"
     assert dumped["meta"]["quota"]["digikey"]["remaining_day"] == 990
+
+
+@pytest.mark.parametrize(
+    ("value_type", "value_json", "conditions_json"),
+    [
+        (ValueType.SCALAR, {"value": float("nan"), "unit": "V"}, {}),
+        (ValueType.SCALAR, {"value": float("inf"), "unit": "V"}, {}),
+        (ValueType.SCALAR, {"value": float("-inf"), "unit": "V"}, {}),
+        (ValueType.SCALAR, {"value": 1.0, "unit": "V"}, {"nested": [float("nan")]}),
+        (ValueType.SCALAR, {"value": True, "unit": "V"}, {}),
+        (ValueType.SCALAR, {"value": "1.0", "unit": "V"}, {}),
+        (ValueType.SCALAR, {"value": 1.0}, {}),
+        (ValueType.RANGE, {"min": 5.0, "max": 1.0, "unit": "V"}, {}),
+        (ValueType.RANGE, {"min": True, "max": 2.0, "unit": "V"}, {}),
+        (ValueType.RANGE, {"min": float("inf"), "unit": "V"}, {}),
+        (ValueType.RANGE, {"unit": "V"}, {}),
+        (ValueType.BOOL, {"value": 1}, {}),
+        (ValueType.ENUM, {"value": 42}, {}),
+    ],
+)
+def test_spec_claim_rejects_non_finite_and_malformed_payloads(
+    make_claim: Callable[..., SpecClaim],
+    value_type: ValueType,
+    value_json: dict[str, object],
+    conditions_json: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError):
+        make_claim(
+            value_type=value_type,
+            value_json=value_json,
+            conditions_json=conditions_json,
+        )

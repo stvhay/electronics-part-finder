@@ -97,3 +97,11 @@ def test_physics_invariants_catch_all_violations() -> None:
         "i_sat_positive",
         "dc_bias_cap_le_nominal_upper",
     }.issubset(rules)
+
+
+def test_physics_invariants_allow_zero_ohm_jumper_only() -> None:
+    assert check_physics_invariants({"resistance_ohm": 0.0}) == []
+    neg_r = check_physics_invariants({"resistance_ohm": -0.1})
+    assert {v.rule for v in neg_r} == {"resistance_ohm_non_negative"}
+    zero_c_l = check_physics_invariants({"capacitance_f": 0.0, "inductance_h": 0.0})
+    assert {v.rule for v in zero_c_l} == {"capacitance_f_positive", "inductance_h_positive"}
