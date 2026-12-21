@@ -2691,3 +2691,176 @@ def test_r5_pinmap_import_nda_and_pre_persistence_validation(
     assert res_nda_auto["data"]["pinmap"]["scope"] == "project"
     assert res_nda_auto["data"]["pinmap"]["base_electrical_key"] == nda_key
     assert not global_blobs.exists(csv_sha)
+
+
+def test_r6_pinmap_import_missing_blob_file_unrecognized_columns_and_single_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    proj_root: Path = ctx["proj_root"]
+    global_blobs = BlobStore(ctx["home"] / "blobs")
+    proj_blobs = BlobStore(proj_root / ".epf" / "blobs")
+
+    with Database(ctx["proj_db_path"], read_only=True) as pdb:
+        nda_part = pdb.find_part_by_mpn("qualcommnda", "NDA-MODEM-9000")
+        assert nda_part is not None
+        nda_sha = nda_part.primary_datasheet_sha256
+        assert nda_sha is not None
+
+    with Database(ctx["global_db_path"], read_only=True) as gdb:
+        before_blobs = int(gdb.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+        before_pinmaps = int(gdb.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0])
+
+    # 1. DB-backed project ownership persists even if physical project blob file is missing.
+    proj_csv_bytes = (
+        b"pin_number,pin_name,direction,power_domain\n"
+        b"1,VDD_PRIV,power_in,VDD_1V8\n"
+        b"2,GND,power_in,GND\n"
+    )
+    proj_csv_sha = hashlib.sha256(proj_csv_bytes).hexdigest()
+    proj_csv_path = tmp_path / "proj_only_missing_backing.csv"
+    proj_csv_path.write_bytes(proj_csv_bytes)
+    imp_proj = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "pinmap",
+                "import",
+                "NDA-MODEM-9000",
+                "--package",
+                "QFN",
+                "--format",
+                "pinmux_csv",
+                "--file",
+                str(proj_csv_path),
+                "--scope",
+                "project",
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert imp_proj["ok"] is True
+    # Move physical backing file aside while retaining project DB blobs/pinmaps rows.
+    backing_path = proj_blobs.get_path(proj_csv_sha)
+    moved_path = tmp_path / "moved_aside.bin"
+    backing_path.rename(moved_path)
+    assert not proj_blobs.exists(proj_csv_sha)
+
+    imp_glob_missing_backing = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "pinmap",
+                "import",
+                "BSS138W",
+                "--package",
+                "QFN",
+                "--format",
+                "pinmux_csv",
+                "--file",
+                str(proj_csv_path),
+                "--scope",
+                "global",
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert imp_glob_missing_backing["ok"] is False
+    assert not global_blobs.exists(proj_csv_sha)
+
+    # 2. Unrecognized CSV columns carrying private paths or project-only digests are rejected.
+    unrec_path_csv = tmp_path / "unrec_path.csv"
+    unrec_path_csv.write_text(
+        "pin_number,pin_name,vendor_link\n1,VDD,.epf/nda/private.pdf\n",
+        encoding="utf-8",
+    )
+    unrec_sha_csv = tmp_path / "unrec_sha.csv"
+    unrec_sha_csv.write_text(
+        f"pin_number,pin_name,vendor_link\n1,VDD,sha256:{nda_sha}\n",
+        encoding="utf-8",
+    )
+    for bad_csv in (unrec_path_csv, unrec_sha_csv):
+        bad_sha = hashlib.sha256(bad_csv.read_bytes()).hexdigest()
+        res = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "pinmap",
+                    "import",
+                    "BSS138W",
+                    "--package",
+                    "QFN",
+                    "--format",
+                    "pinmux_csv",
+                    "--file",
+                    str(bad_csv),
+                    "--scope",
+                    "global",
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            ).output
+        )
+        assert res["ok"] is False
+        assert not global_blobs.exists(bad_sha)
+
+    with Database(ctx["global_db_path"], read_only=True) as gdb:
+        assert int(gdb.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == (
+            before_blobs
+        )
+        assert int(gdb.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0]) == (
+            before_pinmaps
+        )
+
+    # 3. Single immutable snapshot: concurrent file overwrite after validation cannot leak
+    # private bytes or break blob_sha256 == pinmap.source_doc_sha256 provenance.
+    pub_csv_bytes = (
+        b"pin_number,pin_name,direction,power_domain\n1,GATE,in,VDD_3V3\n2,SOURCE,power_in,GND\n"
+    )
+    pub_csv_sha = hashlib.sha256(pub_csv_bytes).hexdigest()
+    toctou_csv = tmp_path / "toctou_public.csv"
+    toctou_csv.write_bytes(pub_csv_bytes)
+
+    from epf.silicon_truth.service import assert_global_pinmap_non_nda
+
+    real_assert = assert_global_pinmap_non_nda
+
+    def _swap_after_validate(*args: Any, **kwargs: Any) -> None:
+        real_assert(*args, **kwargs)
+        toctou_csv.write_bytes(proj_csv_bytes)
+
+    monkeypatch.setattr("epf.cli.pinmap_cmd.assert_global_pinmap_non_nda", _swap_after_validate)
+    toctou_res = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "pinmap",
+                "import",
+                "BSS138W",
+                "--package",
+                "SOT-323",
+                "--format",
+                "pinmux_csv",
+                "--file",
+                str(toctou_csv),
+                "--scope",
+                "global",
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert toctou_res["ok"] is True
+    assert toctou_res["data"]["blob_sha256"] == pub_csv_sha
+    assert toctou_res["data"]["pinmap"]["source_doc_sha256"] == pub_csv_sha
+    assert global_blobs.exists(pub_csv_sha)
+    assert global_blobs.get_path(pub_csv_sha).read_bytes() == pub_csv_bytes
+    assert not global_blobs.exists(proj_csv_sha)

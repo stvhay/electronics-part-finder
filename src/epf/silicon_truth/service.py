@@ -110,18 +110,28 @@ def is_digest_project_only(
     if project_blobs is not None and project_blobs.exists(norm):
         return True
     if project_db is not None:
-        has_table = (
-            project_db.connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='datasheet_documents'"
-            ).fetchone()
-            is not None
-        )
-        if has_table:
-            row = project_db.connection.execute(
-                "SELECT 1 FROM datasheet_documents WHERE sha256 = ?", (norm,)
-            ).fetchone()
-            if row is not None:
-                return True
+        for table_name, col_name in (
+            ("blobs", "sha256"),
+            ("datasheet_documents", "sha256"),
+            ("pinmaps", "source_doc_sha256"),
+            ("pin_records", "source_doc_sha256"),
+            ("power_sequencing", "source_doc_sha256"),
+            ("parts", "primary_datasheet_sha256"),
+        ):
+            has_table = (
+                project_db.connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (table_name,),
+                ).fetchone()
+                is not None
+            )
+            if has_table:
+                row = project_db.connection.execute(
+                    f"SELECT 1 FROM {table_name} WHERE LOWER({col_name}) = ? LIMIT 1",
+                    (norm,),
+                ).fetchone()
+                if row is not None:
+                    return True
     return False
 
 
@@ -294,6 +304,33 @@ def assert_global_pinmap_non_nda(
         _assert_no_nda_leak_in_object(
             pinmap.model_dump(mode="json"),
             label="PinMap",
+            project_db=project_db,
+            project_blobs=proj_blobs,
+            global_blobs=glob_blobs,
+        )
+    finally:
+        if project_db is not None:
+            project_db.close()
+
+
+def assert_global_text_non_nda(
+    text: str,
+    *,
+    label: str,
+    project_db_path: Path,
+    project_blobs_dir: Path,
+    global_blobs_dir: Path,
+) -> None:
+    """Validate raw imported text carries no private paths or project-only digests."""
+    project_db: Database | None = None
+    try:
+        if project_db_path.is_file():
+            project_db = Database(project_db_path, read_only=True)
+        proj_blobs = BlobStore(project_blobs_dir) if project_blobs_dir.is_dir() else None
+        glob_blobs = BlobStore(global_blobs_dir) if global_blobs_dir.is_dir() else None
+        _assert_no_nda_leak_in_object(
+            text,
+            label=label,
             project_db=project_db,
             project_blobs=proj_blobs,
             global_blobs=glob_blobs,

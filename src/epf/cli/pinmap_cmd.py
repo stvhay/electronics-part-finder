@@ -24,12 +24,12 @@ from epf.core.db import (
     resolve_project_db_path,
 )
 from epf.core.models import EnvelopeMeta, ExitCode, Scope, SourceTier, VerificationStatus
-from epf.silicon_truth.parsers.bsdl import BsdlParseError, parse_bsdl_file
-from epf.silicon_truth.parsers.ibis import IbisParseError, parse_ibis_file
+from epf.silicon_truth.parsers.bsdl import BsdlParseError, parse_bsdl_text
+from epf.silicon_truth.parsers.ibis import IbisParseError, parse_ibis_text
 from epf.silicon_truth.parsers.pinmux import (
     PinmuxParseError,
-    parse_pinmux_csv_file,
-    parse_pinmux_xml_file,
+    parse_pinmux_csv_text,
+    parse_pinmux_xml_text,
 )
 from epf.silicon_truth.pinmap_models import (
     DefectSeverity,
@@ -48,6 +48,7 @@ from epf.silicon_truth.pinmap_store import (
 )
 from epf.silicon_truth.service import (
     assert_global_pinmap_non_nda,
+    assert_global_text_non_nda,
     is_digest_project_only,
     resolve_pinmap_put_scope,
 )
@@ -342,16 +343,18 @@ def pinmap_import(
                     "Refusing to copy project-local NDA file into global storage; "
                     "use --scope project or 'epf part promote --confirm-public'."
                 )
-            hasher = hashlib.sha256()
-            with resolved_file.open("rb") as fh:
-                for chunk in iter(lambda: fh.read(65536), b""):
-                    hasher.update(chunk)
+        # Read a single immutable snapshot so validation, parsing, and persistence
+        # always operate on identical bytes (no TOCTOU window).
+        raw_bytes = resolved_file.read_bytes()
+        source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        if resolved_scope == Scope.GLOBAL:
             ro_proj: Database | None = None
             try:
                 if project_db_path.is_file():
                     ro_proj = Database(project_db_path, read_only=True)
                 if is_digest_project_only(
-                    hasher.hexdigest(),
+                    source_sha256,
                     project_db=ro_proj,
                     project_blobs=BlobStore(project_blobs_dir)
                     if project_blobs_dir.is_dir()
@@ -365,6 +368,13 @@ def pinmap_import(
             finally:
                 if ro_proj is not None:
                     ro_proj.close()
+            assert_global_text_non_nda(
+                raw_text,
+                label="PinMap import source",
+                project_db_path=project_db_path,
+                project_blobs_dir=project_blobs_dir,
+                global_blobs_dir=global_blobs_dir,
+            )
     except (ValueError, sqlite3.DatabaseError, OSError) as exc:
         code = (
             ExitCode.CONFIG_ERROR
@@ -387,7 +397,7 @@ def pinmap_import(
 
     try:
         # Resolve key and optional merge base read-only, then parse and validate
-        # completely BEFORE copying blobs or writing to target DB.
+        # completely from the immutable snapshot BEFORE persisting anything.
         key = mpn.strip()
         existing: PinMap | None = None
         if target_db_path.is_file():
@@ -397,33 +407,37 @@ def pinmap_import(
                     existing = get_pinmap(ro_target, key, package, scope=resolved_scope)
 
         if fmt_norm == "bsdl":
-            parsed = parse_bsdl_file(
-                resolved_file,
+            parsed = parse_bsdl_text(
+                raw_text,
                 base_electrical_key=key,
                 package_code=package,
+                source_doc_sha256=source_sha256,
                 scope=resolved_scope,
                 pin_map_name=pin_map_name,
             )
         elif fmt_norm == "ibis":
-            parsed = parse_ibis_file(
-                resolved_file,
+            parsed = parse_ibis_text(
+                raw_text,
                 base_electrical_key=key,
                 package_code=package,
                 component_name=component,
+                source_doc_sha256=source_sha256,
                 scope=resolved_scope,
             )
         elif fmt_norm == "pinmux_xml":
-            parsed = parse_pinmux_xml_file(
-                resolved_file,
+            parsed = parse_pinmux_xml_text(
+                raw_text,
                 base_electrical_key=key,
                 package_code=package,
+                source_doc_sha256=source_sha256,
                 scope=resolved_scope,
             )
         else:
-            parsed = parse_pinmux_csv_file(
-                resolved_file,
+            parsed = parse_pinmux_csv_text(
+                raw_text,
                 base_electrical_key=key,
                 package_code=package,
+                source_doc_sha256=source_sha256,
                 scope=resolved_scope,
             )
 
@@ -444,7 +458,7 @@ def pinmap_import(
         with Database(target_db_path) as db:
             db.migrate()
             blobs = BlobStore(target_blobs_dir)
-            blob_rec = blobs.put_file(resolved_file)
+            blob_rec = blobs.put_bytes(raw_bytes)
             db.register_blob(
                 sha256=blob_rec.sha256,
                 size_bytes=blob_rec.size_bytes,
