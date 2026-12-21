@@ -1,0 +1,91 @@
+{
+  "Errors": [],
+  "SearchResults": {
+    "NumberOfResult": 1,
+    "Parts": [
+      {
+        "Availability": "2,450 In Stock",
+        "AvailabilityInStock": "2450",
+        "Category": "Switching Voltage Regulators",
+        "DataSheetUrl": "https://www.mouser.com/datasheet/2/405/tps62840-example.pdf",
+        "Description": "Switching Voltage Regulators 60nA Ultra-Low Iq Step-Down Converter",
+        "FactoryStock": "0",
+        "LeadTime": "10 Days",
+        "LifecycleStatus": "Not Recommended for New Designs",
+        "Manufacturer": "Texas Instruments",
+        "ManufacturerPartNumber": "TPS62840YBGR",
+        "Min": "1",
+        "MouserPartNumber": "595-TPS62840YBGR",
+        "Mult": "1",
+        "PriceBreaks": [
+          {
+            "Quantity": 1,
+            "Price": "$1.8900",
+            "Currency": "USD"
+          },
+          {
+            "Quantity": 100,
+            "Price": "€1,42",
+            "Currency": "EUR"
+          },
+          {
+            "Quantity": 1000,
+            "Price": "bad-price",
+            "Currency": "USD"
+          }
+        ],
+        "ProductAttributes": [
+          {
+            "AttributeName": "Packaging",
+            "AttributeValue": "Cut Tape"
+          },
+          {
+            "AttributeName": "Package / Case",
+            "AttributeValue": "DSBGA-6"
+          },
+          {
+            "AttributeName": "Topology",
+            "AttributeValue": "Buck"
+          },
+          {
+            "AttributeName": "Input Voltage",
+            "AttributeValue": "1.8 V to 6.5 V"
+          },
+          {
+            "AttributeName": "Output Voltage",
+            "AttributeValue": "0.8 V to 3.6 V"
+          },
+          {
+            "AttributeName": "Output Current",
+            "AttributeValue": "750 mA"
+          },
+          {
+            "AttributeName": "Switching Frequency",
+            "AttributeValue": "1.8 MHz"
+          },
+          {
+            "AttributeName": "Operating Temperature Range",
+            "AttributeValue": "-40 C to +125 C"
+          },
+          {
+            "AttributeName": "Height",
+            "AttributeValue": "0.5 mm"
+          },
+          {
+            "AttributeName": "Qualification",
+            "AttributeValue": "AEC-Q100"
+          },
+          {
+            "AttributeName": "Moisture Sensitive",
+            "AttributeValue": "Level 1"
+          }
+        ],
+        "ProductDetailUrl": "https://www.mouser.com/ProductDetail/Texas-Instruments/TPS62840YBGR",
+        "Reeling": true,
+        "ROHSStatus": "RoHS Compliant",
+        "SuggestedReplacement": "TPS62840DLCR, 595-TPS62842DGRR",
+        "IsDiscontinued": "false"
+      }
+    ]
+  }
+}
