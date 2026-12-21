@@ -1,0 +1,1347 @@
+"""Typer CLI subcommands for datasheets, quote-verified specs, and NDA custom parts."""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Annotated, Any
+
+import orjson
+import typer
+from pydantic import ValidationError
+
+from epf.cli.output import emit_envelope, should_emit_json
+from epf.core.blobs import BlobError, BlobStore, validate_sha256
+from epf.core.config import ConfigError, expand_user_path, load_config
+from epf.core.db import (
+    Database,
+    resolve_epf_home,
+    resolve_project_blobs_dir,
+    resolve_project_db_path,
+)
+from epf.core.models import (
+    CanonicalPart,
+    EnvelopeMeta,
+    ExitCode,
+    Scope,
+    SpecClaim,
+    VerificationStatus,
+)
+from epf.silicon_truth.nda import add_custom_part, load_merged_part, promote_part
+from epf.silicon_truth.pdf_indexer import (
+    DEFAULT_MAX_SLICE_PAGES,
+    DatasheetError,
+    DatasheetFetchError,
+    DatasheetNotIndexedError,
+    fetch_datasheet,
+    index_datasheet,
+    locate_in_datasheet,
+    parse_page_spec,
+    slice_datasheet,
+)
+from epf.silicon_truth.specs import (
+    ALLOWED_SPEC_PUT_TIERS,
+    SpecService,
+    SpecVerificationError,
+)
+
+datasheet_app = typer.Typer(
+    name="datasheet",
+    help="Fetch, index, locate, and slice PDF datasheets.",
+    no_args_is_help=True,
+)
+
+spec_app = typer.Typer(
+    name="spec",
+    help="Read, quote-verify, resolve, and audit SpecClaims.",
+    no_args_is_help=True,
+)
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)
+
+
+def _resolve_json_output(*, json_flag: bool, fmt: str | None, started: float, title: str) -> bool:
+    try:
+        return should_emit_json(json_flag=json_flag, fmt=fmt)
+    except ValueError as exc:
+        emit_envelope(
+            {"error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_flag or not sys.stdout.isatty(),
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        raise AssertionError("unreachable") from None
+
+
+def _fail(
+    message: str,
+    *,
+    started: float,
+    json_out: bool,
+    title: str,
+    exit_code: ExitCode,
+    code: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    payload: dict[str, Any] = {"error": message}
+    if code is not None:
+        payload["code"] = code
+    if details:
+        payload["details"] = details
+    emit_envelope(
+        payload,
+        ok=False,
+        warnings=[message],
+        meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+        json_output=json_out,
+        title=title,
+        exit_code=exit_code,
+    )
+
+
+def _resolve_global_paths() -> tuple[Path, Path]:
+    cfg = load_config()
+    epf_home = expand_user_path(cfg.epf_home if cfg.epf_home is not None else resolve_epf_home())
+    return (epf_home / "kb.sqlite", epf_home / "blobs")
+
+
+def _open_global_store() -> tuple[Database, BlobStore]:
+    db_path, blobs_dir = _resolve_global_paths()
+    db = Database(db_path)
+    db.migrate()
+    return (db, BlobStore(blobs_dir))
+
+
+def _open_optional_global_store(
+    *,
+    read_only: bool = True,
+) -> tuple[Database | None, BlobStore | None]:
+    db_path, blobs_dir = _resolve_global_paths()
+    if not db_path.is_file():
+        return (None, None)
+    db = Database(db_path, read_only=read_only)
+    if not read_only:
+        db.migrate()
+    return (db, BlobStore(blobs_dir))
+
+
+def _open_optional_project_store(
+    project_root: Path | None,
+    *,
+    create: bool = False,
+    read_only: bool = False,
+) -> tuple[Database | None, BlobStore | None]:
+    db_path = resolve_project_db_path(project_root)
+    blobs_dir = resolve_project_blobs_dir(project_root)
+    if not create and not db_path.is_file():
+        return (None, None)
+    eff_ro = read_only and not create
+    db = Database(db_path, read_only=eff_ro)
+    if not eff_ro:
+        db.migrate()
+    return (db, BlobStore(blobs_dir))
+
+
+def _parse_scope(raw: str) -> Scope:
+    norm = raw.strip().lower()
+    if norm == Scope.GLOBAL.value:
+        return Scope.GLOBAL
+    if norm == Scope.PROJECT.value:
+        return Scope.PROJECT
+    raise ValueError(f"Invalid scope {raw!r}; expected 'global' or 'project'.")
+
+
+def _is_sha256(value: str) -> bool:
+    try:
+        validate_sha256(value)
+    except BlobError:
+        return False
+    return True
+
+
+def _resolve_doc_target(
+    target: str,
+    *,
+    global_db: Database | None,
+    global_blobs: BlobStore | None,
+    project_db: Database | None,
+    project_blobs: BlobStore | None,
+) -> tuple[str, Database, BlobStore, CanonicalPart | None]:
+    """Resolve a target SHA-256 or MPN to ``(sha256, owning_db, owning_blobs, part)``."""
+    raw = target.strip()
+    if _is_sha256(raw):
+        digest = validate_sha256(raw)
+        if project_db is not None and project_blobs is not None:
+            has_proj_doc = (
+                project_db.connection.execute(
+                    "SELECT 1 FROM datasheet_documents WHERE sha256 = ?", (digest,)
+                ).fetchone()
+                is not None
+            )
+            if has_proj_doc or project_blobs.exists(digest):
+                return (digest, project_db, project_blobs, None)
+        if global_db is not None and global_blobs is not None:
+            return (digest, global_db, global_blobs, None)
+        raise ValueError(f"Datasheet {digest} not found in any existing database.")
+
+    part = load_merged_part(raw, global_db=global_db, project_db=project_db)
+    if part is None:
+        raise ValueError(f"Unknown part or SHA-256 digest: {target!r}")
+    if not part.primary_datasheet_sha256:
+        raise ValueError(
+            f"Part {part.mpn_display!r} has no stored datasheet SHA-256; run `epf datasheet fetch`."
+        )
+    if part.scope == Scope.PROJECT and project_db is not None and project_blobs is not None:
+        return (part.primary_datasheet_sha256, project_db, project_blobs, part)
+    if global_db is not None and global_blobs is not None:
+        return (part.primary_datasheet_sha256, global_db, global_blobs, part)
+    raise ValueError(f"Global database does not exist for part {part.mpn_display!r}.")
+
+
+def _resolve_subject_key(
+    target: str,
+    *,
+    global_db: Database | None,
+    project_db: Database | None,
+) -> tuple[str, CanonicalPart | None]:
+    part = load_merged_part(target, global_db=global_db, project_db=project_db)
+    if part is not None:
+        return (part.base_electrical_key, part)
+    return (target.strip(), None)
+
+
+def _load_claims_payload(
+    *,
+    claims_arg: str | None,
+    file_arg: Path | None,
+    default_subject_key: str,
+    default_scope: Scope,
+) -> list[SpecClaim]:
+    raw_bytes: bytes
+    if file_arg is not None:
+        if not file_arg.is_file():
+            raise ValueError(f"Claims JSON file not found: {file_arg}")
+        raw_bytes = file_arg.read_bytes()
+    elif claims_arg is not None:
+        stripped = claims_arg.strip()
+        if stripped.startswith("@"):
+            path = Path(stripped[1:]).expanduser()
+            if not path.is_file():
+                raise ValueError(f"Claims JSON file not found: {path}")
+            raw_bytes = path.read_bytes()
+        elif not stripped.startswith(("{", "[")) and Path(stripped).expanduser().is_file():
+            raw_bytes = Path(stripped).expanduser().read_bytes()
+        else:
+            raw_bytes = stripped.encode("utf-8")
+    else:
+        raise ValueError("Provide either --claims <json|@file> or --file <path>.")
+
+    try:
+        parsed = orjson.loads(raw_bytes)
+    except orjson.JSONDecodeError as exc:
+        raise ValueError(f"Malformed claims JSON: {exc}") from exc
+
+    raw_items: list[Any]
+    if isinstance(parsed, dict):
+        raw_items = [parsed]
+    elif isinstance(parsed, list):
+        raw_items = parsed
+    else:
+        raise ValueError("Claims JSON must be a claim object or a list of claim objects.")
+
+    claims: list[SpecClaim] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            raise ValueError("Each entry in claims JSON must be an object.")
+        payload = dict(item)
+        payload.setdefault("subject_key", default_subject_key)
+        payload.setdefault("scope", default_scope.value)
+        try:
+            claim = SpecClaim.model_validate(payload)
+        except ValidationError as exc:
+            raise ValueError(f"Invalid SpecClaim schema: {exc}") from exc
+        if claim.source_tier not in ALLOWED_SPEC_PUT_TIERS:
+            raise SpecVerificationError(
+                "DISALLOWED_SOURCE_TIER",
+                (
+                    f"spec put only accepts source_tier in "
+                    f"{sorted(t.value for t in ALLOWED_SPEC_PUT_TIERS)}; "
+                    f"got {claim.source_tier.value!r}."
+                ),
+                details={
+                    "subject_key": claim.subject_key,
+                    "attr_key": claim.attr_key,
+                    "source_tier": claim.source_tier.value,
+                    "allowed_tiers": sorted(t.value for t in ALLOWED_SPEC_PUT_TIERS),
+                },
+            )
+        claims.append(
+            claim.model_copy(update={"verification_status": VerificationStatus.UNVERIFIED})
+        )
+    return claims
+
+
+@datasheet_app.command("fetch")
+def datasheet_fetch_cmd(
+    source: Annotated[
+        str,
+        typer.Argument(
+            help="PDF URL, local file path, or MPN with a stored primary_datasheet_url."
+        ),
+    ],
+    mpn: Annotated[
+        str | None,
+        typer.Option("--mpn", help="Optional MPN to link primary_datasheet_sha256."),
+    ] = None,
+    scope: Annotated[
+        str,
+        typer.Option("--scope", help="Storage scope: global or project."),
+    ] = "global",
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+    ] = None,
+    json_flag: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON envelope."),
+    ] = False,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: json or table."),
+    ] = None,
+) -> None:
+    """Download or ingest a PDF datasheet into the content-addressed BlobStore."""
+    started = time.perf_counter()
+    title = "epf datasheet fetch"
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    try:
+        target_scope = _parse_scope(scope)
+    except ValueError as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
+
+    global_db: Database | None = None
+    project_db: Database | None = None
+    try:
+        if target_scope == Scope.PROJECT:
+            project_db, project_blobs = _open_optional_project_store(project_root, create=True)
+            assert project_db is not None and project_blobs is not None
+            target_db, target_blobs = project_db, project_blobs
+        else:
+            global_db, global_blobs = _open_global_store()
+            target_db, target_blobs = global_db, global_blobs
+
+        fetch_target: str | Path = source
+        linked_part: CanonicalPart | None = None
+
+        # If source is not an HTTP URL and not an existing local file, check if it's an MPN.
+        is_url = source.strip().lower().startswith(("http://", "https://"))
+        is_local = not is_url and Path(source).expanduser().is_file()
+        if not is_url and not is_local:
+            part = load_merged_part(source, global_db=target_db, project_db=project_db)
+            if part is not None and part.primary_datasheet_url:
+                fetch_target = part.primary_datasheet_url
+                linked_part = part
+
+        sha256, size_bytes, rel_path = fetch_datasheet(
+            fetch_target,
+            target_blobs,
+            db=target_db,
+            scope=target_scope,
+        )
+
+        if mpn is not None:
+            linked_part = load_merged_part(mpn, global_db=target_db, project_db=project_db)
+        if linked_part is not None:
+            updated = linked_part.model_copy(update={"primary_datasheet_sha256": sha256})
+            target_db.upsert_part(updated)
+
+        emit_envelope(
+            {
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+                "rel_path": rel_path,
+                "scope": target_scope.value,
+                "linked_part_id": linked_part.part_id if linked_part else None,
+            },
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+        )
+    except ConfigError as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    except sqlite3.DatabaseError as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    except DatasheetFetchError as exc:
+        is_net = "Failed to download" in str(exc)
+        code = ExitCode.UPSTREAM_ERROR if is_net else ExitCode.USAGE_ERROR
+        _fail(str(exc), started=started, json_out=json_out, title=title, exit_code=code)
+    finally:
+        if global_db is not None:
+            global_db.close()
+        if project_db is not None:
+            project_db.close()
+
+
+@datasheet_app.command("index")
+def datasheet_index_cmd(
+    target: Annotated[str, typer.Argument(help="Datasheet SHA-256 digest or part MPN.")],
+    scope: Annotated[
+        str | None,
+        typer.Option("--scope", help="Optional explicit scope: global or project."),
+    ] = None,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+    ] = None,
+    json_flag: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON envelope."),
+    ] = False,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: json or table."),
+    ] = None,
+) -> None:
+    """Index a fetched datasheet PDF into SQLite FTS5 tables."""
+    started = time.perf_counter()
+    title = "epf datasheet index"
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    explicit_scope: Scope | None = None
+    if scope is not None:
+        try:
+            explicit_scope = _parse_scope(scope)
+        except ValueError as exc:
+            _fail(
+                str(exc),
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+            return
+
+    global_db: Database | None = None
+    global_blobs: BlobStore | None = None
+    project_db: Database | None = None
+    project_blobs: BlobStore | None = None
+    try:
+        if explicit_scope == Scope.PROJECT:
+            project_db, project_blobs = _open_optional_project_store(project_root, create=True)
+        elif explicit_scope == Scope.GLOBAL:
+            global_db, global_blobs = _open_global_store()
+        else:
+            project_db, project_blobs = _open_optional_project_store(project_root, create=False)
+            global_db, global_blobs = _open_optional_global_store(read_only=False)
+            if global_db is None and _is_sha256(target):
+                _g_db_path, g_blobs_dir = _resolve_global_paths()
+                if BlobStore(g_blobs_dir).exists(validate_sha256(target)):
+                    global_db, global_blobs = _open_global_store()
+        sha256, target_db, target_blobs, part = _resolve_doc_target(
+            target,
+            global_db=global_db,
+            global_blobs=global_blobs,
+            project_db=project_db,
+            project_blobs=project_blobs,
+        )
+        doc_scope = explicit_scope or (
+            Scope.PROJECT if (project_db is not None and target_db is project_db) else Scope.GLOBAL
+        )
+        if doc_scope == Scope.PROJECT and project_db is not None and project_blobs is not None:
+            target_db, target_blobs = project_db, project_blobs
+
+        result = index_datasheet(
+            target_db,
+            target_blobs,
+            sha256,
+            part_id=part.part_id if part else None,
+            subject_key=part.base_electrical_key if part else None,
+            scope=doc_scope,
+            source_url=part.primary_datasheet_url if part else None,
+        )
+        emit_envelope(
+            result.model_dump(mode="json"),
+            warnings=result.warnings,
+            meta=EnvelopeMeta(cache_hit=result.already_indexed, timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+        )
+    except (ConfigError, sqlite3.DatabaseError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    except (ValueError, BlobError, DatasheetError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    finally:
+        if global_db is not None:
+            global_db.close()
+        if project_db is not None:
+            project_db.close()
+
+
+@datasheet_app.command("locate")
+def datasheet_locate_cmd(
+    target: Annotated[str, typer.Argument(help="Datasheet SHA-256 digest or part MPN.")],
+    query: Annotated[str, typer.Argument(help="Search terms (e.g., 'RDS(on) 1.8V').")],
+    limit: Annotated[int, typer.Option("--limit", min=1, max=50, help="Max page hits.")] = 5,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+    ] = None,
+    json_flag: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON envelope."),
+    ] = False,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: json or table."),
+    ] = None,
+) -> None:
+    """Locate relevant pages and TOC sections in an indexed datasheet via FTS5."""
+    started = time.perf_counter()
+    title = "epf datasheet locate"
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    global_db: Database | None = None
+    project_db: Database | None = None
+    try:
+        global_db, global_blobs = _open_optional_global_store(read_only=True)
+        project_db, project_blobs = _open_optional_project_store(
+            project_root, create=False, read_only=True
+        )
+        sha256, target_db, _target_blobs, _part = _resolve_doc_target(
+            target,
+            global_db=global_db,
+            global_blobs=global_blobs,
+            project_db=project_db,
+            project_blobs=project_blobs,
+        )
+        result = locate_in_datasheet(target_db, sha256, query, limit=limit)
+        emit_envelope(
+            result.model_dump(mode="json"),
+            warnings=result.warnings,
+            meta=EnvelopeMeta(cache_hit=True, timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+        )
+    except (ConfigError, sqlite3.DatabaseError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    except (ValueError, BlobError, DatasheetNotIndexedError, DatasheetError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    finally:
+        if global_db is not None:
+            global_db.close()
+        if project_db is not None:
+            project_db.close()
+
+
+@datasheet_app.command("slice")
+def datasheet_slice_cmd(
+    target: Annotated[str, typer.Argument(help="Datasheet SHA-256 digest or part MPN.")],
+    pages: Annotated[
+        str,
+        typer.Option("--pages", help="1-indexed page spec (e.g., '2' or '1,3-5')."),
+    ],
+    dpi: Annotated[int, typer.Option("--dpi", min=72, max=600, help="PNG render DPI.")] = 200,
+    tables: Annotated[
+        bool,
+        typer.Option("--tables/--no-tables", help="Extract tables on sliced pages."),
+    ] = True,
+    png: Annotated[
+        bool,
+        typer.Option("--png/--no-png", help="Render high-DPI PNG crops into BlobStore."),
+    ] = True,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+    ] = None,
+    json_flag: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON envelope."),
+    ] = False,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: json or table."),
+    ] = None,
+) -> None:
+    """Slice text, extracted tables, and high-DPI PNG renders for selected datasheet pages."""
+    started = time.perf_counter()
+    title = "epf datasheet slice"
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    try:
+        page_nums = parse_page_spec(pages, max_pages=DEFAULT_MAX_SLICE_PAGES)
+    except ValueError as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
+
+    global_db: Database | None = None
+    global_blobs: BlobStore | None = None
+    project_db: Database | None = None
+    project_blobs: BlobStore | None = None
+    try:
+        project_db, project_blobs = _open_optional_project_store(project_root, create=False)
+        resolved_in_project = False
+        if project_db is not None and project_blobs is not None:
+            try:
+                sha256, target_db, target_blobs, _part = _resolve_doc_target(
+                    target,
+                    global_db=None,
+                    global_blobs=None,
+                    project_db=project_db,
+                    project_blobs=project_blobs,
+                )
+                resolved_in_project = True
+            except ValueError:
+                resolved_in_project = False
+
+        if not resolved_in_project:
+            global_db, global_blobs = _open_optional_global_store(read_only=False)
+            sha256, target_db, target_blobs, _part = _resolve_doc_target(
+                target,
+                global_db=global_db,
+                global_blobs=global_blobs,
+                project_db=project_db,
+                project_blobs=project_blobs,
+            )
+        sliced = slice_datasheet(
+            target_db,
+            target_blobs,
+            sha256,
+            page_nums,
+            dpi=dpi,
+            include_tables=tables,
+            render_png=png,
+            max_pages=DEFAULT_MAX_SLICE_PAGES,
+        )
+        emit_envelope(
+            sliced.model_dump(mode="json"),
+            warnings=sliced.warnings,
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+        )
+    except (ConfigError, sqlite3.DatabaseError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    except (ValueError, BlobError, DatasheetError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    finally:
+        if global_db is not None:
+            global_db.close()
+        if project_db is not None:
+            project_db.close()
+
+
+@spec_app.command("get")
+def spec_get_cmd(
+    target: Annotated[str, typer.Argument(help="Part MPN or canonical subject_key.")],
+    attr: Annotated[
+        str | None, typer.Option("--attr", help="Filter by canonical attr_key.")
+    ] = None,
+    package: Annotated[
+        str | None, typer.Option("--package", help="Filter by package_code.")
+    ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict", help="Exit with code 3 if unresolved spec conflicts exist."),
+    ] = False,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+    ] = None,
+    json_flag: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON envelope."),
+    ] = False,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: json or table."),
+    ] = None,
+) -> None:
+    """Retrieve merged SpecClaim groups (project overlay over global KB)."""
+    started = time.perf_counter()
+    title = "epf spec get"
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    global_db: Database | None = None
+    project_db: Database | None = None
+    try:
+        global_db, _global_blobs = _open_optional_global_store(read_only=True)
+        project_db, _project_blobs = _open_optional_project_store(
+            project_root, create=False, read_only=True
+        )
+        subject_key, _part = _resolve_subject_key(
+            target, global_db=global_db, project_db=project_db
+        )
+        groups = SpecService.get_specs(
+            subject_key,
+            global_db=global_db,
+            project_db=project_db,
+            attr_key=attr,
+            package_code=package,
+        )
+        conflicted = [g for g in groups if g.has_conflict]
+        warnings = [
+            f"SPEC_CONFLICT: {g.subject_key} {g.attr_key} has "
+            f"{len(g.active_claims)} conflicting active claims."
+            for g in conflicted
+        ]
+        exit_code = ExitCode.GATE_FAIL if (strict and conflicted) else ExitCode.OK
+        emit_envelope(
+            {
+                "subject_key": subject_key,
+                "groups": [g.model_dump(mode="json") for g in groups],
+                "conflict_count": len(conflicted),
+            },
+            ok=(exit_code == ExitCode.OK),
+            warnings=warnings,
+            meta=EnvelopeMeta(cache_hit=True, timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+            exit_code=exit_code,
+        )
+    except (ConfigError, sqlite3.DatabaseError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    finally:
+        if global_db is not None:
+            global_db.close()
+        if project_db is not None:
+            project_db.close()
+
+
+@spec_app.command("put")
+def spec_put_cmd(
+    target: Annotated[str, typer.Argument(help="Part MPN or canonical subject_key.")],
+    claims: Annotated[
+        str | None,
+        typer.Option("--claims", help="Inline JSON claim/list or @path/to/claims.json."),
+    ] = None,
+    file: Annotated[
+        Path | None,
+        typer.Option("--file", help="Path to a JSON file containing claim object or list."),
+    ] = None,
+    require_verified: Annotated[
+        bool,
+        typer.Option(
+            "--require-verified",
+            help="Reject claims (exit 2) if verbatim quote verification fails or CMap is corrupt.",
+        ),
+    ] = False,
+    category: Annotated[
+        str | None,
+        typer.Option("--category", help="Optional category_id for attribute tolerance lookup."),
+    ] = None,
+    scope: Annotated[
+        str | None,
+        typer.Option("--scope", help="Target scope: global or project."),
+    ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict", help="Exit with code 3 if newly inserted claims create conflicts."
+        ),
+    ] = False,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+    ] = None,
+    json_flag: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON envelope."),
+    ] = False,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: json or table."),
+    ] = None,
+) -> None:
+    """Validate, physics-check, quote-verify, and write SpecClaims."""
+    started = time.perf_counter()
+    title = "epf spec put"
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    explicit_scope: Scope | None = None
+    if scope is not None:
+        try:
+            explicit_scope = _parse_scope(scope)
+        except ValueError as exc:
+            _fail(
+                str(exc),
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+            return
+
+    global_db: Database | None = None
+    project_db: Database | None = None
+    try:
+        if explicit_scope == Scope.PROJECT:
+            project_db, project_blobs = _open_optional_project_store(project_root, create=True)
+            assert project_db is not None and project_blobs is not None
+            target_db, target_blobs = project_db, project_blobs
+            subject_key, part = _resolve_subject_key(
+                target, global_db=None, project_db=project_db
+            )
+            eff_scope = Scope.PROJECT
+        elif explicit_scope == Scope.GLOBAL:
+            global_db, global_blobs = _open_global_store()
+            subject_key, part = _resolve_subject_key(
+                target, global_db=global_db, project_db=None
+            )
+            target_db, target_blobs = global_db, global_blobs
+            eff_scope = Scope.GLOBAL
+        else:
+            project_db, project_blobs = _open_optional_project_store(project_root, create=False)
+            proj_part = (
+                load_merged_part(target, global_db=None, project_db=project_db)
+                if project_db is not None
+                else None
+            )
+            if (
+                proj_part is not None
+                and proj_part.scope == Scope.PROJECT
+                and project_db is not None
+                and project_blobs is not None
+            ):
+                target_db, target_blobs = project_db, project_blobs
+                subject_key, part = proj_part.base_electrical_key, proj_part
+                eff_scope = Scope.PROJECT
+            else:
+                global_db, global_blobs = _open_global_store()
+                subject_key, part = _resolve_subject_key(
+                    target, global_db=global_db, project_db=project_db
+                )
+                target_db, target_blobs = global_db, global_blobs
+                eff_scope = Scope.GLOBAL
+
+        parsed_claims = _load_claims_payload(
+            claims_arg=claims,
+            file_arg=file,
+            default_subject_key=subject_key,
+            default_scope=eff_scope,
+        )
+        eff_category = category or (part.category if part is not None else None)
+
+        result = SpecService.put_specs(
+            parsed_claims,
+            db=target_db,
+            blobs=target_blobs,
+            require_verified=require_verified,
+            category_id=eff_category,
+            target_scope=eff_scope,
+        )
+        warnings = list(result.warnings)
+        if result.has_conflicts:
+            warnings.append(
+                f"SPEC_CONFLICT: one or more claims for {subject_key} conflict with active claims."
+            )
+        exit_code = ExitCode.GATE_FAIL if (strict and result.has_conflicts) else ExitCode.OK
+        emit_envelope(
+            result.model_dump(mode="json"),
+            ok=(exit_code == ExitCode.OK),
+            warnings=warnings,
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+            exit_code=exit_code,
+        )
+    except SpecVerificationError as exc:
+        _fail(
+            exc.message,
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+            code=exc.code,
+            details=exc.details,
+        )
+    except ValueError as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    except (ConfigError, sqlite3.DatabaseError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    finally:
+        if global_db is not None:
+            global_db.close()
+        if project_db is not None:
+            project_db.close()
+
+
+@spec_app.command("verify")
+def spec_verify_cmd(
+    claim_id: Annotated[str, typer.Argument(help="SpecClaim ID to accept or reject.")],
+    accept: Annotated[
+        bool,
+        typer.Option("--accept/--reject", help="Accept (default) or reject the specified claim."),
+    ] = True,
+    reject_id: Annotated[
+        list[str] | None,
+        typer.Option("--reject-id", help="Explicit sibling claim ID(s) to supersede on accept."),
+    ] = None,
+    note: Annotated[str | None, typer.Option("--note", help="Audit resolution note.")] = None,
+    scope: Annotated[
+        str | None,
+        typer.Option("--scope", help="Optional explicit scope: global or project."),
+    ] = None,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+    ] = None,
+    json_flag: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON envelope."),
+    ] = False,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: json or table."),
+    ] = None,
+) -> None:
+    """Resolve a SpecClaim conflict while preserving complete audit history."""
+    started = time.perf_counter()
+    title = "epf spec verify"
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    explicit_scope: Scope | None = None
+    if scope is not None:
+        try:
+            explicit_scope = _parse_scope(scope)
+        except ValueError as exc:
+            _fail(
+                str(exc),
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+            return
+
+    global_db: Database | None = None
+    project_db: Database | None = None
+    try:
+        if explicit_scope == Scope.PROJECT:
+            project_db, _pb = _open_optional_project_store(project_root, create=False)
+            if project_db is None:
+                raise ValueError("Project-local database (.epf/local.sqlite) does not exist.")
+            target_db = project_db
+        elif explicit_scope == Scope.GLOBAL:
+            global_db, _gb = _open_optional_global_store(read_only=False)
+            if global_db is None:
+                raise ValueError("Global database (kb.sqlite) does not exist.")
+            target_db = global_db
+        else:
+            project_db, _pb = _open_optional_project_store(project_root, create=False)
+            if project_db is not None and project_db.get_claim(claim_id) is not None:
+                target_db = project_db
+            else:
+                global_db, _gb = _open_optional_global_store(read_only=False)
+                if global_db is None:
+                    raise ValueError(f"Claim not found: {claim_id!r}")
+                target_db = global_db
+
+        if accept:
+            group = SpecService.verify_spec(
+                target_db,
+                claim_id,
+                reject_ids=reject_id,
+                note=note,
+            )
+        else:
+            group = SpecService.reject_spec(target_db, claim_id, note=note)
+
+        emit_envelope(
+            group.model_dump(mode="json"),
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+        )
+    except ValueError as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    except (ConfigError, sqlite3.DatabaseError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    finally:
+        if global_db is not None:
+            global_db.close()
+        if project_db is not None:
+            project_db.close()
+
+
+@spec_app.command("conflicts")
+def spec_conflicts_cmd(
+    target: Annotated[
+        str | None,
+        typer.Argument(help="Optional MPN or subject_key to filter conflicts."),
+    ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict", help="Exit with code 3 if any active conflicts exist."),
+    ] = False,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+    ] = None,
+    json_flag: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON envelope."),
+    ] = False,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: json or table."),
+    ] = None,
+) -> None:
+    """List all active conflicted SpecClaim groups across global and project scopes."""
+    started = time.perf_counter()
+    title = "epf spec conflicts"
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+    global_db: Database | None = None
+    project_db: Database | None = None
+    try:
+        global_db, _gb = _open_optional_global_store(read_only=True)
+        project_db, _pb = _open_optional_project_store(
+            project_root, create=False, read_only=True
+        )
+        subject_key: str | None = None
+        if target is not None:
+            subject_key, _part = _resolve_subject_key(
+                target, global_db=global_db, project_db=project_db
+            )
+
+        conflicts = SpecService.list_conflicts(
+            global_db,
+            project_db=project_db,
+            subject_key=subject_key,
+        )
+        warnings = [
+            f"SPEC_CONFLICT: {g.subject_key} {g.attr_key} ({len(g.active_claims)} active claims)"
+            for g in conflicts
+        ]
+        exit_code = ExitCode.GATE_FAIL if (strict and conflicts) else ExitCode.OK
+        emit_envelope(
+            {
+                "subject_key": subject_key,
+                "conflict_count": len(conflicts),
+                "conflicts": [g.model_dump(mode="json") for g in conflicts],
+            },
+            ok=(exit_code == ExitCode.OK),
+            warnings=warnings,
+            meta=EnvelopeMeta(cache_hit=True, timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+            exit_code=exit_code,
+        )
+    except (ConfigError, sqlite3.DatabaseError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    finally:
+        if global_db is not None:
+            global_db.close()
+        if project_db is not None:
+            project_db.close()
+
+
+def _register_part_nda_commands(part_app: typer.Typer) -> None:
+    @part_app.command("add-custom")
+    def part_add_custom_cmd(
+        manufacturer: Annotated[
+            str,
+            typer.Option("--manufacturer", help="Manufacturer name (e.g., 'Qualcomm')."),
+        ],
+        mpn: Annotated[
+            str,
+            typer.Option("--mpn", help="Manufacturer part number."),
+        ],
+        datasheet: Annotated[
+            Path | None,
+            typer.Option("--datasheet", help="Local PDF datasheet path."),
+        ] = None,
+        category: Annotated[
+            str | None,
+            typer.Option("--category", help="Optional category profile ID."),
+        ] = None,
+        package: Annotated[
+            str | None,
+            typer.Option("--package", help="Optional package code (e.g., 'BGA-196')."),
+        ] = None,
+        description: Annotated[
+            str | None,
+            typer.Option("--description", help="Short part description."),
+        ] = None,
+        scope: Annotated[
+            str,
+            typer.Option("--scope", help="Storage scope: project (default, NDA) or global."),
+        ] = "project",
+        project_root: Annotated[
+            Path | None,
+            typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+        ] = None,
+        json_flag: Annotated[
+            bool,
+            typer.Option("--json", help="Emit structured JSON envelope."),
+        ] = False,
+        fmt: Annotated[
+            str | None,
+            typer.Option("--format", help="Output format: json or table."),
+        ] = None,
+    ) -> None:
+        """Register a custom/NDA part (isolated in .epf/ when --scope project)."""
+        started = time.perf_counter()
+        title = "epf part add-custom"
+        json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+        try:
+            target_scope = _parse_scope(scope)
+        except ValueError as exc:
+            _fail(
+                str(exc),
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+            return
+
+        root = Path.cwd() if project_root is None else project_root
+        global_db: Database | None = None
+        try:
+            global_blobs: BlobStore | None = None
+            if target_scope == Scope.GLOBAL:
+                global_db, global_blobs = _open_global_store()
+
+            result = add_custom_part(
+                root,
+                manufacturer=manufacturer,
+                mpn=mpn,
+                datasheet_path=datasheet,
+                category=category,
+                package_code=package,
+                description=description,
+                scope=target_scope,
+                global_db=global_db,
+                global_blobs=global_blobs,
+            )
+            warnings = result.indexed_datasheet.warnings if result.indexed_datasheet else []
+            emit_envelope(
+                result.model_dump(mode="json"),
+                warnings=warnings,
+                meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+                json_output=json_out,
+                title=title,
+            )
+        except (ConfigError, sqlite3.DatabaseError) as exc:
+            _fail(
+                str(exc),
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.CONFIG_ERROR,
+            )
+        except (ValueError, DatasheetError, BlobError) as exc:
+            _fail(
+                str(exc),
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+        finally:
+            if global_db is not None:
+                global_db.close()
+
+    @part_app.command("promote")
+    def part_promote_cmd(
+        mpn: Annotated[str, typer.Argument(help="Project-scoped part MPN or subject key.")],
+        confirm_public: Annotated[
+            bool,
+            typer.Option(
+                "--confirm-public",
+                help="Explicitly confirm copying NDA/project artifacts into the global KB.",
+            ),
+        ] = False,
+        project_root: Annotated[
+            Path | None,
+            typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+        ] = None,
+        json_flag: Annotated[
+            bool,
+            typer.Option("--json", help="Emit structured JSON envelope."),
+        ] = False,
+        fmt: Annotated[
+            str | None,
+            typer.Option("--format", help="Output format: json or table."),
+        ] = None,
+    ) -> None:
+        """Promote a project-local/NDA part to the global KB (requires --confirm-public)."""
+        started = time.perf_counter()
+        title = "epf part promote"
+        json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
+
+        if not confirm_public:
+            _fail(
+                "Refusing to promote project-scoped/NDA part without --confirm-public.",
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.GATE_FAIL,
+                code="NDA_PROMOTE_CONFIRM_REQUIRED",
+            )
+            return
+
+        global_db: Database | None = None
+        project_db: Database | None = None
+        try:
+            project_db, project_blobs = _open_optional_project_store(project_root, create=False)
+            if project_db is None or project_blobs is None:
+                raise ValueError("Project-local database (.epf/local.sqlite) does not exist.")
+            global_db, global_blobs = _open_global_store()
+            result = promote_part(
+                mpn,
+                project_db=project_db,
+                project_blobs=project_blobs,
+                global_db=global_db,
+                global_blobs=global_blobs,
+                confirm_public=True,
+            )
+            emit_envelope(
+                result.model_dump(mode="json"),
+                meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+                json_output=json_out,
+                title=title,
+            )
+        except PermissionError as exc:
+            _fail(
+                str(exc),
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.GATE_FAIL,
+            )
+        except ValueError as exc:
+            _fail(
+                str(exc),
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+        except (ConfigError, sqlite3.DatabaseError) as exc:
+            _fail(
+                str(exc),
+                started=started,
+                json_out=json_out,
+                title=title,
+                exit_code=ExitCode.CONFIG_ERROR,
+            )
+        finally:
+            if global_db is not None:
+                global_db.close()
+            if project_db is not None:
+                project_db.close()
+
+
+def register_datasheet_commands(app: typer.Typer, part_app: typer.Typer) -> None:
+    """Attach ``datasheet`` and ``spec`` subapps to ``app``, and NDA commands to ``part_app``."""
+    app.add_typer(datasheet_app, name="datasheet")
+    app.add_typer(spec_app, name="spec")
+    _register_part_nda_commands(part_app)
