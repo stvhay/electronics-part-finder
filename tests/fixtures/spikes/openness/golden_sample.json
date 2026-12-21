@@ -1,0 +1,611 @@
+{
+  "spike": "S4",
+  "schema_version": "s4-openness-probe-v1",
+  "repos": [
+    {
+      "repo": "torvalds/linux",
+      "commit_sha": "87b69755cfd30f028f8f8822a7f1ea88036f7d88",
+      "url": "https://github.com/torvalds/linux.git",
+      "files_scanned": 8482,
+      "entries_indexed": 33236,
+      "index_seconds": 2.2153,
+      "sync_seconds": 5.122,
+      "checkout_bytes_du": 190906368
+    },
+    {
+      "repo": "libcamera",
+      "commit_sha": "9b18b4427c28a51ceb895f92847adc5f60cfbdfd",
+      "url": "https://git.libcamera.org/libcamera/libcamera.git",
+      "files_scanned": 33,
+      "entries_indexed": 72,
+      "index_seconds": 0.0159,
+      "sync_seconds": 4.712,
+      "checkout_bytes_du": 9912320
+    },
+    {
+      "repo": "linux-firmware",
+      "commit_sha": "8ac1360fee2a2144c9ece5a629fc868562ac5985",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware.git",
+      "files_scanned": 1,
+      "entries_indexed": 274,
+      "index_seconds": 0.0181,
+      "sync_seconds": 1.046,
+      "checkout_bytes_du": 1437696
+    },
+    {
+      "repo": "u-boot",
+      "commit_sha": "901903cd41243df6d3c0a724cfe50d504e87ec3b",
+      "url": "https://github.com/u-boot/u-boot.git",
+      "files_scanned": 230,
+      "entries_indexed": 274,
+      "index_seconds": 0.0422,
+      "sync_seconds": 1.178,
+      "checkout_bytes_du": 14213120
+    },
+    {
+      "repo": "zephyr",
+      "commit_sha": "0b2eef3fa26e079cbc33f09088ba6bdafaa8abfd",
+      "url": "https://github.com/zephyrproject-rtos/zephyr.git",
+      "files_scanned": 5473,
+      "entries_indexed": 4948,
+      "index_seconds": 0.6459,
+      "sync_seconds": 2.424,
+      "checkout_bytes_du": 53620736
+    }
+  ],
+  "db_build_seconds": 0.3902,
+  "total_compile_seconds": 3.328,
+  "db_breakdown": {
+    "sqlite_file_bytes": 12853248,
+    "driver_entries_count": 38530,
+    "whence_firmware_count": 274,
+    "by_repo": {
+      "libcamera": 72,
+      "torvalds/linux": 33236,
+      "u-boot": 274,
+      "zephyr": 4948
+    },
+    "by_match_type": {
+      "dt_binding_yaml": 27395,
+      "zephyr_dt_binding": 4388,
+      "of_device_id": 1858,
+      "pci_device_id": 1448,
+      "usb_device_id": 1241,
+      "i2c_device_id": 826,
+      "zephyr_dt_drv_compat": 560,
+      "uboot_udevice_id": 272,
+      "acpi_device_id": 227,
+      "spi_device_id": 155,
+      "platform_device_id": 86,
+      "libcamera_sensor": 45,
+      "libcamera_pipeline": 10,
+      "libcamera_ipa_tuning": 9,
+      "libcamera_ipa": 8,
+      "uboot_pci_device_id": 2
+    },
+    "dbstat_bytes_by_object": {
+      "driver_entries": 6803456,
+      "driver_entries_fts_data": 2088960,
+      "idx_driver_repo_type": 1445888,
+      "idx_driver_compat": 1015808,
+      "driver_entries_fts_docsize": 491520,
+      "idx_driver_symbol": 446464,
+      "whence_firmware": 376832,
+      "whence_fts_data": 118784,
+      "idx_whence_driver": 12288,
+      "idx_whence_class": 12288,
+      "driver_entries_fts_idx": 12288,
+      "whence_fts_idx": 4096,
+      "whence_fts_docsize": 4096,
+      "whence_fts_config": 4096,
+      "sqlite_schema": 4096,
+      "sqlite_autoindex_repo_meta_1": 4096,
+      "repo_meta": 4096,
+      "driver_entries_fts_config": 4096
+    }
+  },
+  "parser_stats": {
+    "linux": {
+      "yaml_ok": 5653,
+      "linux_scanned_c_files": 2593
+    },
+    "whence": {
+      "whence_british_licence": 252,
+      "whence_spdx": 304,
+      "whence_class_redistributable": 264,
+      "whence_class_open_source_no_source_visible": 10,
+      "whence_us_license": 53,
+      "whence_multi_driver_stanzas": 1,
+      "whence_driver_no_hyphen": 10,
+      "whence_stanzas_total": 275
+    },
+    "zephyr": {
+      "yaml_ok": 4386
+    }
+  },
+  "extrapolation_full_linux": {
+    "linux_dt_rows": 27395,
+    "linux_sparse_c_files_scanned": 2593,
+    "linux_sparse_c_rows": 5841,
+    "linux_full_drivers_c_files": 22659,
+    "linux_full_sound_c_files": 1918,
+    "c_scale_factor": 9.48,
+    "bytes_per_row_avg": 331.2,
+    "extrapolated_linux_c_rows": 55362,
+    "extrapolated_total_driver_rows": 88051,
+    "extrapolated_sqlite_bytes": 29256343,
+    "extrapolated_sqlite_mb": 27.9,
+    "extrapolated_linux_index_s": 17.85
+  },
+  "latency_benchmark": {
+    "runs_per_chip": 50,
+    "fts_overall_median_ms": 0.064,
+    "fts_overall_p95_ms": 0.098,
+    "fts_overall_max_ms": 0.139,
+    "like_overall_median_ms": 10.6,
+    "like_overall_p95_ms": 12.49,
+    "like_overall_max_ms": 13.242
+  },
+  "replan_trigger_3": {
+    "measured_sqlite_mb": 12.26,
+    "extrapolated_full_sqlite_mb": 27.9,
+    "sqlite_target_mb": 50.0,
+    "sqlite_trigger_mb": 250.0,
+    "fts_p95_ms": 0.098,
+    "latency_target_ms": 20.0,
+    "latency_trigger_ms": 100.0,
+    "triggered": false,
+    "verdict": "GO"
+  },
+  "test_chips": {
+    "imx219": {
+      "fts_hit_count": 5,
+      "like_hit_count": 5,
+      "whence_hit_count": 0,
+      "fts_median_ms": 0.057,
+      "fts_p95_ms": 0.066,
+      "like_median_ms": 12.379,
+      "like_p95_ms": 12.833,
+      "sample_hits": [
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/media/i2c/sony,imx219.yaml",
+          "line_range": "24-24",
+          "compatible_string": "sony,imx219",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "drivers/media/i2c/imx219.c",
+          "line_range": "1344-1344",
+          "compatible_string": "sony,imx219",
+          "driver_symbol": "CONFIG_VIDEO_IMX219",
+          "bus_or_match_type": "of_device_id"
+        },
+        {
+          "repo": "libcamera",
+          "commit_sha": "9b18b4427c28",
+          "file_path": "src/libcamera/sensor/camera_sensor_properties.cpp",
+          "line_range": "197-197",
+          "compatible_string": "imx219",
+          "driver_symbol": "libcamera::imx219",
+          "bus_or_match_type": "libcamera_sensor"
+        },
+        {
+          "repo": "libcamera",
+          "commit_sha": "9b18b4427c28",
+          "file_path": "src/ipa/rkisp1/data/imx219.yaml",
+          "line_range": "1-1",
+          "compatible_string": "imx219",
+          "driver_symbol": "ipa::rkisp1",
+          "bus_or_match_type": "libcamera_ipa_tuning"
+        },
+        {
+          "repo": "zephyr",
+          "commit_sha": "0b2eef3fa26e",
+          "file_path": "dts/bindings/video/sony,imx219.yaml",
+          "line_range": "3-3",
+          "compatible_string": "sony,imx219",
+          "driver_symbol": null,
+          "bus_or_match_type": "zephyr_dt_binding"
+        }
+      ],
+      "whence_hits": []
+    },
+    "ov5640": {
+      "fts_hit_count": 6,
+      "like_hit_count": 6,
+      "whence_hit_count": 0,
+      "fts_median_ms": 0.072,
+      "fts_p95_ms": 0.111,
+      "like_median_ms": 11.527,
+      "like_p95_ms": 12.444,
+      "sample_hits": [
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/media/i2c/ovti,ov5640.yaml",
+          "line_range": "17-17",
+          "compatible_string": "ovti,ov5640",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "drivers/media/i2c/ov5640.c",
+          "line_range": "4003-4003",
+          "compatible_string": "ov5640",
+          "driver_symbol": "CONFIG_VIDEO_OV5640",
+          "bus_or_match_type": "i2c_device_id"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "drivers/media/i2c/ov5640.c",
+          "line_range": "4009-4009",
+          "compatible_string": "ovti,ov5640",
+          "driver_symbol": "CONFIG_VIDEO_OV5640",
+          "bus_or_match_type": "of_device_id"
+        },
+        {
+          "repo": "libcamera",
+          "commit_sha": "9b18b4427c28",
+          "file_path": "src/libcamera/sensor/camera_sensor_properties.cpp",
+          "line_range": "483-483",
+          "compatible_string": "ov5640",
+          "driver_symbol": "libcamera::ov5640",
+          "bus_or_match_type": "libcamera_sensor"
+        },
+        {
+          "repo": "libcamera",
+          "commit_sha": "9b18b4427c28",
+          "file_path": "src/ipa/rkisp1/data/ov5640.yaml",
+          "line_range": "1-1",
+          "compatible_string": "ov5640",
+          "driver_symbol": "ipa::rkisp1",
+          "bus_or_match_type": "libcamera_ipa_tuning"
+        }
+      ],
+      "whence_hits": []
+    },
+    "gt911": {
+      "fts_hit_count": 6,
+      "like_hit_count": 6,
+      "whence_hit_count": 0,
+      "fts_median_ms": 0.058,
+      "fts_p95_ms": 0.066,
+      "like_median_ms": 10.504,
+      "like_p95_ms": 10.633,
+      "sample_hits": [
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/input/touchscreen/goodix.yaml",
+          "line_range": "22-22",
+          "compatible_string": "goodix,gt911",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "drivers/input/touchscreen/goodix.c",
+          "line_range": "1549-1549",
+          "compatible_string": "goodix,gt911",
+          "driver_symbol": "goodix_of_match",
+          "bus_or_match_type": "of_device_id"
+        },
+        {
+          "repo": "zephyr",
+          "commit_sha": "0b2eef3fa26e",
+          "file_path": "dts/bindings/input/goodix,gt911.yaml",
+          "line_range": "6-6",
+          "compatible_string": "goodix,gt911",
+          "driver_symbol": null,
+          "bus_or_match_type": "zephyr_dt_binding"
+        },
+        {
+          "repo": "zephyr",
+          "commit_sha": "0b2eef3fa26e",
+          "file_path": "drivers/input/input_gt911.c",
+          "line_range": "8-8",
+          "compatible_string": "goodix_gt911",
+          "driver_symbol": "input_gt911",
+          "bus_or_match_type": "zephyr_dt_drv_compat"
+        }
+      ],
+      "whence_hits": []
+    },
+    "rk809": {
+      "fts_hit_count": 3,
+      "like_hit_count": 3,
+      "whence_hit_count": 0,
+      "fts_median_ms": 0.058,
+      "fts_p95_ms": 0.072,
+      "like_median_ms": 11.312,
+      "like_p95_ms": 11.683,
+      "sample_hits": [
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/mfd/rockchip,rk817.yaml",
+          "line_range": "21-21",
+          "compatible_string": "rockchip,rk809",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "drivers/mfd/rk8xx-i2c.c",
+          "line_range": "261-261",
+          "compatible_string": "rockchip,rk809",
+          "driver_symbol": "CONFIG_MFD_RK8XX_I2C",
+          "bus_or_match_type": "of_device_id"
+        },
+        {
+          "repo": "u-boot",
+          "commit_sha": "901903cd4124",
+          "file_path": "drivers/power/pmic/rk8xx.c",
+          "line_range": "364-364",
+          "compatible_string": "rockchip,rk809",
+          "driver_symbol": "rk8xx_ids",
+          "bus_or_match_type": "uboot_udevice_id"
+        }
+      ],
+      "whence_hits": []
+    },
+    "bq25895": {
+      "fts_hit_count": 1,
+      "like_hit_count": 1,
+      "whence_hit_count": 0,
+      "fts_median_ms": 0.056,
+      "fts_p95_ms": 0.084,
+      "like_median_ms": 10.502,
+      "like_p95_ms": 11.187,
+      "sample_hits": [
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/power/supply/bq25890.yaml",
+          "line_range": "24-24",
+          "compatible_string": "ti,bq25895",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        }
+      ],
+      "whence_hits": []
+    },
+    "wm8960": {
+      "fts_hit_count": 11,
+      "like_hit_count": 11,
+      "whence_hit_count": 0,
+      "fts_median_ms": 0.071,
+      "fts_p95_ms": 0.08,
+      "like_median_ms": 10.087,
+      "like_p95_ms": 10.192,
+      "sample_hits": [
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/sound/airoha,an7581-wm8960.yaml",
+          "line_range": "17-17",
+          "compatible_string": "airoha,an7581-wm8960-sound",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/sound/fsl-asoc-card.yaml",
+          "line_range": "66-66",
+          "compatible_string": "fsl,imx-audio-wm8960",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/sound/mediatek,mt2701-wm8960.yaml",
+          "line_range": "14-14",
+          "compatible_string": "mediatek,mt2701-wm8960-machine",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/sound/mediatek,mt7986-wm8960.yaml",
+          "line_range": "17-17",
+          "compatible_string": "mediatek,mt7986-wm8960-sound",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/sound/wlf,wm8960.yaml",
+          "line_range": "36-36",
+          "compatible_string": "wlf,wm8960",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        }
+      ],
+      "whence_hits": []
+    },
+    "wcn3990": {
+      "fts_hit_count": 10,
+      "like_hit_count": 10,
+      "whence_hit_count": 1,
+      "fts_median_ms": 0.072,
+      "fts_p95_ms": 0.089,
+      "like_median_ms": 10.002,
+      "like_p95_ms": 10.438,
+      "sample_hits": [
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/net/bluetooth/qcom,wcn3990-bt.yaml",
+          "line_range": "16-16",
+          "compatible_string": "qcom,wcn3990-bt",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/net/wireless/qcom,ath10k.yaml",
+          "line_range": "20-20",
+          "compatible_string": "qcom,wcn3990-wifi",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/regulator/qcom,wcn3990-pmu.yaml",
+          "line_range": "20-20",
+          "compatible_string": "qcom,wcn3950-pmu",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "drivers/net/wireless/ath/ath10k/snoc.c",
+          "line_range": "1723-1723",
+          "compatible_string": "qcom,wcn3990-wifi",
+          "driver_symbol": "ath10k_snoc_dt_match",
+          "bus_or_match_type": "of_device_id"
+        }
+      ],
+      "whence_hits": [
+        {
+          "driver_name": "ath10k",
+          "firmware_count": 56,
+          "spdx_ids": [
+            "LicenseRef-LICENSE.QualcommAtheros-ath10k",
+            "LicenseRef-LICENSE.qcom"
+          ],
+          "redistributable_class": "redistributable",
+          "line_range": "4087-4170"
+        }
+      ]
+    },
+    "qcm6490": {
+      "fts_hit_count": 5,
+      "like_hit_count": 5,
+      "whence_hit_count": 5,
+      "fts_median_ms": 0.077,
+      "fts_p95_ms": 0.101,
+      "like_median_ms": 10.043,
+      "like_p95_ms": 10.388,
+      "sample_hits": [
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/arm/qcom.yaml",
+          "line_range": "451-451",
+          "compatible_string": "qcom,qcm6490",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/clock/qcom,sc7280-lpasscorecc.yaml",
+          "line_range": "23-23",
+          "compatible_string": "qcom,qcm6490-lpassaudiocc",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/soc/qcom/qcom,pmic-glink.yaml",
+          "line_range": "28-28",
+          "compatible_string": "qcom,qcm6490-pmic-glink",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/sound/qcom,sm8250.yaml",
+          "line_range": "46-46",
+          "compatible_string": "qcom,qcm6490-idp-sndcard",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        }
+      ],
+      "whence_hits": [
+        {
+          "driver_name": "ath11k",
+          "firmware_count": 97,
+          "spdx_ids": [
+            "LicenseRef-LICENSE.QualcommAtheros-ath10k",
+            "LicenseRef-LICENSE.qcom"
+          ],
+          "redistributable_class": "redistributable",
+          "line_range": "4172-4291"
+        },
+        {
+          "driver_name": "adreno",
+          "firmware_count": 89,
+          "spdx_ids": [
+            "LicenseRef-LICENSE.qcom",
+            "LicenseRef-LICENSE.qcom-3"
+          ],
+          "redistributable_class": "redistributable",
+          "line_range": "7316-7490"
+        },
+        {
+          "driver_name": "qcom_q6v5_pas",
+          "firmware_count": 102,
+          "spdx_ids": [
+            "LicenseRef-LICENSE.qcom",
+            "LicenseRef-LICENSE.qcom-3",
+            "LicenseRef-LICENSE.qcom-2",
+            "LicenseRef-LICENSE.dell"
+          ],
+          "redistributable_class": "redistributable",
+          "line_range": "7507-7772"
+        }
+      ]
+    },
+    "s6e3fa7": {
+      "fts_hit_count": 2,
+      "like_hit_count": 2,
+      "whence_hit_count": 0,
+      "fts_median_ms": 0.057,
+      "fts_p95_ms": 0.088,
+      "like_median_ms": 11.875,
+      "like_p95_ms": 12.54,
+      "sample_hits": [
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "Documentation/devicetree/bindings/display/panel/panel-simple-dsi.yaml",
+          "line_range": "63-63",
+          "compatible_string": "samsung,s6e3fa7-ams559nk06",
+          "driver_symbol": null,
+          "bus_or_match_type": "dt_binding_yaml"
+        },
+        {
+          "repo": "torvalds/linux",
+          "commit_sha": "87b69755cfd3",
+          "file_path": "drivers/gpu/drm/panel/panel-samsung-s6e3fa7.c",
+          "line_range": "228-228",
+          "compatible_string": "samsung,s6e3fa7-ams559nk06",
+          "driver_symbol": "CONFIG_DRM_PANEL_SAMSUNG_S6E3FA7",
+          "bus_or_match_type": "of_device_id"
+        }
+      ],
+      "whence_hits": []
+    }
+  }
+}
