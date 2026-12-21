@@ -19,6 +19,7 @@ from epf.silicon_truth.pinmap_store import get_pinmap, resolve_base_electrical_k
 from epf.silicon_truth.specs import ALLOWED_SPEC_PUT_TIERS, SpecVerificationError
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_EMBEDDED_SHA256_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
 
 
 def is_sha256_hex(value: str) -> bool:
@@ -123,6 +124,68 @@ def is_digest_project_only(
     return False
 
 
+def contains_project_only_digest(
+    text: str,
+    *,
+    project_db: Database | None,
+    project_blobs: BlobStore | None,
+    global_blobs: BlobStore | None,
+) -> bool:
+    """Return True if any 64-hex SHA-256 token inside ``text`` is project-only."""
+    if not text:
+        return False
+    for match in _EMBEDDED_SHA256_RE.finditer(text):
+        if is_digest_project_only(
+            match.group(0),
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        ):
+            return True
+    return False
+
+
+def _assert_no_nda_leak_in_object(
+    obj: Any,
+    *,
+    label: str,
+    project_db: Database | None,
+    project_blobs: BlobStore | None,
+    global_blobs: BlobStore | None,
+) -> None:
+    """Iteratively inspect all dict keys and string values for private paths or NDA digests."""
+    seen: set[int] = set()
+    stack: list[Any] = [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if contains_private_path(node):
+                raise ValueError(f"Cannot write global {label} containing a private/NDA path.")
+            if contains_project_only_digest(
+                node,
+                project_db=project_db,
+                project_blobs=project_blobs,
+                global_blobs=global_blobs,
+            ):
+                raise ValueError(
+                    f"Cannot write global {label} citing a project-local NDA datasheet blob."
+                )
+        elif isinstance(node, dict):
+            nid = id(node)
+            if nid in seen:
+                continue
+            seen.add(nid)
+            for k, v in node.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(node, (list, tuple)):
+            nid = id(node)
+            if nid in seen:
+                continue
+            seen.add(nid)
+            stack.extend(node)
+
+
 def is_target_project_owned(
     target: str,
     *,
@@ -200,31 +263,13 @@ def resolve_pinmap_put_scope(
 
         eff_scope = requested_scope if requested_scope is not None else Scope.GLOBAL
         if eff_scope == Scope.GLOBAL:
-            stack: list[tuple[str | None, Any]] = [(None, raw_payload)]
-            while stack:
-                key_name, node = stack.pop()
-                if isinstance(node, dict):
-                    for k, v in node.items():
-                        stack.append((str(k), v))
-                elif isinstance(node, list):
-                    for item in node:
-                        stack.append((key_name, item))
-                elif isinstance(node, str):
-                    if contains_private_path(node):
-                        raise ValueError(
-                            "Cannot write global PinMap containing a private/NDA path."
-                        )
-                    if (
-                        key_name == "source_doc_sha256" or is_sha256_hex(node)
-                    ) and is_digest_project_only(
-                        node,
-                        project_db=project_db,
-                        project_blobs=proj_blobs,
-                        global_blobs=glob_blobs,
-                    ):
-                        raise ValueError(
-                            "Cannot write global PinMap citing a project-local NDA datasheet blob."
-                        )
+            _assert_no_nda_leak_in_object(
+                raw_payload,
+                label="PinMap",
+                project_db=project_db,
+                project_blobs=proj_blobs,
+                global_blobs=glob_blobs,
+            )
         return eff_scope
     finally:
         if project_db is not None:
@@ -315,28 +360,13 @@ def assert_global_claims_non_nda(
             "use scope='project' or promote explicitly via 'epf part promote --confirm-public'."
         )
     for claim in claims:
-        doc_sha = claim.source_ref.source_doc_sha256
-        if doc_sha and is_digest_project_only(
-            doc_sha,
+        _assert_no_nda_leak_in_object(
+            claim.model_dump(mode="json"),
+            label="SpecClaim",
             project_db=project_db,
             project_blobs=project_blobs,
             global_blobs=global_blobs,
-        ):
-            raise ValueError(
-                "Cannot write global SpecClaim citing a project-local NDA datasheet blob."
-            )
-        if claim.verbatim_quote and contains_private_path(claim.verbatim_quote):
-            raise ValueError(
-                "Cannot write global SpecClaim whose verbatim_quote contains a private/NDA path."
-            )
-        if claim.source_ref.repo_url and contains_private_path(claim.source_ref.repo_url):
-            raise ValueError(
-                "Cannot write global SpecClaim whose repo_url contains a private/NDA path."
-            )
-        if claim.source_ref.file_path and contains_private_path(claim.source_ref.file_path):
-            raise ValueError(
-                "Cannot write global SpecClaim whose file_path contains a private/NDA path."
-            )
+        )
 
 
 def parse_claims_json_bytes(

@@ -374,9 +374,32 @@ def resolve_base_electrical_key(
             WHERE UPPER(mpn_norm) = UPPER(?)
                OR UPPER(mpn_display) = UPPER(?)
                OR base_electrical_key = ?
+               OR part_id = ?
             LIMIT 1
             """,
-            (candidate, candidate, candidate),
+            (candidate, candidate, candidate, candidate),
+        ).fetchone()
+        if row is not None:
+            return str(row["base_electrical_key"])
+
+    for target in dbs:
+        has_offers = (
+            target.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='distributor_offers'"
+            ).fetchone()
+            is not None
+        )
+        if not has_offers:
+            continue
+        row = target.connection.execute(
+            """
+            SELECT p.base_electrical_key FROM parts p
+            JOIN distributor_offers o ON p.part_id = o.part_id
+            WHERE UPPER(o.distributor_sku) = UPPER(?)
+            ORDER BY p.updated_at DESC
+            LIMIT 1
+            """,
+            (candidate,),
         ).fetchone()
         if row is not None:
             return str(row["base_electrical_key"])

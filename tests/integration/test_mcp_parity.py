@@ -1819,3 +1819,427 @@ def test_r2_findings_7_8_9_10_pin_identity_data_uri_cli_defaults_and_openness_sy
     assert Path(sync_res["data"]["db_path"]) == toml_home / "openness" / "upstream.sqlite"
     assert Path(sync_res["data"]["cache_dir"]) == toml_home / "openness" / "repos"
     assert captured["cache_dir"] == toml_home / "openness" / "repos"
+
+
+def test_r3_findings_1_to_5_short_ids_part_id_embedded_digests_sku_ownership_and_uri_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from epf.sourcing.query import WARN_NDA_OUTBOUND_SUPPRESSED, search_parts
+
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    proj_root: Path = ctx["proj_root"]
+    marker_file: Path = ctx["marker_file"]
+
+    cfg_path = tmp_path / "cfg" / "config.toml"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8")
+        + "[secrets.mouser_api_key]\n"
+        + f"command = \"sh -c 'echo hit >> {marker_file}; echo SYNTH'\"\n",
+        encoding="utf-8",
+    )
+
+    with Database(ctx["proj_db_path"]) as pdb:
+        nda_part = pdb.find_part_by_mpn("qualcommnda", "NDA-MODEM-9000")
+        assert nda_part is not None
+        nda_sha = nda_part.primary_datasheet_sha256
+        assert nda_sha is not None
+        nda_key = nda_part.base_electrical_key
+        nda_id = nda_part.part_id
+        pdb.upsert_offer(
+            DistributorOffer(
+                provider="digikey",
+                distributor_sku="PRIVATE-4711",
+                part_id=nda_id,
+                packaging_type=PackagingType.CT,
+                stock_qty=5,
+                price_breaks=[PriceBreak(qty=1, unit_price=Decimal("42.00"))],
+                fetched_at=FIXED_NOW,
+            )
+        )
+        short_part = pdb.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="nda_co",
+                manufacturer_display="NDA Co",
+                mpn_norm="Q7X",
+                mpn_display="Q7X",
+                base_electrical_key="nda_co:Q7X",
+                scope=Scope.PROJECT,
+                is_custom_nda=True,
+                category="ic",
+            )
+        )
+        pdb.upsert_offer(
+            DistributorOffer(
+                provider="digikey",
+                distributor_sku="ZQ3",
+                part_id=short_part.part_id,
+                packaging_type=PackagingType.CT,
+                stock_qty=1,
+                price_breaks=[PriceBreak(qty=1, unit_price=Decimal("9.00"))],
+                fetched_at=FIXED_NOW,
+            )
+        )
+    nda_pdf_bytes = BlobStore(proj_root / ".epf" / "blobs").get_path(nda_sha).read_bytes()
+
+    # Round 3 P0: short MPN/SKU and exact part_id suppressed; public control not suppressed.
+    factory_hits: list[str] = []
+    search_hits: list[str] = []
+
+    class _Recorder:
+        provider_name = "digikey"
+
+        def search(self, req: Any) -> Any:
+            search_hits.append(req.query)
+            from epf.sourcing.base import SearchResult
+
+            return SearchResult(provider="digikey", candidates=[])
+
+        def close(self) -> None:
+            pass
+
+    def _factory() -> list[_Recorder]:
+        factory_hits.append("hit")
+        return [_Recorder()]
+
+    with (
+        Database(ctx["global_db_path"]) as gdb,
+        Database(ctx["proj_db_path"], read_only=True) as pdb,
+    ):
+        for src in ("auto", "digikey"):
+            for q in ("mpn=Q7X modem", "sku=ZQ3 modem", nda_id):
+                res = search_parts(
+                    gdb,
+                    project_db=pdb,
+                    query=q,
+                    category="capacitors",
+                    source=src,
+                    provider_factory=cast(Any, _factory),
+                )
+                assert WARN_NDA_OUTBOUND_SUPPRESSED in res.warnings
+        assert factory_hits == []
+        assert search_hits == []
+
+        ctrl = search_parts(
+            gdb,
+            project_db=pdb,
+            query="GRM155R60J106ME44",
+            category="capacitors",
+            source="auto",
+            provider_factory=cast(Any, _factory),
+        )
+        assert WARN_NDA_OUTBOUND_SUPPRESSED not in ctrl.warnings
+        assert factory_hits == ["hit"]
+        assert search_hits == ["GRM155R60J106ME44"]
+
+    for src in ("digikey", "mouser"):
+        alt = handle_part_alternates(mpn=nda_id, source=src, default_project_root=proj_root)
+        assert alt["ok"] is True
+        assert any("NDA_ISOLATION" in w for w in alt["warnings"])
+    assert not marker_file.exists()
+
+    # Round 3 P1a: embedded digests, metadata keys, and relative .epf/ paths blocked globally.
+    base_pin = [
+        {
+            "pin_number": "1",
+            "pin_name": "VDD",
+            "direction": "power_in",
+            "source_tier": "datasheet_llm_unverified",
+        }
+    ]
+    bad_pinmaps = [
+        {
+            "pin_count": 1,
+            "primary_source_tier": "datasheet_llm_unverified",
+            "source_doc_sha256": f"sha256:{nda_sha}",
+            "pins": base_pin,
+        },
+        {
+            "pin_count": 1,
+            "primary_source_tier": "datasheet_llm_unverified",
+            "metadata": {"note": f"Source {nda_sha} page 1"},
+            "pins": base_pin,
+        },
+        {
+            "pin_count": 1,
+            "primary_source_tier": "datasheet_llm_unverified",
+            "metadata": {nda_sha: "x"},
+            "pins": base_pin,
+        },
+        {
+            "pin_count": 1,
+            "primary_source_tier": "datasheet_llm_unverified",
+            "metadata": {".epf/blobs/secret.pdf": "x"},
+            "pins": base_pin,
+        },
+        {
+            "pin_count": 1,
+            "primary_source_tier": "datasheet_llm_unverified",
+            "metadata": {"ref": ".epf/nda/private.pdf"},
+            "pins": base_pin,
+        },
+    ]
+    for idx, pm_bad in enumerate(bad_pinmaps):
+        assert (
+            handle_pinmap_put(
+                mpn="BSS138W",
+                package="SOT-323",
+                scope="global",
+                pinmap=pm_bad,
+                default_project_root=proj_root,
+            )["ok"]
+            is False
+        )
+        pm_file = tmp_path / f"r3_pm_bad_{idx}.json"
+        pm_file.write_text(json.dumps(pm_bad), encoding="utf-8")
+        cli_pm_bad = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "pinmap",
+                    "put",
+                    "BSS138W",
+                    "--package",
+                    "SOT-323",
+                    "--scope",
+                    "global",
+                    "--file",
+                    str(pm_file),
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            ).output
+        )
+        assert cli_pm_bad["ok"] is False
+
+    blobs_only_proj = tmp_path / "r3_blobs_only"
+    blobs_only_proj.mkdir()
+    BlobStore(blobs_only_proj / ".epf" / "blobs").put_bytes(nda_pdf_bytes)
+    bad_claims = [
+        {
+            "attr_key": "vbat_max_v",
+            "value_type": "scalar",
+            "value_json": {"value": 4.5, "unit": "V"},
+            "source_tier": "datasheet_verified",
+            "source_ref": {"source_doc_sha256": f"sha256:{nda_sha}", "page_num": 1},
+            "verbatim_quote": "Vbat max = 4.5 V",
+            "extractor_id": "r3",
+        },
+        {
+            "attr_key": "vbat_max_v",
+            "value_type": "scalar",
+            "value_json": {"value": 4.5, "unit": "V"},
+            "source_tier": "datasheet_verified",
+            "source_ref": {"source_doc_sha256": f"{nda_sha}#page=2", "page_num": 1},
+            "verbatim_quote": "Vbat max = 4.5 V",
+            "extractor_id": "r3",
+        },
+        {
+            "attr_key": "vbat_max_v",
+            "value_type": "scalar",
+            "value_json": {"value": 4.5, "unit": "V"},
+            "source_tier": "datasheet_verified",
+            "source_ref": {"file_path": ".epf/nda/private.pdf"},
+            "verbatim_quote": "Vbat max = 4.5 V",
+            "extractor_id": "r3",
+        },
+    ]
+    for claim in bad_claims:
+        assert (
+            handle_spec_put(
+                target="BSS138W",
+                scope="global",
+                claims=[claim],
+                default_project_root=blobs_only_proj,
+            )["ok"]
+            is False
+        )
+        cli_sp_bad = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "spec",
+                    "put",
+                    "BSS138W",
+                    "--scope",
+                    "global",
+                    "--claims",
+                    json.dumps([claim]),
+                    "--project-root",
+                    str(blobs_only_proj),
+                    "--json",
+                ],
+            ).output
+        )
+        assert cli_sp_bad["ok"] is False
+
+    # Round 3 P1b: project-only SKU routes omitted writes to project and blocks global writes.
+    sku_pm = {
+        "pin_count": 1,
+        "primary_source_tier": "datasheet_llm_unverified",
+        "pins": base_pin,
+    }
+    sku_pm_file = tmp_path / "r3_sku_pm.json"
+    sku_pm_file.write_text(json.dumps(sku_pm), encoding="utf-8")
+    assert (
+        handle_pinmap_put(
+            mpn="PRIVATE-4711",
+            package="LGA-40",
+            scope="global",
+            pinmap=sku_pm,
+            default_project_root=proj_root,
+        )["ok"]
+        is False
+    )
+    cli_sku_pm_glob = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "pinmap",
+                "put",
+                "PRIVATE-4711",
+                "--package",
+                "LGA-40",
+                "--scope",
+                "global",
+                "--file",
+                str(sku_pm_file),
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert cli_sku_pm_glob["ok"] is False
+
+    mcp_sku_pm = handle_pinmap_put(
+        mpn="PRIVATE-4711",
+        package="LGA-40",
+        pinmap=sku_pm,
+        default_project_root=proj_root,
+    )
+    cli_sku_pm = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "pinmap",
+                "put",
+                "PRIVATE-4711",
+                "--package",
+                "LGA-40",
+                "--file",
+                str(sku_pm_file),
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert mcp_sku_pm["ok"] is True
+    assert cli_sku_pm["ok"] is True
+    assert mcp_sku_pm["data"]["pinmap"]["scope"] == "project"
+    assert cli_sku_pm["data"]["pinmap"]["scope"] == "project"
+    assert mcp_sku_pm["data"]["pinmap"]["base_electrical_key"] == nda_key
+
+    sku_claim = [
+        {
+            "attr_key": "vbat_sku_v",
+            "value_type": "scalar",
+            "value_json": {"value": 3.8, "unit": "V"},
+            "source_tier": "datasheet_llm_unverified",
+            "source_ref": {"source_doc_sha256": nda_sha, "page_num": 1},
+            "verbatim_quote": "SKU quote",
+            "extractor_id": "r3",
+        }
+    ]
+    assert (
+        handle_spec_put(
+            target="PRIVATE-4711",
+            scope="global",
+            claims=sku_claim,
+            default_project_root=proj_root,
+        )["ok"]
+        is False
+    )
+    cli_sku_sp_glob = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "spec",
+                "put",
+                "PRIVATE-4711",
+                "--scope",
+                "global",
+                "--claims",
+                json.dumps(sku_claim),
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert cli_sku_sp_glob["ok"] is False
+
+    mcp_sku_sp = handle_spec_put(
+        target="PRIVATE-4711",
+        claims=sku_claim,
+        default_project_root=proj_root,
+    )
+    cli_sku_sp = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "spec",
+                "put",
+                "PRIVATE-4711",
+                "--claims",
+                json.dumps(sku_claim),
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert mcp_sku_sp["ok"] is True
+    assert cli_sku_sp["ok"] is True
+    assert mcp_sku_sp["data"]["items"][0]["claim"]["scope"] == "project"
+    assert cli_sku_sp["data"]["items"][0]["claim"]["subject_key"] == nda_key
+
+    with Database(ctx["global_db_path"], read_only=True) as gdb_check:
+        assert (
+            gdb_check.connection.execute(
+                "SELECT 1 FROM spec_claims WHERE attr_key IN ('vbat_max_v', 'vbat_sku_v')"
+            ).fetchone()
+            is None
+        )
+        assert (
+            gdb_check.connection.execute(
+                "SELECT 1 FROM pinmaps WHERE base_electrical_key = ?", (nda_key,)
+            ).fetchone()
+            is None
+        )
+
+    # Round 3 P2b: mixed-case data:image URI dictionary key scrubbed on pinmap put/get.
+    uri_key_pm = {
+        "pin_count": 1,
+        "primary_source_tier": "datasheet_llm_unverified",
+        "metadata": {"DaTa:iMaGe/png;base64,AA==": "preview"},
+        "pins": base_pin,
+    }
+    put_uri = handle_pinmap_put(
+        mpn="BSS138W",
+        package="SOT-323",
+        scope="global",
+        pinmap=uri_key_pm,
+        default_project_root=proj_root,
+    )
+    assert put_uri["ok"] is True
+    assert "data:image/" not in orjson.dumps(put_uri).decode("utf-8").lower()
+    get_uri = handle_pinmap_get(
+        mpn="BSS138W",
+        package="SOT-323",
+        scope="global",
+        default_project_root=proj_root,
+    )
+    assert get_uri["ok"] is True
+    assert "data:image/" not in orjson.dumps(get_uri).decode("utf-8").lower()

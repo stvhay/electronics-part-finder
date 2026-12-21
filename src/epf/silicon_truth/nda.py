@@ -95,6 +95,27 @@ def _find_part_in_db(db: Database, mpn_or_key: str) -> CanonicalPart | None:
     if row is not None:
         return db.get_part(str(row["part_id"]))
 
+    # 4. Distributor SKU lookup (resolves project-only offer SKUs to their owning part).
+    has_offers = (
+        db.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='distributor_offers'"
+        ).fetchone()
+        is not None
+    )
+    if has_offers:
+        row = db.connection.execute(
+            """
+            SELECT p.part_id FROM parts p
+            JOIN distributor_offers o ON p.part_id = o.part_id
+            WHERE UPPER(o.distributor_sku) = UPPER(?)
+            ORDER BY p.updated_at DESC
+            LIMIT 1
+            """,
+            (raw,),
+        ).fetchone()
+        if row is not None:
+            return db.get_part(str(row["part_id"]))
+
     return None
 
 

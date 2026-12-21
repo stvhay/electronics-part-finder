@@ -893,7 +893,7 @@ def spec_put_cmd(
             )
             if (
                 proj_part is not None
-                and proj_part.scope == Scope.PROJECT
+                and (proj_part.scope == Scope.PROJECT or proj_part.is_custom_nda)
                 and project_db is not None
                 and project_blobs is not None
             ):

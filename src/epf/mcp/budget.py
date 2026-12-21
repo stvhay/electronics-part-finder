@@ -11,6 +11,7 @@ DEFAULT_MAX_PAYLOAD_BYTES = 65_536
 MIN_MAX_PAYLOAD_BYTES = 4_096
 MAX_MAX_PAYLOAD_BYTES = 524_288
 MAX_JSON_DEPTH = 32
+MAX_SANITIZE_NODES = 25_000
 
 _DATA_IMAGE_URI_RE = re.compile(r"data:image/[^\s\"'<>]*", re.IGNORECASE)
 _DATA_IMAGE_PLACEHOLDER = "[omitted: inline image data URI]"
@@ -93,45 +94,76 @@ def _sanitize_value(
 
     if isinstance(obj, dict):
         root: Any = {}
-        stack: list[tuple[Any, Any, int, str]] = [(obj, root, 0, "")]
+        stack: list[tuple[Any, Any, int, str, frozenset[int]]] = [
+            (obj, root, 0, "", frozenset({id(obj)}))
+        ]
     else:
         root = []
-        stack = [(obj, root, 0, "")]
+        stack = [(obj, root, 0, "", frozenset({id(obj)}))]
+
+    visited_containers = 1
 
     while stack:
-        src, dst, depth, prefix = stack.pop()
+        src, dst, depth, prefix, ancestors = stack.pop()
         if isinstance(src, dict):
             for k, v in src.items():
                 if isinstance(k, str) and k in FORBIDDEN_RAW_KEYS:
                     continue
-                kp = f"{prefix}.{k}" if prefix else str(k)
+                if isinstance(k, str):
+                    safe_k: Any = _scrub_str(k)
+                    if safe_k != k and safe_k in dst:
+                        suffix = 2
+                        while f"{safe_k}_{suffix}" in dst:
+                            suffix += 1
+                        safe_k = f"{safe_k}_{suffix}"
+                else:
+                    safe_k = k
+                kp = f"{prefix}.{safe_k}" if prefix else str(safe_k)
                 if isinstance(v, str):
-                    dst[k] = _scrub_str(v)
+                    dst[safe_k] = _scrub_str(v)
                 elif isinstance(v, (dict, list, tuple)):
-                    if max_depth is not None and depth + 1 > max_depth:
-                        dst[k] = "[truncated: max depth exceeded]"
+                    if id(v) in ancestors:
+                        dst[safe_k] = "[truncated: cyclic reference]"
+                        if truncated_fields is not None:
+                            truncated_fields.add(kp)
+                    elif max_depth is not None and depth + 1 > max_depth:
+                        dst[safe_k] = "[truncated: max depth exceeded]"
+                        if truncated_fields is not None:
+                            truncated_fields.add(kp)
+                    elif max_depth is not None and visited_containers >= MAX_SANITIZE_NODES:
+                        dst[safe_k] = "[truncated: node budget exceeded]"
                         if truncated_fields is not None:
                             truncated_fields.add(kp)
                     else:
+                        visited_containers += 1
                         child: Any = {} if isinstance(v, dict) else []
-                        dst[k] = child
-                        stack.append((v, child, depth + 1, kp))
+                        dst[safe_k] = child
+                        stack.append((v, child, depth + 1, kp, ancestors | {id(v)}))
                 else:
-                    dst[k] = v
+                    dst[safe_k] = v
         else:
             for idx, item in enumerate(src):
                 kp = f"{prefix}[{idx}]"
                 if isinstance(item, str):
                     dst.append(_scrub_str(item))
                 elif isinstance(item, (dict, list, tuple)):
-                    if max_depth is not None and depth + 1 > max_depth:
+                    if id(item) in ancestors:
+                        dst.append("[truncated: cyclic reference]")
+                        if truncated_fields is not None:
+                            truncated_fields.add(kp)
+                    elif max_depth is not None and depth + 1 > max_depth:
                         dst.append("[truncated: max depth exceeded]")
                         if truncated_fields is not None:
                             truncated_fields.add(kp)
+                    elif max_depth is not None and visited_containers >= MAX_SANITIZE_NODES:
+                        dst.append("[truncated: node budget exceeded]")
+                        if truncated_fields is not None:
+                            truncated_fields.add(kp)
                     else:
+                        visited_containers += 1
                         child = {} if isinstance(item, dict) else []
                         dst.append(child)
-                        stack.append((item, child, depth + 1, kp))
+                        stack.append((item, child, depth + 1, kp, ancestors | {id(item)}))
                 else:
                     dst.append(item)
     return root

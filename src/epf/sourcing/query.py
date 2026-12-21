@@ -826,27 +826,22 @@ def query_matches_project_part(project_db: Database | None, query: str) -> bool:
     q_lower = q_raw.lower()
     q_unquoted_lower = q_unquoted.lower()
     q_norm = normalize_mpn(q_unquoted)
-    q_compact = re.sub(r"[\s,;\"'`()\[\]{}<>]+", "", q_raw).upper()
+    q_compact = re.sub(r"[^A-Za-z0-9._-]+", "", q_raw).upper()
 
     token_lowers: set[str] = set()
     token_norms: set[str] = set()
-    for tok in re.split(r"[\s,;\"'`()\[\]{}<>]+", q_raw):
-        if not tok:
-            continue
-        token_lowers.add(tok.lower())
-        if len(tok) >= 3:
+    for group in (
+        re.split(r"[^A-Za-z0-9._-]+", q_raw),
+        re.split(r"[^A-Za-z0-9]+", q_raw),
+        (tok.strip(" \"'`()[]{}<>,;") for tok in q_raw.split()),
+    ):
+        for tok in group:
+            if not tok:
+                continue
+            token_lowers.add(tok.lower())
             tok_norm = normalize_mpn(tok)
             if tok_norm:
                 token_norms.add(tok_norm)
-        if ":" in tok:
-            for sub in tok.split(":"):
-                if not sub:
-                    continue
-                token_lowers.add(sub.lower())
-                if len(sub) >= 3:
-                    sub_norm = normalize_mpn(sub)
-                    if sub_norm:
-                        token_norms.add(sub_norm)
 
     rows = project_db.connection.execute(
         """
@@ -860,20 +855,26 @@ def query_matches_project_part(project_db: Database | None, query: str) -> bool:
 
     proj_part_ids: set[str] = set()
     for row in rows:
-        proj_part_ids.add(str(row["part_id"]))
+        r_id = str(row["part_id"]).strip()
+        proj_part_ids.add(r_id)
+        r_id_lower = r_id.lower()
+        r_id_norm = normalize_mpn(r_id)
         r_norm = str(row["mpn_norm"])
         r_disp = str(row["mpn_display"]).strip().lower()
         r_key = str(row["base_electrical_key"]).strip().lower()
         if (
-            (q_norm and q_norm == r_norm)
-            or q_unquoted_lower in (r_disp, r_key)
+            (q_norm and q_norm in (r_norm, r_id_norm))
+            or q_unquoted_lower in (r_disp, r_key, r_id_lower)
             or (r_norm and r_norm in token_norms)
+            or (r_id_norm and r_id_norm in token_norms)
             or (r_disp and r_disp in token_lowers)
             or (r_key and r_key in token_lowers)
+            or (r_id_lower and r_id_lower in token_lowers)
             or (len(r_norm) >= 4 and r_norm in q_compact)
             or (len(r_disp) >= 4 and r_disp in q_lower)
             or (len(r_key) >= 4 and r_key in q_lower)
-            or (len(q_norm) >= 5 and q_norm in r_norm)
+            or (len(r_id_lower) >= 4 and r_id_lower in q_lower)
+            or (len(q_norm) >= 5 and r_norm and q_norm in r_norm)
         ):
             return True
 

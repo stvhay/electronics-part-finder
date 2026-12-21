@@ -369,3 +369,33 @@ def test_enforce_payload_budget_scrubs_inline_image_data_uris() -> None:
     encoded = orjson.dumps(bounded).decode("utf-8")
     assert "data:image/" not in encoded.lower()
     assert bounded["data"]["pinmap"]["metadata"]["preview"] == "[omitted: inline image data URI]"
+
+
+def test_enforce_payload_budget_branching_cycle_and_data_uri_keys() -> None:
+    import time
+
+    cyc: dict[str, Any] = {}
+    cyc["a"] = cyc
+    cyc["b"] = cyc
+    envelope = {
+        "ok": True,
+        "data": {"cycle": cyc},
+        "warnings": [],
+        "meta": {"schema_version": "1"},
+    }
+    t0 = time.monotonic()
+    bounded = enforce_payload_budget(envelope, max_bytes=4096)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0
+    raw = orjson.dumps(bounded, option=orjson.OPT_SORT_KEYS)
+    assert len(raw) <= 4096
+    assert "cyclic reference" in raw.decode("utf-8")
+
+    key_env = {
+        "ok": True,
+        "data": {"metadata": {"DaTa:iMaGe/png;base64,AA==": "preview"}},
+        "warnings": [],
+        "meta": {"schema_version": "1"},
+    }
+    key_bounded = enforce_payload_budget(key_env, max_bytes=4096)
+    assert "data:image/" not in orjson.dumps(key_bounded).decode("utf-8").lower()
