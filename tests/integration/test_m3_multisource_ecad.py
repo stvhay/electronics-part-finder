@@ -452,6 +452,37 @@ def test_cross_provider_dedup_and_unknown_mfr_safety(tmp_path: Path) -> None:
         assert aliases[0].canonical_base_electrical_key == "texas_instruments:TPS62840YBG"
         assert aliases[0].reason == "unknown_manufacturer_exact_mpn"
 
+        # verify-m3-glue P3-1: auto-recorded alias must NOT bypass multi-vendor guard
+        # once a second known manufacturer appears for the same MPN.
+        p_second_vendor = CanonicalPart(
+            manufacturer_norm="analog_devices",
+            manufacturer_display="Analog Devices",
+            mpn_norm="TPS62840YBGR",
+            mpn_display="TPS62840YBGR",
+            base_electrical_key="analog_devices:TPS62840YBGR",
+        )
+        rechecked = deduplicate_candidates(
+            [c_dk, PartCandidate(part=p_second_vendor), c_jlc],
+            db=db,
+        )
+        assert len(rechecked) == 3
+        assert {c.part.manufacturer_norm for c in rechecked} == {
+            "texas_instruments",
+            "analog_devices",
+            "unknown",
+        }
+
+        # verify-m3-glue P3-2: read-only pre-Migration-v3 DB without mpn_aliases must not raise.
+        legacy_db_path = tmp_path / "legacy_pre_v3.sqlite"
+        legacy_conn = sqlite3.connect(str(legacy_db_path))
+        legacy_conn.execute("CREATE TABLE parts (part_id TEXT PRIMARY KEY)")
+        legacy_conn.commit()
+        legacy_conn.close()
+        with Database(legacy_db_path, read_only=True) as legacy_db:
+            assert lookup_mpn_aliases(legacy_db, "unknown", "TPS62840YBGR") == []
+            legacy_merged = deduplicate_candidates([c_dk, c_jlc], db=legacy_db, record_aliases=True)
+            assert len(legacy_merged) == 1
+
 
 def test_429_degrades_from_digikey_to_mouser_and_jlcpcb(tmp_path: Path) -> None:
     now = datetime(2026, 12, 20, 15, 0, tzinfo=UTC)
@@ -560,7 +591,19 @@ def test_fu009_digikey_where_pushdown_preserves_unicode_mu(tmp_path: Path) -> No
     def _dk_handler(req: httpx.Request) -> httpx.Response:
         if req.url.path == "/v1/oauth2/token":
             return httpx.Response(200, json={"access_token": "tok", "expires_in": 600})
-        captured_bodies.append(orjson.loads(req.content))
+        body = orjson.loads(req.content)
+        captured_bodies.append(body)
+        kw = str(body.get("Keywords") or "")
+        # Unfiltered category query returns the full vocabulary; narrowed keyword returns subset.
+        values = (
+            [{"ValueId": "10µF", "ValueName": "10 µF", "ProductCount": 5}]
+            if kw == "GRM188"
+            else [
+                {"ValueId": "10µF", "ValueName": "10 µF", "ProductCount": 120},
+                {"ValueId": "22µF", "ValueName": "22 µF", "ProductCount": 80},
+                {"ValueId": "1µF", "ValueName": "1 µF", "ProductCount": 200},
+            ]
+        )
         return httpx.Response(
             200,
             json={
@@ -571,10 +614,7 @@ def test_fu009_digikey_where_pushdown_preserves_unicode_mu(tmp_path: Path) -> No
                         {
                             "ParameterId": 2049,
                             "ParameterName": "Capacitance",
-                            "FilterValues": [
-                                {"ValueId": "10µF", "ValueName": "10 µF", "ProductCount": 120},
-                                {"ValueId": "1µF", "ValueName": "1 µF", "ProductCount": 200},
-                            ],
+                            "FilterValues": values,
                         }
                     ]
                 },
@@ -589,26 +629,32 @@ def test_fu009_digikey_where_pushdown_preserves_unicode_mu(tmp_path: Path) -> No
             client_secret="sec",
             transport=httpx.MockTransport(_dk_handler),
         ) as dk:
-            # First search populates cached filter_options:60.
-            dk.search(SearchRequest(query="MLCC", category="capacitors", limit=5))
+            # Unfiltered category search populates cached filter_options:60.
+            dk.search(SearchRequest(query="", category="capacitors", limit=5))
+            # Narrowed keyword search must NOT overwrite cached filter_options:60.
+            dk.search(SearchRequest(query="GRM188", category="capacitors", limit=5))
+
             filters = dk.build_parameter_filters(
                 "capacitors",
-                [parse_constraint("capacitance_f == 10uF")],
+                [parse_constraint("capacitance_f >= 10uF")],
             )
             assert len(filters) == 1
             assert filters[0].parameter_id == 2049
-            assert filters[0].filter_values == ["10µF"]
+            assert filters[0].filter_values == ["10µF", "22µF"]
 
             search_parts(
                 db,
                 provider=dk,
-                query="MLCC",
+                query="X5R",
                 category="capacitors",
-                where=["capacitance_f == 10uF"],
+                where=["capacitance_f >= 10uF"],
                 source="digikey",
             )
             pf_req = captured_bodies[-1]["FilterOptionsRequest"]["ParameterFilterRequest"]
-            assert pf_req["ParameterFilters"][0]["FilterValues"] == [{"Id": "10µF"}]
+            assert pf_req["ParameterFilters"][0]["FilterValues"] == [
+                {"Id": "10µF"},
+                {"Id": "22µF"},
+            ]
             assert pf_req["CategoryFilter"]["Id"] == "60"
             assert DIGIKEY_PROVIDER == "digikey"
 

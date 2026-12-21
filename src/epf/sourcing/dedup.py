@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
@@ -106,14 +107,19 @@ def lookup_mpn_aliases(
         else canonicalize_manufacturer(manufacturer_norm)
     )
     mpn = normalize_mpn(mpn_norm)
-    rows = db.connection.execute(
-        """
-        SELECT * FROM mpn_aliases
-        WHERE alias_manufacturer_norm = ? AND alias_mpn_norm = ?
-        ORDER BY confidence DESC, created_at ASC
-        """,
-        (mfr, mpn),
-    ).fetchall()
+    try:
+        rows = db.connection.execute(
+            """
+            SELECT * FROM mpn_aliases
+            WHERE alias_manufacturer_norm = ? AND alias_mpn_norm = ?
+            ORDER BY confidence DESC, created_at ASC
+            """,
+            (mfr, mpn),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return []
+        raise
     result: list[MpnAlias] = []
     for row in rows:
         raw_dt = str(row["created_at"])
@@ -309,17 +315,28 @@ def deduplicate_candidates(
     known_mfrs_by_mpn: dict[str, set[str]] = {}
     alias_target_by_index: dict[int, str] = {}
 
-    for idx, cand in enumerate(candidates):
+    for cand in candidates:
         raw_mfr = cand.part.manufacturer_norm.strip().lower()
         mfr = "unknown" if raw_mfr in ("", "unknown") else canonicalize_manufacturer(raw_mfr)
         mpn = normalize_mpn(cand.part.mpn_norm)
         norm_pairs.append((mfr, mpn))
         if mfr != "unknown":
             known_mfrs_by_mpn.setdefault(mpn, set()).add(mfr)
-        if db is not None:
+
+    if db is not None:
+        for idx, (mfr, mpn) in enumerate(norm_pairs):
             aliases = lookup_mpn_aliases(db, mfr, mpn)
-            if aliases:
-                alias_target_by_index[idx] = aliases[0].canonical_base_electrical_key
+            for alias in aliases:
+                # Never let a previously auto-recorded single-vendor alias bypass the
+                # multi-vendor ambiguity guard once multiple known vendors appear.
+                if (
+                    alias.reason == "unknown_manufacturer_exact_mpn"
+                    and mfr == "unknown"
+                    and len(known_mfrs_by_mpn.get(mpn, set())) > 1
+                ):
+                    continue
+                alias_target_by_index[idx] = alias.canonical_base_electrical_key
+                break
 
     # Map known (mfr, mpn) -> base_key group when an explicit alias targets that base key.
     alias_targets = set(alias_target_by_index.values())

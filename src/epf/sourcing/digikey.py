@@ -1432,7 +1432,16 @@ class DigiKeyAdapter:
         next_cursor = str(next_offset) if (products and next_offset < total_count) else None
 
         parsed_filter_options = self._parse_filter_options(payload.get("FilterOptions"))
-        if parsed_filter_options is not None and cat_id is not None:
+        is_unfiltered_category_query = (
+            not request.query.strip()
+            and not request.parameter_filters
+            and not request.in_stock_only
+        )
+        if (
+            parsed_filter_options is not None
+            and cat_id is not None
+            and is_unfiltered_category_query
+        ):
             self.budgeter.set_taxonomy_cache(
                 DIGIKEY_PROVIDER,
                 f"filter_options:{cat_id}",
