@@ -498,3 +498,46 @@ def test_detect_corrupted_cmap_control_byte_range(ctrl_byte: str) -> None:
     report = detect_corrupted_cmap(f"Value 10{ctrl_byte}A")
     assert report.has_corrupted_cmap is True
     assert report.flag == CORRUPTED_PDF_CMAP_FLAG
+
+
+def test_bare_number_scaling_constrained_by_header_unit_and_plausible_range() -> None:
+    """FU-010: bare table-row numbers respect table unit headers and attribute SI bounds."""
+    base_ref = SourceRef(source_doc_sha256="b" * 64, page_num=1)
+
+    def _rds(val_ohm: float) -> SpecClaim:
+        return SpecClaim(
+            subject_key="vishay:SI2302",
+            attr_key="rds_on_ohm",
+            value_type=ValueType.SCALAR,
+            value_json={"value": val_ohm, "unit": "ohm"},
+            source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+            source_ref=base_ref,
+            extractor_id="agent-tier2",
+        )
+
+    # mΩ header binds 25 -> 0.025 ohm, rejects 25.0 ohm (1000x unit mix-up).
+    assert validate_quote_for_claim(_rds(0.025), "RDS(on) (mΩ) VGS = 1.8 V 25 30")[0] is True
+    assert validate_quote_for_claim(_rds(25.0), "RDS(on) (mΩ) VGS = 1.8 V 25 30")[0] is False
+
+    # Ω header binds 25 -> 25.0 ohm, rejects 0.025 ohm (1000x unit mix-up).
+    assert validate_quote_for_claim(_rds(25.0), "RDS(on) (Ω) VGS = 1.8 V 25 30")[0] is True
+    assert validate_quote_for_claim(_rds(0.025), "RDS(on) (Ω) VGS = 1.8 V 25 30")[0] is False
+
+    # Wild 10^12 / 10^-12 jumps rejected on unitless bare-number table rows.
+    assert validate_quote_for_claim(_rds(25e9), "RDS(on) VGS = 1.8 V 18 25")[0] is False
+    assert validate_quote_for_claim(_rds(25e-12), "RDS(on) VGS = 1.8 V 18 25")[0] is False
+    assert validate_quote_for_claim(_rds(18e6), "RDS(on) VGS = 1.8 V 18 25")[0] is False
+    # Plausible bare mΩ row still passes when header omits unit.
+    assert validate_quote_for_claim(_rds(0.018), "RDS(on) VGS = 1.8 V 18 25")[0] is True
+
+    # Temperature cannot wildly scale by 10^3 or 10^-3 on bare numbers.
+    temp_claim = SpecClaim(
+        subject_key="vishay:SI2302",
+        attr_key="temp_max_c",
+        value_type=ValueType.SCALAR,
+        value_json={"value": 125_000.0, "unit": "C"},
+        source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+        source_ref=base_ref,
+        extractor_id="agent-tier2",
+    )
+    assert validate_quote_for_claim(temp_claim, "Operating temperature max 125")[0] is False
