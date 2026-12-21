@@ -1958,3 +1958,120 @@ def test_audit_r4_stale_preferred_lcsc_cannot_bypass_required_ecad(tmp_path: Pat
     finally:
         jlc_cat.close()
         gdb.close()
+
+
+def test_fu021_audit_bom_loads_scope_isolated_curves(tmp_path: Path) -> None:
+    from epf.silicon_truth.curves import BehavioralCurve, CurvePoint, CurveType, upsert_curve
+
+    gdb = _new_db(tmp_path / "global.sqlite")
+    pdb = _new_db(tmp_path / "project.sqlite")
+    try:
+        g_part = _make_part(
+            mfr_norm="tdk",
+            mfr_display="TDK",
+            mpn="C1005X5R1A106M",
+            category="capacitors",
+            package_code="0402",
+            scope=Scope.GLOBAL,
+        )
+        gdb.upsert_part(g_part)
+        # Global curve sags to 3.4uF @ 3.8V -> should FAIL >= 4.7uF
+        upsert_curve(
+            gdb,
+            BehavioralCurve(
+                base_electrical_key=g_part.base_electrical_key,
+                package_code="0402",
+                curve_type=CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                scope=Scope.GLOBAL,
+                points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=3.8, y=3.4e-6)],
+            ),
+        )
+        # Put a PASSING curve in project_db for the SAME global key: GLOBAL line MUST NOT read it!
+        upsert_curve(
+            pdb,
+            BehavioralCurve(
+                base_electrical_key=g_part.base_electrical_key,
+                package_code="0402",
+                curve_type=CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                scope=Scope.PROJECT,
+                points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=3.8, y=6.0e-6)],
+            ),
+        )
+
+        # Project-only part with passing curve in project_db
+        p_part = _make_part(
+            mfr_norm="acme",
+            mfr_display="Acme",
+            mpn="NDA-CAP-1",
+            category="capacitors",
+            package_code="0402",
+            scope=Scope.PROJECT,
+            is_custom_nda=True,
+        )
+        pdb.upsert_part(p_part)
+        upsert_curve(
+            pdb,
+            BehavioralCurve(
+                base_electrical_key=p_part.base_electrical_key,
+                package_code="0402",
+                curve_type=CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                scope=Scope.PROJECT,
+                points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=3.8, y=5.5e-6)],
+            ),
+        )
+
+        bom = BomDocument(
+            project_name="fu021-curves",
+            lines=[
+                BomLine(
+                    refdes=["C1"],
+                    mpn="C1005X5R1A106M",
+                    manufacturer="TDK",
+                    category="capacitors",
+                    package_code="0402",
+                    scope=Scope.GLOBAL,
+                ),
+                BomLine(
+                    refdes=["C2"],
+                    mpn="NDA-CAP-1",
+                    manufacturer="Acme",
+                    category="capacitors",
+                    package_code="0402",
+                    scope=Scope.PROJECT,
+                ),
+            ],
+        )
+        constraints = ConstraintsDocument(
+            rules=[
+                LineConstraintRule(
+                    category="capacitors",
+                    where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF"],
+                )
+            ]
+        )
+        report = audit_bom(bom, constraints=constraints, global_db=gdb, project_db=pdb, now=_NOW)
+        by_ref = {la.refdes[0]: la for la in report.lines}
+        # C1 (GLOBAL) ignores project_db curve and FAILS on global_db curve
+        assert by_ref["C1"].verdict == ConstraintVerdict.FAIL
+        assert RiskFlagCode.CONSTRAINT_FAIL in {f.code for f in by_ref["C1"].risk_flags}
+        # C2 (PROJECT) reads project_db curve and PASSES
+        assert by_ref["C2"].verdict == ConstraintVerdict.PASS
+        assert RiskFlagCode.CONSTRAINT_FAIL not in {f.code for f in by_ref["C2"].risk_flags}
+    finally:
+        pdb.close()
+        gdb.close()

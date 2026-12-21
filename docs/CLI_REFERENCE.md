@@ -118,7 +118,7 @@ Key options:
 | `epf curve list <mpn>` | List behavioral curves stored for a component. Options: `-t`/`--type`, `-p`/`--package`, `--scope`, `--project-root`, `--json`, `--format`. |
 | `epf curve get <curve_id>` | Inspect a full behavioral curve record and normalized SI points. Options: `--scope`, `--project-root`, `--json`, `--format`. |
 | `epf curve eval <mpn>` | Evaluate a stored behavioral curve at an SI operating point. Required: `-t`/`--type`, `--at <value>`. Options: `-p`/`--package`, `--scope`, `--project-root`, `--json`, `--format`. |
-| `epf model link <mpn>` | Content-address and link a SPICE, IBIS, S2P/S4P, or Touchstone simulation model. Options: `-p`/`--package`, `-t`/`--type`, `-f`/`--file`, `--scope`, `--project-root`, `--json`, `--format`. |
+| `epf model link <mpn>` | Content-address and link a SPICE, IBIS, S2P/S4P, or Touchstone simulation model. Required: `-t`/`--type` (`spice`, `ibis`, `s2p`, `s4p`, `touchstone`, `other`), `-f`/`--file`. Options: `-p`/`--package`, `--source-url`, `--scope`, `--project-root`, `--json`, `--format`. |
 | `epf model list <mpn>` | List linked simulation models for a component. Options: `-p`/`--package`, `--scope`, `--project-root`, `--json`, `--format`. |
 
 ### `epf spec`

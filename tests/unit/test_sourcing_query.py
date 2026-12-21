@@ -326,3 +326,51 @@ def test_unresolved_spec_conflict_yields_unknown_spec_with_hint() -> None:
     assert ev.constraint_results[0].has_conflict is True
     assert len(ev.constraint_results[0].conflicting_values) == 2
     assert any("epf spec conflicts TPD4E05U06DQAR" in h for h in ev.enrich_hints)
+
+
+def test_fu021_search_parts_loads_curves_only_for_curve_capable_constraints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import epf.silicon_truth.curves as curves_mod
+
+    calls: list[str] = []
+    real_list_curves = curves_mod.list_curves
+
+    def _spy_list_curves(*args: object, **kwargs: object) -> object:
+        calls.append(str(args[1]))
+        return real_list_curves(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(curves_mod, "list_curves", _spy_list_curves)
+
+    with _make_db(tmp_path) as db:
+        db.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="murata",
+                manufacturer_display="Murata",
+                mpn_norm="GRM155R61A106ME44D",
+                mpn_display="GRM155R61A106ME44D",
+                base_electrical_key="murata:GRM155R61A106ME44",
+                category="capacitors",
+                package_code="0402",
+                max_height_m=0.00055,
+            )
+        )
+
+        # Non-curve constraint MUST NOT call list_curves
+        _ = search_parts(
+            db,
+            category="capacitors",
+            where=["max_height_m <= 0.65mm"],
+            source="local",
+        )
+        assert calls == []
+
+        # Curve-capable constraint MUST call list_curves
+        _ = search_parts(
+            db,
+            category="capacitors",
+            where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF"],
+            source="local",
+        )
+        assert calls == ["murata:GRM155R61A106ME44"]

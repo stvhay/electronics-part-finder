@@ -32,8 +32,10 @@ from epf.sourcing.jlcpcb import JlcpcbCatalog
 from epf.sourcing.mouser import MouserAdapter
 from epf.sourcing.nexar import NexarAdapter
 from epf.sourcing.query import (
+    _CONSTRAINT_CURVE_SPECS,
     LIVE_PROVIDER_SOURCES,
     VALID_SOURCES,
+    ConstraintCheckResult,
     ConstraintParseError,
     EvaluatedCandidate,
     OpennessChecker,
@@ -97,6 +99,25 @@ def summarize_offers(offers: Sequence[DistributorOffer]) -> dict[str, Any]:
     }
 
 
+def _serialize_constraint_result(r: ConstraintCheckResult) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "expression": r.expression,
+        "verdict": r.verdict.value,
+        "actual_value": r.actual_value,
+        "source_tier": r.source_tier.value if r.source_tier else None,
+        "has_conflict": r.has_conflict,
+    }
+    if r.curve_id is not None:
+        entry["curve_id"] = r.curve_id
+    if r.curve_id is not None or r.extrapolated:
+        entry["extrapolated"] = r.extrapolated
+    if r.uncertainty_low is not None:
+        entry["uncertainty_low"] = r.uncertainty_low
+    if r.uncertainty_high is not None:
+        entry["uncertainty_high"] = r.uncertainty_high
+    return entry
+
+
 def candidate_to_summary(
     ev: EvaluatedCandidate,
     *,
@@ -121,16 +142,7 @@ def candidate_to_summary(
         "stock_qty": offer_summary["total_stock"],
         "lowest_unit_price": offer_summary["lowest_unit_price"],
         "packaging": offer_summary["packaging"],
-        "constraints": [
-            {
-                "expression": r.expression,
-                "verdict": r.verdict.value,
-                "actual_value": r.actual_value,
-                "source_tier": r.source_tier.value if r.source_tier else None,
-                "has_conflict": r.has_conflict,
-            }
-            for r in ev.constraint_results
-        ],
+        "constraints": [_serialize_constraint_result(r) for r in ev.constraint_results],
     }
     if ev.openness_verdict is not None:
         item["openness_verdict"] = ev.openness_verdict.value
@@ -180,6 +192,9 @@ def build_live_providers(
             if required:
                 raise
             return
+        except BaseException:
+            dk.close()
+            raise
         providers.append(dk)
 
     def _try_mouser(*, required: bool) -> None:
@@ -191,6 +206,9 @@ def build_live_providers(
             if required:
                 raise
             return
+        except BaseException:
+            mouser.close()
+            raise
         providers.append(mouser)
 
     def _try_arrow(*, required: bool) -> None:
@@ -202,6 +220,9 @@ def build_live_providers(
             if required:
                 raise
             return
+        except BaseException:
+            arrow.close()
+            raise
         providers.append(arrow)
 
     def _try_nexar(*, required: bool) -> None:
@@ -213,6 +234,9 @@ def build_live_providers(
             if required:
                 raise
             return
+        except BaseException:
+            nexar.close()
+            raise
         providers.append(nexar)
 
     def _try_farnell(*, required: bool) -> None:
@@ -224,6 +248,9 @@ def build_live_providers(
             if required:
                 raise
             return
+        except BaseException:
+            farnell.close()
+            raise
         providers.append(farnell)
 
     builders: list[tuple[str, Callable[..., None]]] = [
@@ -244,7 +271,7 @@ def build_live_providers(
         else:
             for _name, fn in builders:
                 fn(required=False)
-    except Exception:
+    except BaseException:
         close_providers(providers)
         raise
     return providers
@@ -684,6 +711,10 @@ def run_part_compare_service(
                         providers.extend(build_fn(global_db, cfg, epf_home, src_norm))
                     return providers
 
+                needs_curves = any(
+                    c.attr_key in _CONSTRAINT_CURVE_SPECS for c in parsed_constraints
+                )
+
                 for mpn in mpns:
                     res = get_part_with_fallback(
                         global_db,
@@ -701,11 +732,22 @@ def run_part_compare_service(
                     warnings.extend(res.warnings)
                     quota_map.update(res.quota)
 
+                    part_curves: list[Any] = []
+                    if needs_curves:
+                        from epf.silicon_truth.curves import list_curves
+
+                        part_curves = list_curves(
+                            global_db,
+                            res.part.base_electrical_key,
+                            project_db=project_db,
+                            package_code=res.part.package_code,
+                        )
                     ev = evaluate_part(
                         res.part,
                         res.claims,
                         parsed_constraints,
                         offers=res.offers,
+                        curves=part_curves,
                         min_trust=min_trust,
                     )
                     compared_parts.append(candidate_to_summary(ev))

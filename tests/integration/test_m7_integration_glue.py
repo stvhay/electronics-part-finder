@@ -385,3 +385,114 @@ def test_root_cli_end_to_end_m7_smoke(
     assert enrich_data["dry_run"] is True
     assert enrich_data["processed_count"] == 1
     assert enrich_data["tokens_used"] > 0
+
+
+def test_fu026_part_alternates_help_lists_all_nine_sources() -> None:
+    """`epf part alternates --help` lists all 9 supported sourcing values."""
+    res = runner.invoke(app, ["part", "alternates", "--help"])
+    assert res.exit_code == 0, res.stdout
+    # Collapse Rich wrapping whitespace so line breaks don't split the help phrase.
+    normalized = " ".join(res.stdout.split())
+    for src in (
+        "auto",
+        "local",
+        "jlcpcb",
+        "lcsc",
+        "digikey",
+        "mouser",
+        "arrow",
+        "nexar",
+        "farnell",
+    ):
+        assert src in normalized, f"missing source {src!r} in help: {normalized}"
+
+
+def test_fu026_build_live_providers_closes_all_adapters_on_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """MissingCredentialsError and RuntimeError close current and previously opened adapters."""
+    from epf.sourcing import service as service_mod
+
+    _cfg_path, epf_home = _isolate_env(monkeypatch, tmp_path)
+    cfg = EpfConfig(epf_home=epf_home)
+
+    provider_specs = [
+        ("digikey", "DigiKeyAdapter", "_resolve_credentials"),
+        ("mouser", "MouserAdapter", "_resolve_api_key"),
+        ("arrow", "ArrowAdapter", "_resolve_credentials"),
+        ("nexar", "NexarAdapter", "_resolve_credentials"),
+        ("farnell", "FarnellAdapter", "_resolve_api_key"),
+    ]
+
+    with Database(epf_home / "kb.sqlite") as db:
+        db.migrate()
+
+        for fail_idx, (fail_name, _cls_name, _meth_name) in enumerate(provider_specs):
+            for exc_kind in ("missing", "runtime"):
+                events: list[str] = []
+
+                def _make_fake(
+                    name: str,
+                    meth: str,
+                    should_fail: bool,
+                    kind: str,
+                    event_log: list[str],
+                ) -> type:
+                    class _FakeAdapter:
+                        provider_name = name
+
+                        def __init__(self, *args: object, **kwargs: object) -> None:
+                            event_log.append(f"init:{name}")
+
+                        def _resolve(self) -> None:
+                            if should_fail:
+                                if kind == "missing":
+                                    raise MissingCredentialsError(name, f"missing {name}")
+                                raise RuntimeError(f"boom {name}")
+
+                        def close(self) -> None:
+                            event_log.append(f"close:{name}")
+
+                    setattr(_FakeAdapter, meth, _FakeAdapter._resolve)
+                    return _FakeAdapter
+
+                for idx, (pname, cls_name, meth_name) in enumerate(provider_specs):
+                    monkeypatch.setattr(
+                        service_mod,
+                        cls_name,
+                        _make_fake(pname, meth_name, idx == fail_idx, exc_kind, events),
+                    )
+
+                if exc_kind == "missing":
+                    # In auto mode, MissingCredentialsError closes ONLY the failing adapter
+                    # and skips it while keeping the remaining healthy adapters open.
+                    provs = build_live_providers(db, cfg, epf_home, source="auto")
+                    try:
+                        assert f"close:{fail_name}" in events
+                        assert [p.provider_name for p in provs] == [
+                            n for n, _c, _m in provider_specs if n != fail_name
+                        ]
+                    finally:
+                        close_providers(provs)
+
+                    # In explicit mode, MissingCredentialsError closes the failing adapter
+                    # and propagates cleanly.
+                    events.clear()
+                    with pytest.raises(MissingCredentialsError):
+                        build_live_providers(db, cfg, epf_home, source=fail_name)
+                    assert events == [f"init:{fail_name}", f"close:{fail_name}"]
+                else:
+                    # Unexpected RuntimeError MUST close the failing adapter AND all
+                    # previously constructed adapters (both auto and explicit modes).
+                    with pytest.raises(RuntimeError, match=f"boom {fail_name}"):
+                        build_live_providers(db, cfg, epf_home, source="auto")
+                    expected_opened = [n for n, _c, _m in provider_specs[: fail_idx + 1]]
+                    closed = [e.split(":", 1)[1] for e in events if e.startswith("close:")]
+                    assert set(closed) == set(expected_opened)
+                    assert len(closed) == len(expected_opened)
+
+                    events.clear()
+                    with pytest.raises(RuntimeError, match=f"boom {fail_name}"):
+                        build_live_providers(db, cfg, epf_home, source=fail_name)
+                    assert events == [f"init:{fail_name}", f"close:{fail_name}"]

@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 
 from epf.cli.catalog_cmd import register_catalog_commands
 from epf.core.models import ExitCode, PcbaTier, PriceBreak, SourceTier
-from epf.sourcing.base import PartNotFoundError, ProviderAdapter, SearchRequest
+from epf.sourcing.base import ParameterFilter, PartNotFoundError, ProviderAdapter, SearchRequest
 from epf.sourcing.jlcpcb import (
     CDFER_DEFAULT_URL,
     CDFER_EXPECTED_FORMAT,
@@ -29,6 +29,7 @@ from epf.sourcing.jlcpcb import (
     JlcpcbCatalog,
     JlcpcbCatalogSyncer,
     JlcpcbProviderAdapter,
+    _parse_rdson,
     clean_jlcpcb_manufacturer,
     normalize_jlcpcb_category,
     parse_attrition_json,
@@ -746,3 +747,139 @@ def test_cli_catalog_status_readonly_and_sync_envelopes(
     assert env_status["ok"] is True
     assert env_status["data"]["exists"] is True
     assert env_status["data"]["total_rows"] == 10
+
+
+def test_fu015_parse_rdson_two_clause_conditions() -> None:
+    rds, vgs = _parse_rdson("25mΩ @ 6A, 4.5V")
+    assert rds == pytest.approx(0.025)
+    assert vgs == pytest.approx(4.5)
+
+    rds, vgs = _parse_rdson("25mΩ @ 4.5V, 6A")
+    assert rds == pytest.approx(0.025)
+    assert vgs == pytest.approx(4.5)
+
+    rds, vgs = _parse_rdson("25mΩ @ 4.5V")
+    assert rds == pytest.approx(0.025)
+    assert vgs == pytest.approx(4.5)
+
+    rds, vgs = _parse_rdson("25mΩ")
+    assert rds == pytest.approx(0.025)
+    assert vgs is None
+
+    # Never misparse current as voltage
+    rds, vgs = _parse_rdson("25mΩ @ 6A")
+    assert rds == pytest.approx(0.025)
+    assert vgs is None
+
+    # Explicit key labels: skip Vds=, capture Vgs=
+    rds, vgs = _parse_rdson("25mΩ @ Id=6A, Vgs=4.5V")
+    assert rds == pytest.approx(0.025)
+    assert vgs == pytest.approx(4.5)
+
+    rds, vgs = _parse_rdson("25mΩ @ Vds=20V, Vgs=4.5V")
+    assert rds == pytest.approx(0.025)
+    assert vgs == pytest.approx(4.5)
+
+    # mV condition scaling
+    rds, vgs = _parse_rdson("25mΩ @ 600mA, 4500mV")
+    assert rds == pytest.approx(0.025)
+    assert vgs == pytest.approx(4.5)
+
+    # Space-separated two-clause condition
+    rds, vgs = _parse_rdson("25mΩ @ 6A 4.5V")
+    assert rds == pytest.approx(0.025)
+    assert vgs == pytest.approx(4.5)
+
+
+def test_fu015_jlcpcb_adapter_search_offset_category_id_and_param_filters(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        _make_row(
+            lcsc=200001,
+            mfr="MOS-A",
+            category="MOSFETs",
+            subcategory="MOSFETs",
+            package="SOT-23",
+            stock=5000,
+            attributes={"Type": "N-Channel", "RDS(on)": "25mΩ @ 6A, 4.5V"},
+        ),
+        _make_row(
+            lcsc=200002,
+            mfr="MOS-B",
+            category="MOSFETs",
+            subcategory="MOSFETs",
+            package="SOT-23",
+            stock=4000,
+            attributes={"Type": "N-Channel", "RDS(on)": "30mΩ @ 4.5V, 5A"},
+        ),
+        _make_row(
+            lcsc=200003,
+            mfr="MOS-C",
+            category="MOSFETs",
+            subcategory="MOSFETs",
+            package="SOT-23",
+            stock=3000,
+            attributes={"Type": "N-Channel", "RDS(on)": "40mΩ @ 6A"},
+        ),
+    ]
+    src_db = _build_cdfer_db(tmp_path / "cdfer.sqlite3", rows)
+    catalog_path = tmp_path / "catalogs" / "jlcpcb.sqlite"
+    JlcpcbCatalogSyncer(catalog_path=catalog_path).sync_catalog(source_file=src_db)
+
+    with JlcpcbCatalog(catalog_path) as cat:
+        # Verify two-clause Rds(on) Vgs values survived sync into si_mosfets
+        m_a = cat.search(category="mosfets_bjts", constraints=["rds_on_ohm@vgs=4.5 <= 0.026"])
+        assert [c.part.mpn_norm for c in m_a] == ["MOS-A"]
+        m_b = cat.search(category="mosfets_bjts", constraints=["rds_on_ohm@vgs=4.5 <= 0.035"])
+        assert [c.part.mpn_norm for c in m_b] == ["MOS-A", "MOS-B"]
+        # SI family pagination via offset
+        m_b_p2 = cat.search(
+            category="mosfets_bjts",
+            constraints=["rds_on_ohm@vgs=4.5 <= 0.035"],
+            limit=1,
+            offset=1,
+        )
+        assert [c.part.mpn_norm for c in m_b_p2] == ["MOS-B"]
+
+        adapter = JlcpcbProviderAdapter(cat)
+        # Base search pagination via offset (no query)
+        page1 = adapter.search(SearchRequest(category="mosfets_bjts", limit=1, offset=0))
+        page2 = adapter.search(SearchRequest(category="mosfets_bjts", limit=1, offset=1))
+        page3 = adapter.search(SearchRequest(category="mosfets_bjts", limit=1, offset=2))
+        assert [c.part.mpn_norm for c in page1.candidates] == ["MOS-A"]
+        assert [c.part.mpn_norm for c in page2.candidates] == ["MOS-B"]
+        assert [c.part.mpn_norm for c in page3.candidates] == ["MOS-C"]
+
+        # Query (prefix + FTS) pagination via offset
+        q_p1 = adapter.search(SearchRequest(query="MOS", limit=1, offset=0))
+        q_p2 = adapter.search(SearchRequest(query="MOS", limit=1, offset=1))
+        assert len(q_p1.candidates) == 1
+        assert len(q_p2.candidates) == 1
+        assert q_p1.candidates[0].part.mpn_norm != q_p2.candidates[0].part.mpn_norm
+
+        # Cursor fallback works as offset when numeric
+        q_cur = adapter.search(SearchRequest(category="mosfets_bjts", limit=1, cursor="2"))
+        assert [c.part.mpn_norm for c in q_cur.candidates] == ["MOS-C"]
+
+        # Unsupported numeric category_id (without string category) fails closed with warning
+        bad_cat = adapter.search(SearchRequest(category_id=278))
+        assert bad_cat.candidates == []
+        assert bad_cat.total_count == 0
+        assert any("UNSUPPORTED_CATEGORY_ID" in w for w in bad_cat.warnings)
+
+        # String category alongside category_id still honors string category
+        both_cat = adapter.search(SearchRequest(category="mosfets_bjts", category_id=278, limit=5))
+        assert len(both_cat.candidates) == 3
+
+        # Unsupported opaque parameter_filters fails closed with warning (never drops filter)
+        bad_pf = adapter.search(
+            SearchRequest(
+                category="mosfets_bjts",
+                parameter_filters=[ParameterFilter(parameter_id=2087, filter_values=["25mOhm"])],
+            )
+        )
+        assert bad_pf.candidates == []
+        assert bad_pf.total_count == 0
+        assert bad_pf.applied_filters == []
+        assert any("UNSUPPORTED_PARAMETER_FILTERS" in w for w in bad_pf.warnings)

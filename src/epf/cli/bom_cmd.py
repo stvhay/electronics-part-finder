@@ -1034,7 +1034,10 @@ def part_alternates_command(
     ] = None,
     source: Annotated[
         str,
-        typer.Option("--source", help="Source: auto, local, jlcpcb, digikey, or mouser."),
+        typer.Option(
+            "--source",
+            help="Source: auto, local, jlcpcb, lcsc, digikey, mouser, arrow, nexar, or farnell.",
+        ),
     ] = "auto",
     limit: Annotated[
         int,
