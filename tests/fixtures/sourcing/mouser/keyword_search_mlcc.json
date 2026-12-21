@@ -1,0 +1,145 @@
+{
+  "Errors": [],
+  "SearchResults": {
+    "NumberOfResult": 42,
+    "Parts": [
+      {
+        "Availability": "1,234 In Stock",
+        "AvailabilityInStock": "1234",
+        "Category": "Multilayer Ceramic Capacitors MLCC - SMD/SMT",
+        "DataSheetUrl": "https://www.mouser.com/datasheet/2/281/GRM155R60J106ME05-01-example.pdf",
+        "Description": "Multilayer Ceramic Capacitors MLCC - SMD/SMT 0402 10uF 6.3Volts X5R 20%",
+        "FactoryStock": "0",
+        "LeadTime": "12 Weeks",
+        "LifecycleStatus": "Active",
+        "Manufacturer": "Murata Electronics",
+        "ManufacturerPartNumber": "GRM155R60J106ME05D",
+        "Min": "1",
+        "MouserPartNumber": "81-GRM155R60J106ME05",
+        "Mult": "1",
+        "PriceBreaks": [
+          {
+            "Quantity": 1,
+            "Price": "$0.1234",
+            "Currency": "USD"
+          },
+          {
+            "Quantity": 100,
+            "Price": "$0.0450",
+            "Currency": "USD"
+          },
+          {
+            "Quantity": 1000,
+            "Price": "$0.0215",
+            "Currency": "USD"
+          }
+        ],
+        "ProductAttributes": [
+          {
+            "AttributeName": "Packaging",
+            "AttributeValue": "Cut Tape"
+          },
+          {
+            "AttributeName": "Capacitance",
+            "AttributeValue": "10 uF"
+          },
+          {
+            "AttributeName": "Voltage Rating DC",
+            "AttributeValue": "6.3 VDC"
+          },
+          {
+            "AttributeName": "Dielectric",
+            "AttributeValue": "X5R"
+          },
+          {
+            "AttributeName": "Tolerance",
+            "AttributeValue": "20 %"
+          },
+          {
+            "AttributeName": "Case Code - in",
+            "AttributeValue": "0402"
+          },
+          {
+            "AttributeName": "Case Code - mm",
+            "AttributeValue": "1005"
+          },
+          {
+            "AttributeName": "Length",
+            "AttributeValue": "1 mm"
+          },
+          {
+            "AttributeName": "Width",
+            "AttributeValue": "0.5 mm"
+          },
+          {
+            "AttributeName": "Thickness",
+            "AttributeValue": "0.7 mm"
+          },
+          {
+            "AttributeName": "Minimum Operating Temperature",
+            "AttributeValue": "-55 C"
+          },
+          {
+            "AttributeName": "Maximum Operating Temperature",
+            "AttributeValue": "+85 C"
+          }
+        ],
+        "ProductDetailUrl": "https://www.mouser.com/ProductDetail/Murata-Electronics/GRM155R60J106ME05D",
+        "Reeling": true,
+        "ROHSStatus": "RoHS Compliant",
+        "SuggestedReplacement": "GRM155R60J106ME15D",
+        "IsDiscontinued": "false"
+      },
+      {
+        "Availability": "Factory Special Order",
+        "AvailabilityInStock": "0",
+        "Category": "Multilayer Ceramic Capacitors MLCC - SMD/SMT",
+        "DataSheetUrl": "https://www.mouser.com/datasheet/2/396/CL05A106MQ5NUNC-example.pdf",
+        "Description": "Multilayer Ceramic Capacitors MLCC - SMD/SMT 0402 10uF 6.3V X5R 20%",
+        "FactoryStock": "5000",
+        "LeadTime": "84 Days",
+        "LifecycleStatus": "New Product",
+        "Manufacturer": "Samsung Electro-Mechanics",
+        "ManufacturerPartNumber": "CL05A106MQ5NUNC",
+        "Min": "10",
+        "MouserPartNumber": "187-CL05A106MQ5NUNC",
+        "Mult": "10",
+        "PriceBreaks": [
+          {
+            "Quantity": 10,
+            "Price": "€1,23",
+            "Currency": "EUR"
+          },
+          {
+            "Quantity": 10000,
+            "Price": "€1.234,56",
+            "Currency": "EUR"
+          }
+        ],
+        "ProductAttributes": [
+          {
+            "AttributeName": "Packaging",
+            "AttributeValue": "Reel"
+          },
+          {
+            "AttributeName": "Capacitance",
+            "AttributeValue": "10 uF"
+          },
+          {
+            "AttributeName": "Voltage Rating DC",
+            "AttributeValue": "6.3 V"
+          },
+          {
+            "AttributeName": "Dielectric",
+            "AttributeValue": "X5R"
+          }
+        ],
+        "ProductDetailUrl": "https://www.mouser.com/ProductDetail/Samsung/CL05A106MQ5NUNC",
+        "Reeling": true,
+        "ROHSStatus": "RoHS Compliant",
+        "SuggestedReplacement": "",
+        "IsDiscontinued": "false"
+      }
+    ]
+  }
+}
