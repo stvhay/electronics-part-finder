@@ -1,0 +1,60 @@
+|***************************************************************************
+|                National Semiconductor Corporation
+|                    Interface Products Group
+|                   IBIS Model of DS90CR288MTD
+|                    High Speed Link Receiver
+|                         56L TSSOP
+|***************************************************************************
+|
+[IBIS Ver]      2.1
+[Comment char]  |_char
+[File name]     90cr288.ibs   
+[File Rev]      1.3
+[Date]          7/27/00
+[Source]        File originated at National Semiconductor Corporation.
+                Interface Group/Analog Division. All data based on
+                Empirical Measurements(Bench). 
+[Notes]         File created by DT. 
+                     Revision 1.0: The original model.
+                     Revision 1.1: Corrected driver output pulldown 
+                                   and pullup.
+                     Revision 1.2: Corrected ground and power clamp data.
+                     Revision 1.3: Deleted repeating data point in RIN model
+                                   Changed Vih/Vil for RIN to 100mV
+                                   Deleted V/T data for ROUT because data is
+                                   not accurate
+[Disclaimer]    
+(C) Copyright National Semiconductor Corporation 2000
+                All rights reserved
+
+     National Semiconductor Corporation hereby grants
+| [truncated for fixture size]
+[Pin]      signal_name         model_name           R_pin   L_pin    C_pin      
+|
+1            RxOUT22           DS90CR288_ROUT       90.0m   3.077n   0.122p
+2            RxOUT23           DS90CR288_ROUT       90.0m   2.704n   0.107p
+3            RxOUT24           DS90CR288_ROUT       90.0m   2.405n   0.106p
+4            GND               GND                  70.0m   2.105n   0.096p
+5            RxOUT25           DS90CR288_ROUT       70.0m   1.874n   0.080p
+6            RxOUT26           DS90CR288_ROUT       60.0m   1.619n   0.071p
+7            RxOUT27           DS90CR288_ROUT       60.0m   1.414n   0.068p
+8            LVDSGND           GND                  60.0m   1.405n   0.068p
+9            RxIN0-            DS90CR288_RIN        50.0m   1.407n   0.055p
+10           RxIN0+            DS90CR288_RIN        50.0m   1.396n   0.055p
+11           RxIN1-            DS90CR288_RIN        50.0m   1.365n   0.055p
+12           RxIN1+            DS90CR288_RIN        50.0m   1.318n   0.055p
+13           LVDSVCC           POWER                40.0m   1.277n   0.057p
+14           LVDSGND           GND                  30.0m   1.249n   0.061p
+| [truncated for fixture size]
+[Diff_pin]   inv_pin    vdiff    tdelay_typ    tdelay_min    tdelay_max
+|
+| The '+' pin is Diff_pin and the '-' pin is the inv_pin
+|
+10      9       0.1      0      0      0
+12      11      0.1      0      0      0
+16      15      0.1      0      0      0
+18      17      0.1      0      0      0
+20      19      0.1      0      0      0
+|
+|****************************************************************************
+|                  RECEIVER INPUT  MODEL

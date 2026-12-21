@@ -1,0 +1,985 @@
+{
+  "pymupdf_version": "2.3",
+  "pdfplumber_version": "0.11.11",
+  "ecdtools_version": "0.7.0",
+  "pdf": {
+    "summary": {
+      "total_quotes": 30,
+      "clean_font_quotes": 26,
+      "corrupted_cmap_quotes": 4,
+      "pymupdf": {
+        "raw_hits": 11,
+        "raw_pct": 36.7,
+        "ws_hits": 17,
+        "ws_pct": 56.7,
+        "m2a_hits": 27,
+        "m2a_pct": 90.0,
+        "m2a_punct_hits": 27,
+        "m2a_punct_pct": 90.0,
+        "clean_m2a_hits": 26,
+        "clean_m2a_pct": 100.0
+      },
+      "pdfplumber": {
+        "raw_hits": 9,
+        "raw_pct": 30.0,
+        "ws_hits": 9,
+        "ws_pct": 30.0,
+        "m2a_hits": 15,
+        "m2a_pct": 50.0,
+        "m2a_punct_hits": 15,
+        "m2a_punct_pct": 50.0,
+        "clean_m2a_hits": 14,
+        "clean_m2a_pct": 53.8
+      },
+      "combined_or": {
+        "m2a_hits": 27,
+        "m2a_pct": 90.0,
+        "clean_m2a_hits": 26,
+        "clean_m2a_pct": 100.0
+      },
+      "total_pages": 315,
+      "total_pymupdf_ms": 862.9,
+      "total_pdfplumber_ms": 22962.0
+    },
+    "timings": [
+      {
+        "file": "tps62840.pdf",
+        "pages": 45,
+        "pymupdf_total_ms": 165.1,
+        "pymupdf_ms_per_page": 3.67,
+        "pdfplumber_total_ms": 4630.0,
+        "pdfplumber_ms_per_page": 102.89,
+        "speedup_ratio": 28.0
+      },
+      {
+        "file": "tpd4e05u06.pdf",
+        "pages": 39,
+        "pymupdf_total_ms": 113.0,
+        "pymupdf_ms_per_page": 2.9,
+        "pdfplumber_total_ms": 4149.7,
+        "pdfplumber_ms_per_page": 106.4,
+        "speedup_ratio": 36.7
+      },
+      {
+        "file": "tmp102.pdf",
+        "pages": 33,
+        "pymupdf_total_ms": 92.1,
+        "pymupdf_ms_per_page": 2.79,
+        "pdfplumber_total_ms": 2389.6,
+        "pdfplumber_ms_per_page": 72.41,
+        "speedup_ratio": 26.0
+      },
+      {
+        "file": "tlv320aic3104.pdf",
+        "pages": 103,
+        "pymupdf_total_ms": 279.8,
+        "pymupdf_ms_per_page": 2.72,
+        "pdfplumber_total_ms": 6287.8,
+        "pdfplumber_ms_per_page": 61.05,
+        "speedup_ratio": 22.5
+      },
+      {
+        "file": "lis2dw12.pdf",
+        "pages": 65,
+        "pymupdf_total_ms": 134.0,
+        "pymupdf_ms_per_page": 2.06,
+        "pdfplumber_total_ms": 3710.5,
+        "pdfplumber_ms_per_page": 57.08,
+        "speedup_ratio": 27.7
+      },
+      {
+        "file": "ntd18n06l-d.pdf",
+        "pages": 9,
+        "pymupdf_total_ms": 23.9,
+        "pymupdf_ms_per_page": 2.65,
+        "pdfplumber_total_ms": 440.9,
+        "pdfplumber_ms_per_page": 48.99,
+        "speedup_ratio": 18.5
+      },
+      {
+        "file": "KEM_C1006_X5R_SMD.pdf",
+        "pages": 21,
+        "pymupdf_total_ms": 55.0,
+        "pymupdf_ms_per_page": 2.62,
+        "pdfplumber_total_ms": 1353.5,
+        "pdfplumber_ms_per_page": 64.45,
+        "speedup_ratio": 24.6
+      }
+    ],
+    "tables": [
+      {
+        "file": "tps62840.pdf",
+        "page": 7,
+        "description": "Electrical Characteristics (borderless horizontal-rule)",
+        "pymupdf_ms": 324.7,
+        "pymupdf": {
+          "table_count": 1,
+          "total_rows": 22,
+          "col_counts": [
+            7
+          ],
+          "empty_cell_pct": 37.7
+        },
+        "pdfplumber_ms": 64.8,
+        "pdfplumber": {
+          "table_count": 1,
+          "total_rows": 22,
+          "col_counts": [
+            7
+          ],
+          "empty_cell_pct": 37.7
+        }
+      },
+      {
+        "file": "tlv320aic3104.pdf",
+        "page": 5,
+        "description": "Pin Functions (32-pin QFN)",
+        "pymupdf_ms": 258.5,
+        "pymupdf": {
+          "table_count": 1,
+          "total_rows": 25,
+          "col_counts": [
+            4
+          ],
+          "empty_cell_pct": 3.0
+        },
+        "pdfplumber_ms": 108.7,
+        "pdfplumber": {
+          "table_count": 1,
+          "total_rows": 25,
+          "col_counts": [
+            4
+          ],
+          "empty_cell_pct": 3.0
+        }
+      },
+      {
+        "file": "lis2dw12.pdf",
+        "page": 4,
+        "description": "Pin description (12-pin LGA, merged cells)",
+        "pymupdf_ms": 92.0,
+        "pymupdf": {
+          "table_count": 1,
+          "total_rows": 13,
+          "col_counts": [
+            3
+          ],
+          "empty_cell_pct": 0.0
+        },
+        "pdfplumber_ms": 67.5,
+        "pdfplumber": {
+          "table_count": 2,
+          "total_rows": 15,
+          "col_counts": [
+            3
+          ],
+          "empty_cell_pct": 11.1
+        }
+      },
+      {
+        "file": "ntd18n06l-d.pdf",
+        "page": 2,
+        "description": "Electrical Characteristics (onsemi MOSFET)",
+        "pymupdf_ms": 472.6,
+        "pymupdf": {
+          "table_count": 2,
+          "total_rows": 34,
+          "col_counts": [
+            3,
+            6
+          ],
+          "empty_cell_pct": 31.7
+        },
+        "pdfplumber_ms": 66.7,
+        "pdfplumber": {
+          "table_count": 8,
+          "total_rows": 27,
+          "col_counts": [
+            3,
+            6,
+            7
+          ],
+          "empty_cell_pct": 13.9
+        }
+      }
+    ],
+    "quotes": [
+      {
+        "id": "Q01",
+        "file": "tps62840.pdf",
+        "page": 1,
+        "section": "features",
+        "tags": [
+          "unicode_micro"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "partial_match(5/7_tokens)"
+      },
+      {
+        "id": "Q02",
+        "file": "tps62840.pdf",
+        "page": 5,
+        "section": "pinout",
+        "tags": [
+          "wrapped_cell",
+          "unicode_micro"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "reading_order_or_column_interleave"
+      },
+      {
+        "id": "Q03",
+        "file": "tps62840.pdf",
+        "page": 6,
+        "section": "footnote",
+        "tags": [
+          "unicode_ohm",
+          "wrapped_cell"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "reading_order_or_column_interleave"
+      },
+      {
+        "id": "Q04",
+        "file": "tps62840.pdf",
+        "page": 6,
+        "section": "electrical",
+        "tags": [
+          "unicode_ohm_sign_U2126",
+          "unicode_minus"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "reading_order_or_column_interleave"
+      },
+      {
+        "id": "Q05",
+        "file": "tps62840.pdf",
+        "page": 7,
+        "section": "electrical",
+        "tags": [
+          "unicode_micro",
+          "wrapped_cell",
+          "ascii_micro_variant"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "reading_order_or_column_interleave"
+      },
+      {
+        "id": "Q06",
+        "file": "tpd4e05u06.pdf",
+        "page": 1,
+        "section": "features",
+        "tags": [
+          "plus_minus",
+          "unicode_dash"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q07",
+        "file": "tpd4e05u06.pdf",
+        "page": 4,
+        "section": "pinout",
+        "tags": [
+          "wrapped_cell"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": true,
+        "pdfplumber_ws": true,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q08",
+        "file": "tpd4e05u06.pdf",
+        "page": 6,
+        "section": "footnote",
+        "tags": [
+          "unicode_celsius_U2103"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q09",
+        "file": "tpd4e05u06.pdf",
+        "page": 6,
+        "section": "abs_max",
+        "tags": [
+          "hyphen_wrap",
+          "wrapped_cell"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "partial_match(6/7_tokens)"
+      },
+      {
+        "id": "Q10",
+        "file": "tpd4e05u06.pdf",
+        "page": 7,
+        "section": "electrical",
+        "tags": [
+          "unicode_f_hook_U0192",
+          "unicode_micro"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "partial_match(7/8_tokens)"
+      },
+      {
+        "id": "Q11",
+        "file": "tmp102.pdf",
+        "page": 1,
+        "section": "features",
+        "tags": [
+          "unicode_mu_U03BC"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": true,
+        "pdfplumber_ws": true,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q12",
+        "file": "tmp102.pdf",
+        "page": 4,
+        "section": "abs_max",
+        "tags": [
+          "unicode_le",
+          "wrapped_cell"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "reading_order_or_column_interleave"
+      },
+      {
+        "id": "Q13",
+        "file": "tmp102.pdf",
+        "page": 4,
+        "section": "thermal",
+        "tags": [
+          "unicode_theta",
+          "unicode_degree"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "partial_match(5/6_tokens)"
+      },
+      {
+        "id": "Q14",
+        "file": "tmp102.pdf",
+        "page": 5,
+        "section": "electrical",
+        "tags": [
+          "unicode_micro",
+          "wrapped_cell"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "reading_order_or_column_interleave"
+      },
+      {
+        "id": "Q15",
+        "file": "tlv320aic3104.pdf",
+        "page": 5,
+        "section": "pinout",
+        "tags": [
+          "unicode_dash"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": true,
+        "pdfplumber_ws": true,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q16",
+        "file": "tlv320aic3104.pdf",
+        "page": 5,
+        "section": "pinout",
+        "tags": [
+          "unicode_dash"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": true,
+        "pdfplumber_ws": true,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q17",
+        "file": "tlv320aic3104.pdf",
+        "page": 7,
+        "section": "abs_max",
+        "tags": [
+          "unicode_dash",
+          "unicode_theta"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "no_match"
+      },
+      {
+        "id": "Q18",
+        "file": "tlv320aic3104.pdf",
+        "page": 7,
+        "section": "electrical",
+        "tags": [
+          "unicode_ohm_sign_U2126"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q19",
+        "file": "lis2dw12.pdf",
+        "page": 1,
+        "section": "features",
+        "tags": [
+          "unicode_micro",
+          "plus_minus"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": true,
+        "pdfplumber_ws": true,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q20",
+        "file": "lis2dw12.pdf",
+        "page": 4,
+        "section": "pinout",
+        "tags": [
+          "wrapped_cell"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": true,
+        "pdfplumber_ws": true,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q21",
+        "file": "lis2dw12.pdf",
+        "page": 5,
+        "section": "electrical",
+        "tags": [
+          "unicode_ohm_sign_U2126"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q22",
+        "file": "lis2dw12.pdf",
+        "page": 7,
+        "section": "electrical",
+        "tags": [
+          "unicode_micro",
+          "wrapped_cell"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "",
+        "pdfplumber_note": "reading_order_or_column_interleave"
+      },
+      {
+        "id": "Q23",
+        "file": "ntd18n06l-d.pdf",
+        "page": 1,
+        "section": "abs_max",
+        "tags": [
+          "unicode_minus",
+          "corrupted_cmap"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": false,
+        "pymupdf_m2a_punct": false,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "corrupted_cmap_or_cid_glyph",
+        "pdfplumber_note": "corrupted_cmap_or_cid_glyph"
+      },
+      {
+        "id": "Q24",
+        "file": "ntd18n06l-d.pdf",
+        "page": 1,
+        "section": "thermal",
+        "tags": [
+          "unicode_theta",
+          "corrupted_cmap"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": false,
+        "pymupdf_m2a_punct": false,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "corrupted_cmap_or_cid_glyph",
+        "pdfplumber_note": "corrupted_cmap_or_cid_glyph"
+      },
+      {
+        "id": "Q25",
+        "file": "ntd18n06l-d.pdf",
+        "page": 2,
+        "section": "electrical",
+        "tags": [
+          "unicode_minus",
+          "corrupted_cmap"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q26",
+        "file": "ntd18n06l-d.pdf",
+        "page": 2,
+        "section": "electrical",
+        "tags": [
+          "unicode_ohm",
+          "corrupted_cmap"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": false,
+        "pymupdf_m2a_punct": false,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": false,
+        "pdfplumber_m2a_punct": false,
+        "pymupdf_note": "corrupted_cmap_or_cid_glyph",
+        "pdfplumber_note": "corrupted_cmap_or_cid_glyph"
+      },
+      {
+        "id": "Q27",
+        "file": "KEM_C1006_X5R_SMD.pdf",
+        "page": 1,
+        "section": "features",
+        "tags": [
+          "unicode_mu_U03BC",
+          "plus_minus"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": true,
+        "pdfplumber_ws": true,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q28",
+        "file": "KEM_C1006_X5R_SMD.pdf",
+        "page": 2,
+        "section": "mechanical",
+        "tags": [
+          "unicode_ge",
+          "unicode_micro"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": true,
+        "pdfplumber_ws": true,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q29",
+        "file": "KEM_C1006_X5R_SMD.pdf",
+        "page": 3,
+        "section": "electrical",
+        "tags": [
+          "unicode_minus",
+          "unicode_degree"
+        ],
+        "pymupdf_raw": false,
+        "pymupdf_ws": false,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": false,
+        "pdfplumber_ws": false,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      },
+      {
+        "id": "Q30",
+        "file": "KEM_C1006_X5R_SMD.pdf",
+        "page": 3,
+        "section": "footnote",
+        "tags": [
+          "unicode_ohm",
+          "unicode_micro",
+          "unicode_dash"
+        ],
+        "pymupdf_raw": true,
+        "pymupdf_ws": true,
+        "pymupdf_m2a": true,
+        "pymupdf_m2a_punct": true,
+        "pdfplumber_raw": true,
+        "pdfplumber_ws": true,
+        "pdfplumber_m2a": true,
+        "pdfplumber_m2a_punct": true,
+        "pymupdf_note": "",
+        "pdfplumber_note": ""
+      }
+    ]
+  },
+  "silicon": {
+    "bsdl": [
+      {
+        "file": "STM32G431_441_UFBGA64.bsd",
+        "entity": "STM32G431_441_UFBGA64",
+        "default_pkg": "UFBGA64_PACKAGE",
+        "port_count": 58,
+        "direction_counts": {
+          "in": 5,
+          "out": 1,
+          "inout": 46,
+          "linkage": 6
+        },
+        "pin_map_names": [
+          "UFBGA64_PACKAGE"
+        ],
+        "mapped_pin_count": 64,
+        "unique_ball_count": 64,
+        "duplicate_balls": 0,
+        "unmatched_ports": [],
+        "has_design_warning": true,
+        "design_warning_preview": "Device configuration can effect boundary scan behavior. Keep the PG10 pin low to ensure default boundary scan operation ...",
+        "crlf_line_endings": true,
+        "parse_ms": 1.67
+      },
+      {
+        "file": "lae5um25fcsfbga285.bsm",
+        "entity": "LAE5UM_25F_XXMG285",
+        "default_pkg": "csfbga285",
+        "port_count": 155,
+        "direction_counts": {
+          "inout": 121,
+          "in": 7,
+          "out": 1,
+          "linkage": 26
+        },
+        "pin_map_names": [
+          "csfbga285"
+        ],
+        "mapped_pin_count": 285,
+        "unique_ball_count": 285,
+        "duplicate_balls": 0,
+        "unmatched_ports": [],
+        "has_design_warning": false,
+        "design_warning_preview": null,
+        "crlf_line_endings": false,
+        "parse_ms": 2.14
+      }
+    ],
+    "ibis_ecdtools": [
+      {
+        "file": "90cr288.ibs",
+        "diff_keyword_variant": "[Diff_pin]",
+        "components": [
+          {
+            "component": "DS90CR288MTD",
+            "pin_count": 56,
+            "unique_pin_count": 56,
+            "rlc_annotated_pins": 56,
+            "diff_pair_count": 5,
+            "orphan_diff_refs": [],
+            "sample_diff_pairs": [
+              {
+                "p": "10",
+                "n": "9",
+                "vdiff": "0.1"
+              },
+              {
+                "p": "12",
+                "n": "11",
+                "vdiff": "0.1"
+              },
+              {
+                "p": "16",
+                "n": "15",
+                "vdiff": "0.1"
+              },
+              {
+                "p": "18",
+                "n": "17",
+                "vdiff": "0.1"
+              },
+              {
+                "p": "20",
+                "n": "19",
+                "vdiff": "0.1"
+              }
+            ]
+          }
+        ],
+        "parse_ms": 3.97
+      },
+      {
+        "file": "diff_pecl_term.ibs",
+        "diff_keyword_variant": "[Diff_Pin]",
+        "components": [
+          {
+            "component": "DIFF_PECL_TERM",
+            "pin_count": 6,
+            "unique_pin_count": 6,
+            "rlc_annotated_pins": 0,
+            "diff_pair_count": 2,
+            "orphan_diff_refs": [],
+            "sample_diff_pairs": [
+              {
+                "p": "1",
+                "n": "2",
+                "vdiff": "0.25"
+              },
+              {
+                "p": "3",
+                "n": "4",
+                "vdiff": "0"
+              }
+            ]
+          }
+        ],
+        "parse_ms": 1.04
+      },
+      {
+        "file": "sample2.ibs",
+        "diff_keyword_variant": "[Diff Pin]",
+        "components": [
+          {
+            "component": "XYZ123",
+            "pin_count": 63,
+            "unique_pin_count": 63,
+            "rlc_annotated_pins": 0,
+            "diff_pair_count": 3,
+            "orphan_diff_refs": [],
+            "sample_diff_pairs": [
+              {
+                "p": "52",
+                "n": "53",
+                "vdiff": "1.2"
+              },
+              {
+                "p": "22",
+                "n": "23",
+                "vdiff": "1.2"
+              },
+              {
+                "p": "62",
+                "n": "61",
+                "vdiff": "0"
+              }
+            ]
+          }
+        ],
+        "parse_ms": 19.97
+      }
+    ],
+    "stm32_xml": [
+      {
+        "file": "STM32G031Fx.xml",
+        "xml_namespace": "http://dummy.com",
+        "ref_name": "STM32G031F(4-6-8)Px",
+        "package": "TSSOP20",
+        "family": "STM32G0",
+        "raw_pin_elements": 31,
+        "physical_pin_count": 20,
+        "shared_bonded_positions": 7,
+        "io_pin_count": 29,
+        "total_signal_entries": 196,
+        "avg_signals_per_physical_pin": 9.8,
+        "parse_ms": 0.59
+      },
+      {
+        "file": "STM32F405RGTx.xml",
+        "xml_namespace": "http://dummy.com",
+        "ref_name": "STM32F405RGTx",
+        "package": "LQFP64",
+        "family": "STM32F4",
+        "raw_pin_elements": 64,
+        "physical_pin_count": 64,
+        "shared_bonded_positions": 0,
+        "io_pin_count": 51,
+        "total_signal_entries": 315,
+        "avg_signals_per_physical_pin": 4.92,
+        "parse_ms": 0.75
+      }
+    ]
+  }
+}

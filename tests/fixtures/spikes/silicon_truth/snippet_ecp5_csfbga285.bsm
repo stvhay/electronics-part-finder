@@ -1,0 +1,56 @@
+-- ********************************************************************
+-- * LAE5UM_25F BSDL Model                                              *
+-- *                                                                  *
+-- *           This is a preliminary BSDL file.                       *
+-- *         It has not been verified on silicon.                     *
+-- *                                                                  *
+-- * File Version:      1.13                                          *
+-- * File Date:         12/ 2/2016                                    *
+-- *                                                                  *
+-- * Standard Test Access Port and Boundary-Scan Architecture         *
+-- * VHDL Description File                                            *
+-- *                                                                  *
+-- * This BSDL file is created by genBSDL V3.7 according to:          *
+-- * - IEEE Standard 1149.1-2001                                      *
+-- *                                                                  *
+-- * Generated with:                                                  *
+-- * - PKT Rev:  1.46                                                 *
+-- * - BSR Rev:  1.7                                                 *
+-- * - OPCODE Rev:  1.1                                               *
+-- *                                                                  *
+-- * This BSDL has been validated for syntax and semantics            *
+-- * compliance to IEEE 1149.1 using:                                 *
+-- * - Goepel BSDL Syntax Checker V3.1.2                              *
+-- * - Agilent BSDL Validation Service                                *
+-- * - Intellitech BSDL Syntax Checker                                *
+-- *                                                                  *
+-- *  Copyright 2013 - 2016                                           *
+-- *  Lattice Semiconductor Corporation                               *
+-- *  5555 NE Moore Ct.                                               *
+-- *  Hillsboro, OR 97124                                             *
+-- [truncated for fixture size]
+	constant csfbga285 : PIN_MAP_STRING :=
+		"        PL2A:  C12, " &
+		"        PL2B:  B12, " &
+		"        PL5A:  A12, " &
+		"        PL8A:  D13, " &
+		"        PL8B:  C13, " &
+		"       PL14A:  B13, " &
+		"       PL14C:  C15, " & --secfnc VREF1_7 
+		"       PL14B:  A13, " &
+		"       PL14D:  A15, " &
+		"       PL17A:  D15, " &
+		"       PL17B:  D16, " &
+		"       PL20A:  B15, " & --secfnc GR_PCLK7_1 
+		"       PL20C:  C16, " & --secfnc GR_PCLK7_0 
+		"       PL20B:  A16, " &
+		"       PL23A:  A17, " & --secfnc PCLKT7_1 
+		"       PL23C:  B18, " & --secfnc PCLKT7_0 
+		"       PL23B:  B17, " & --secfnc PCLKC7_1 
+		"       PL23D:  C17, " & --secfnc PCLKC7_0 
+		"       PL26A:  D17, " & --secfnc PCLKT6_1 
+		"       PL26C:  D18, " & --secfnc PCLKT6_0 
+		"       PL26B:  C18, " & --secfnc PCLKC6_1 
+		"       PL26D:  F18, " & --secfnc PCLKC6_0 
+		"       PL29A:  F17, " & --secfnc GR_PCLK6_0 
+-- [truncated for fixture size]
