@@ -582,7 +582,22 @@ def test_curve_and_model_cli_end_to_end(
     assert got_env["data"]["curve_id"] == curve_id
     assert len(got_env["data"]["points"]) == 11
 
-    # 4. curve eval (in-domain @ 3.8V)
+    # 4. curve eval (in-domain @ 3.8V) — requires matching --package when curve is package-specific
+    ev_no_pkg = runner.invoke(
+        app,
+        [
+            "curve",
+            "eval",
+            "murata:GRM155R60J106ME15",
+            "--type",
+            "dc_bias_cap_vs_v",
+            "--at",
+            "3.8V",
+            "--json",
+        ],
+    )
+    assert ev_no_pkg.exit_code == 2
+
     ev = runner.invoke(
         app,
         [
@@ -591,6 +606,8 @@ def test_curve_and_model_cli_end_to_end(
             "murata:GRM155R60J106ME15",
             "--type",
             "dc_bias_cap_vs_v",
+            "--package",
+            "0402",
             "--at",
             "3.8V",
             "--json",
@@ -611,6 +628,8 @@ def test_curve_and_model_cli_end_to_end(
             "murata:GRM155R60J106ME15",
             "--type",
             "dc_bias_cap_vs_v",
+            "--package",
+            "0402",
             "--at",
             "10V",
             "--json",
@@ -655,3 +674,630 @@ def test_curve_and_model_cli_end_to_end(
     # 7. Missing curve get returns exit code 2
     miss = runner.invoke(app, ["curve", "get", "nonexistent-id", "--json"])
     assert miss.exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+# P1-1 Closure Tests: Pre-Write NDA Digest Guard & All-Model-Type Inspection
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_project_only_blob_reimport_blocked_before_global_write(tmp_path: Path) -> None:
+    """Project-first CSV & SPICE reimports against a different public target must fail cleanly."""
+    src_csv = tmp_path / "nda_curve_orig.csv"
+    src_csv.write_text("Freq [Hz],PSRR [dB]\n100,82.0\n10000,62.0\n", encoding="utf-8")
+    renamed_csv = tmp_path / "public_renamed.csv"
+    renamed_csv.write_bytes(src_csv.read_bytes())
+
+    src_spice = tmp_path / "nda_model_orig.lib"
+    src_spice.write_text(".SUBCKT NDA_SECRET 1 2\nR1 1 2 10\n.ENDS\n", encoding="utf-8")
+    renamed_spice = tmp_path / "public_renamed.lib"
+    renamed_spice.write_bytes(src_spice.read_bytes())
+
+    # Test both fresh global store and existing global store (with unrelated blob).
+    for case in ("fresh_global", "existing_global"):
+        case_dir = tmp_path / case
+        project_blobs = BlobStore(case_dir / "project_blobs")
+        global_blobs = BlobStore(case_dir / "global_blobs")
+
+        with (
+            _make_db(case_dir, "global.sqlite") as global_db,
+            _make_db(case_dir, "project.sqlite") as project_db,
+        ):
+            if case == "existing_global":
+                unrelated = global_blobs.put_bytes(b"unrelated public blob")
+                global_db.register_blob(
+                    sha256=unrelated.sha256,
+                    size_bytes=unrelated.size_bytes,
+                    rel_path=unrelated.rel_path,
+                    media_type="text/plain",
+                    source_url=None,
+                    scope=Scope.GLOBAL,
+                )
+
+            initial_blob_rows = int(
+                global_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]
+            )
+
+            proj_curve = import_curve_csv(
+                project_db,
+                project_blobs,
+                "acme_nda:SECRET-LDO",
+                src_csv,
+                curve_type=CurveType.PSRR_VS_FREQ,
+                scope=Scope.PROJECT,
+            )
+            proj_model = link_simulation_model(
+                project_db,
+                project_blobs,
+                "acme_nda:SECRET-LDO",
+                SimulationModelType.SPICE,
+                src_spice,
+                scope=Scope.PROJECT,
+            )
+            assert proj_curve.source_blob_sha256 is not None
+            csv_sha = proj_curve.source_blob_sha256
+            spice_sha = proj_model.blob_sha256
+
+            # 1. Both DB + blob project evidence
+            for ev_label, p_db, p_blobs in (
+                ("both", project_db, project_blobs),
+                ("db_only", project_db, None),
+                ("blob_only", None, project_blobs),
+            ):
+                with pytest.raises(CurveError, match="project-local/NDA"):
+                    import_curve_csv(
+                        global_db,
+                        global_blobs,
+                        "ti:PUBLIC_LDO",
+                        renamed_csv,
+                        curve_type=CurveType.PSRR_VS_FREQ,
+                        scope=Scope.GLOBAL,
+                        project_db=p_db,
+                        project_blobs=p_blobs,
+                    )
+                with pytest.raises(CurveError, match="project-local/NDA"):
+                    link_simulation_model(
+                        global_db,
+                        global_blobs,
+                        "ti:PUBLIC_LDO",
+                        SimulationModelType.SPICE,
+                        renamed_spice,
+                        scope=Scope.GLOBAL,
+                        project_db=p_db,
+                        project_blobs=p_blobs,
+                    )
+                assert not global_blobs.exists(csv_sha), f"{case}/{ev_label}: CSV leaked"
+                assert not global_blobs.exists(spice_sha), f"{case}/{ev_label}: SPICE leaked"
+                assert list_curves(global_db, "ti:PUBLIC_LDO") == []
+                assert list_simulation_models(global_db, "ti:PUBLIC_LDO") == []
+                assert (
+                    int(global_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+                    == initial_blob_rows
+                )
+
+
+def test_p1_1_all_model_types_including_other_scan_nda_and_allow_global_dups(
+    tmp_path: Path,
+) -> None:
+    """Private paths & project-only digests are rejected across ALL model types incl. 'other'."""
+    project_blobs = BlobStore(tmp_path / "project_blobs")
+    global_blobs = BlobStore(tmp_path / "global_blobs")
+
+    with (
+        _make_db(tmp_path, "global.sqlite") as global_db,
+        _make_db(tmp_path, "project.sqlite") as project_db,
+    ):
+        proj_blob = project_blobs.put_bytes(b"secret project-only binary payload")
+
+        # 1. Embedded private path rejected across EVERY SimulationModelType (incl. binary 'other')
+        for mtype in SimulationModelType:
+            f = tmp_path / f"leaky_{mtype.value}.dat"
+            if mtype in (
+                SimulationModelType.S2P,
+                SimulationModelType.S4P,
+                SimulationModelType.TOUCHSTONE,
+            ):
+                f.write_text(
+                    "! /Users/alice/.epf/nda/secret.s2p\n# GHZ S RI R 50\n0.1 0 0 0 0 0 0 0 0\n",
+                    encoding="utf-8",
+                )
+            elif mtype == SimulationModelType.OTHER:
+                # Arbitrary binary bytes containing an embedded private path
+                f.write_bytes(b"\x89BIN\x00\xff\xfe/Users/alice/secret/nda_model.bin\x00\xab")
+            else:
+                f.write_text("* source: /Users/alice/.epf/nda/model.lib\n", encoding="utf-8")
+
+            with pytest.raises(CurveError, match="private/NDA path"):
+                link_simulation_model(
+                    global_db,
+                    global_blobs,
+                    "ti:PUBLIC_PART",
+                    mtype,
+                    f,
+                    scope=Scope.GLOBAL,
+                    project_db=project_db,
+                    project_blobs=project_blobs,
+                    global_blobs=global_blobs,
+                )
+
+        # 2. Embedded 64-hex project-only digest inside binary 'other' model is rejected
+        other_digest = tmp_path / "other_with_digest.bin"
+        other_digest.write_bytes(
+            b"\x00\xff\xfe" + proj_blob.sha256.encode("ascii") + b"\x00\x01\x02"
+        )
+        with pytest.raises(CurveError, match="project-local NDA blob"):
+            link_simulation_model(
+                global_db,
+                global_blobs,
+                "ti:PUBLIC_PART",
+                SimulationModelType.OTHER,
+                other_digest,
+                scope=Scope.GLOBAL,
+                project_db=project_db,
+                project_blobs=project_blobs,
+                global_blobs=global_blobs,
+            )
+
+        # Zero global blobs or models written across all rejections above
+        assert list_simulation_models(global_db, "ti:PUBLIC_PART") == []
+        assert int(global_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == 0
+
+        # 3. Clean binary 'other' file succeeds gracefully without UnicodeDecodeError
+        clean_bin = tmp_path / "clean_model.bin"
+        clean_bin.write_bytes(b"\x89BIN\r\n\x1a\n\x00\xff\xfe\x01\x02\x03clean-public-model")
+        rec1 = link_simulation_model(
+            global_db,
+            global_blobs,
+            "ti:PUBLIC_PART",
+            SimulationModelType.OTHER,
+            clean_bin,
+            scope=Scope.GLOBAL,
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        )
+        assert global_blobs.verify_blob(rec1.blob_sha256)
+
+        # 4. Legitimate pre-existing global duplicate still succeeds even if also in project_blobs
+        project_blobs.put_bytes(clean_bin.read_bytes())
+        rec2 = link_simulation_model(
+            global_db,
+            global_blobs,
+            "ti:PUBLIC_PART_2",
+            SimulationModelType.OTHER,
+            clean_bin,
+            scope=Scope.GLOBAL,
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        )
+        assert rec2.blob_sha256 == rec1.blob_sha256
+
+        # Legitimate pre-existing global CSV duplicate also succeeds
+        pub_csv = tmp_path / "pub.csv"
+        pub_csv.write_text("Freq [Hz],PSRR [dB]\n100,80\n1000,70\n", encoding="utf-8")
+        c1 = import_curve_csv(
+            global_db,
+            global_blobs,
+            "ti:PUBLIC_A",
+            pub_csv,
+            curve_type=CurveType.PSRR_VS_FREQ,
+            scope=Scope.GLOBAL,
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        )
+        project_blobs.put_bytes(pub_csv.read_bytes())
+        c2 = import_curve_csv(
+            global_db,
+            global_blobs,
+            "ti:PUBLIC_B",
+            pub_csv,
+            curve_type=CurveType.PSRR_VS_FREQ,
+            scope=Scope.GLOBAL,
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        )
+        assert c2.source_blob_sha256 == c1.source_blob_sha256
+
+
+# ---------------------------------------------------------------------------
+# P1-2 Closure Tests: Strict CSV Grammar, Blank Lines, Non-Finite/Malformed Rows
+# ---------------------------------------------------------------------------
+
+
+def test_p1_2_blank_line_after_murata_header_and_standalone_unit_rows() -> None:
+    """Blank line after Murata header preserves uF units; standalone V,uF unit row works."""
+    murata_with_blank = (
+        "# Murata SimSurfing Synthetic DC Bias Export\n"
+        "Part Number,GRM155R60J106ME15D\n"
+        "Nominal Capacitance,10 uF\n"
+        "Temperature,25 C\n"
+        "Frequency,1 kHz\n"
+        "DC Bias [V],Capacitance [uF],Capacitance Change [%]\n"
+        "\n"
+        "0.0,10.00,0.0\n"
+        "3.5,3.65,-63.5\n"
+        "4.0,3.25,-67.5\n"
+    )
+    curve = parse_curve_csv_text(
+        murata_with_blank,
+        base_electrical_key="murata:GRM155R60J106ME15",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+    )
+    assert curve.y_unit == "F"
+    ev = evaluate_curve(curve, 3.8)
+    # 3.41 uF (3.41e-6 F), NEVER 3.41 F!
+    assert ev.value == pytest.approx(3.41e-6)
+
+    # Standalone V,uF unit row (no text column header) + blank line before samples
+    standalone = "V,uF\n\n0.0,10.00\n3.5,3.65\n4.0,3.25\n"
+    c_standalone = parse_curve_csv_text(
+        standalone,
+        base_electrical_key="murata:STANDALONE",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+    )
+    assert c_standalone.x_unit == "V"
+    assert c_standalone.y_unit == "F"
+    assert evaluate_curve(c_standalone, 3.8).value == pytest.approx(3.41e-6)
+
+    # Headerless canonical SI + inline units + unsorted + duplicate x preserved
+    headerless_si = "4.0,3.25e-6\n0.0,10.0e-6\n3.5,3.55e-6\n3.5,3.75e-6\n"
+    c_si = parse_curve_csv_text(
+        headerless_si,
+        base_electrical_key="murata:HEADERLESS",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+    )
+    assert evaluate_curve(c_si, 3.8).value == pytest.approx(3.41e-6)
+
+    inline_units = "# inline units comment\n0 V,10 uF\n3.5 V,3.65 uF\n4.0 V,3.25 uF\n"
+    c_inline = parse_curve_csv_text(
+        inline_units,
+        base_electrical_key="murata:INLINE",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+    )
+    assert evaluate_curve(c_inline, 3.8).value == pytest.approx(3.41e-6)
+
+
+@pytest.mark.parametrize(
+    ("name", "bad_csv"),
+    [
+        ("nan_first", "DC Bias [V],Capacitance [uF]\n0.0,NaN\n3.5,3.65\n4.0,3.25\n"),
+        ("nan_interior", "DC Bias [V],Capacitance [uF]\n0.0,10.0\n3.5,NaN\n4.0,3.25\n"),
+        ("inf_last", "DC Bias [V],Capacitance [uF]\n0.0,10.0\n3.5,3.65\n4.0,-Inf\n"),
+        ("malformed_first", "DC Bias [V],Capacitance [uF]\nbad,row\n3.5,3.65\n4.0,3.25\n"),
+        ("malformed_interior", "DC Bias [V],Capacitance [uF]\n0.0,10.0\n3.5,N/A\n4.0,3.25\n"),
+        ("malformed_last", "DC Bias [V],Capacitance [uF]\n0.0,10.0\n3.5,3.65\n4.0,\n"),
+        ("headerless_nan_first", "0.0,NaN\n3.5,3.65e-6\n4.0,3.25e-6\n"),
+        ("unknown_header_bracket_unit", "DC Bias [V],Capacitance [bogus]\n0.0,10.0\n4.0,3.25\n"),
+        ("unknown_header_paren_unit", "Voltage (V),Capacitance (frogs)\n0.0,10.0\n4.0,3.25\n"),
+        ("unknown_unit_row", "DC Bias,Capacitance\nV,bogus\n0.0,10.0\n4.0,3.25\n"),
+        ("unknown_standalone_unit_row", "V,bogus\n0.0,10.0\n4.0,3.25\n"),
+        (
+            "multi_table_blank_with_header",
+            "DC Bias [V],Capacitance [uF]\n0.0,10.0\n3.8,3.41\n\n"
+            "DC Bias [V],Capacitance [uF]\n0.0,10.0\n3.8,5.42\n",
+        ),
+        (
+            "multi_table_blank_no_header",
+            "DC Bias [V],Capacitance [uF]\n0.0,10.0\n3.8,3.41\n\n0.0,10.0\n3.8,5.42\n",
+        ),
+        (
+            "multi_table_adjacent_header",
+            "DC Bias [V],Capacitance [uF]\n0.0,10.0\n3.8,3.41\n"
+            "DC Bias [V],Capacitance [uF]\n0.0,10.0\n3.8,5.42\n",
+        ),
+    ],
+)
+def test_p1_2_invalid_csv_rejected_with_zero_writes(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    name: str,
+    bad_csv: str,
+) -> None:
+    """Non-finite, malformed, unknown-unit, and multi-table CSVs raise ValueError/CurveError."""
+    csv_file = tmp_path / f"{name}.csv"
+    csv_file.write_text(bad_csv, encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            "murata:BADCSV",
+            csv_file,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        )
+
+    assert list_curves(tmp_db, "murata:BADCSV") == []
+    assert int(tmp_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == 0
+
+
+# ---------------------------------------------------------------------------
+# P1-3 Closure Tests: Canonical Axis Contract, ppm <-> pct, % Change Dimension
+# ---------------------------------------------------------------------------
+
+
+def test_p1_3_canonical_axes_ppm_to_pct_and_pct_change_dimension() -> None:
+    """Enforce canonical axes, ppm<->pct normalization, bare efficiency, and % Change ratio dim."""
+    # 1. Efficiency [ppm] normalized to canonical pct (1 pct == 10_000 ppm)
+    eff_ppm = parse_curve_csv_text(
+        "Iout [A],Efficiency [ppm]\n0,750000\n1,800000\n",
+        base_electrical_key="ti:BUCK_PPM",
+        curve_type=CurveType.EFFICIENCY_VS_IOUT,
+    )
+    assert eff_ppm.x_key == "i_out_a"
+    assert eff_ppm.x_unit == "A"
+    assert eff_ppm.y_key == "efficiency_pct"
+    assert eff_ppm.y_unit == "pct"
+    assert evaluate_curve(eff_ppm, 0.0).value == pytest.approx(75.0)
+    assert evaluate_curve(eff_ppm, 1.0).value == pytest.approx(80.0)
+
+    # 2. Bare efficiency data (header without unit & headerless) works cleanly
+    eff_bare = parse_curve_csv_text(
+        "Iout [A],Efficiency\n0,88.0\n1,94.0\n",
+        base_electrical_key="ti:BUCK_BARE",
+        curve_type=CurveType.EFFICIENCY_VS_IOUT,
+    )
+    assert eff_bare.y_unit == "pct"
+    assert evaluate_curve(eff_bare, 1.0).value == pytest.approx(94.0)
+
+    eff_headerless = parse_curve_csv_text(
+        "0,88.0\n1,94.0\n",
+        base_electrical_key="ti:BUCK_HDRLESS",
+        curve_type=CurveType.EFFICIENCY_VS_IOUT,
+    )
+    assert eff_headerless.y_unit == "pct"
+    assert evaluate_curve(eff_headerless, 1.0).value == pytest.approx(94.0)
+
+    # 3. Non-canonical units & mismatched axis keys rejected on BehavioralCurve construction
+    with pytest.raises(ValidationError, match="canonical y_unit"):
+        BehavioralCurve(
+            base_electrical_key="murata:BAD_UNIT",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            x_key="vdc_v",
+            x_unit="V",
+            y_key="capacitance_eff_f",
+            y_unit="uF",
+            points=[CurvePoint(x=0.0, y=10.0), CurvePoint(x=4.0, y=3.0)],
+        )
+    with pytest.raises(ValidationError, match="canonical x_key"):
+        BehavioralCurve(
+            base_electrical_key="murata:BAD_XKEY",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            x_key="voltage_v",
+            x_unit="V",
+            y_key="capacitance_eff_f",
+            y_unit="F",
+            points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=4.0, y=3e-6)],
+        )
+    with pytest.raises(ValidationError, match="canonical y_unit"):
+        BehavioralCurve(
+            base_electrical_key="ti:BAD_EFF_UNIT",
+            curve_type=CurveType.EFFICIENCY_VS_IOUT,
+            x_key="i_out_a",
+            x_unit="A",
+            y_key="efficiency_pct",
+            y_unit="ppm",
+            points=[CurvePoint(x=0.0, y=750000.0), CurvePoint(x=1.0, y=800000.0)],
+        )
+
+    # Bypassed via model_construct -> evaluate_curve STILL rejects non-canonical units!
+    bypassed = BehavioralCurve.model_construct(
+        curve_id="bypass-1",
+        scope=Scope.GLOBAL,
+        base_electrical_key="murata:BYPASS",
+        package_code="0402",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        x_key="vdc_v",
+        x_unit="V",
+        y_key="capacitance_eff_f",
+        y_unit="uF",
+        conditions_json={},
+        points=[CurvePoint(x=0.0, y=10.0), CurvePoint(x=4.0, y=5.0)],
+        source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        source_vendor="murata",
+        source_blob_sha256=None,
+        metadata_json={},
+    )
+    with pytest.raises(CurveError, match="canonical y_unit"):
+        evaluate_curve(bypassed, 2.0)
+
+    # Custom curves remain unrestricted
+    custom = BehavioralCurve(
+        base_electrical_key="acme:CUSTOM",
+        curve_type=CurveType.CUSTOM,
+        x_key="temp_c",
+        x_unit="C",
+        y_key="drift_ppm",
+        y_unit="ppm",
+        points=[CurvePoint(x=25.0, y=0.0), CurvePoint(x=85.0, y=120.0)],
+    )
+    assert evaluate_curve(custom, 55.0).value == pytest.approx(60.0)
+
+    # 4. Dimensional values in % Change column rejected (both cell & header)
+    with pytest.raises(CurveError, match="% Change"):
+        parse_curve_csv_text(
+            "Nominal Capacitance,10 uF\nDC Bias [V],Capacitance Change [%]\n0,0\n3,5 uF\n",
+            base_electrical_key="murata:DIM_PCT",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        )
+    with pytest.raises(CurveError, match="% Change"):
+        parse_curve_csv_text(
+            "Nominal Capacitance,10 uF\nDC Bias [V],Capacitance Change [uF]\n0,0\n3,-50\n",
+            base_electrical_key="murata:DIM_PCT_HDR",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        )
+
+
+# ---------------------------------------------------------------------------
+# P1-4 Closure Tests: Vendor Preamble Identity Validation
+# ---------------------------------------------------------------------------
+
+
+def test_p1_4_vendor_csv_identity_matching_and_rejection(
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+) -> None:
+    """Matching MPN, packaging variants, & aliases pass; wrong vendor/MPN rejected."""
+    # Packaging-suffix variant (GRM155R60J106ME15D in CSV vs GRM155R60J106ME15J target) passes
+    ok_variant = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "murata:GRM155R60J106ME15J",
+        FIXTURES_DIR / "murata_grm155r60j106me15_dc_bias.csv",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+    )
+    assert ok_variant.source_vendor == "murata"
+
+    # Known DB alias passes
+    tmp_db.connection.execute(
+        """
+        INSERT INTO mpn_aliases (
+            alias_id, alias_manufacturer_norm, alias_mpn_norm,
+            canonical_base_electrical_key, reason, confidence, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "alias-1",
+            "tdk",
+            "C1005X5R1A106M050BC",
+            "tdk:C1005X5R1A106M_ALIAS",
+            "test-alias",
+            1.0,
+            "2026-01-01T00:00:00+00:00",
+        ),
+    )
+    tmp_db.connection.commit()
+    ok_alias = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "tdk:C1005X5R1A106M_ALIAS",
+        FIXTURES_DIR / "tdk_c1005x5r1a106m_dc_bias.csv",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+    )
+    assert ok_alias.source_vendor == "tdk"
+
+    blobs_before = int(tmp_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+
+    # Importing TDK fixture against Murata MPN MUST fail before writing any blob/curve
+    with pytest.raises(CurveError, match="does not match target"):
+        import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            "murata:GRM155R60J106ME15",
+            FIXTURES_DIR / "tdk_c1005x5r1a106m_dc_bias.csv",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        )
+
+    # Importing Murata ME05D fixture against Murata ME15 target (different thickness!) MUST fail
+    with pytest.raises(CurveError, match="does not match target"):
+        import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            "murata:GRM155R60J106ME15",
+            FIXTURES_DIR / "murata_percent_only_dc_bias.csv",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        )
+
+    assert (
+        int(tmp_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == blobs_before
+    )
+    assert list_curves(tmp_db, "murata:GRM155R60J106ME15") == []
+
+
+# ---------------------------------------------------------------------------
+# P1-5 Closure Tests: Generic CSV Trust Tier vs Vendor / Explicit Provenance
+# ---------------------------------------------------------------------------
+
+
+def test_p1_5_generic_csv_trust_tier_and_explicit_provenance(
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unidentified generic CSVs get DATASHEET_LLM_UNVERIFIED; explicit vendor gets STRUCTURED."""
+    # Unidentified generic CSV (both explicit GENERIC and AUTO without vendor header)
+    gen_ind = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "coilcraft:XEL4020-222",
+        FIXTURES_DIR / "generic_inductor_l_vs_i.csv",
+        curve_type=CurveType.INDUCTOR_L_VS_I,
+        csv_format=CurveCsvFormat.GENERIC,
+    )
+    assert gen_ind.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert gen_ind.source_vendor is None
+
+    # Generic Voltage/Capacitance CSV without vendor name must NOT auto-promote to KEMET!
+    plain_cap = tmp_path / "plain_cap.csv"
+    plain_cap.write_text("Voltage (V),Capacitance (uF)\n0.0,10.0\n3.8,6.0\n", encoding="utf-8")
+    gen_cap = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "murata:GENERIC_CAP",
+        plain_cap,
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        csv_format=CurveCsvFormat.AUTO,
+    )
+    assert gen_cap.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert gen_cap.source_vendor is None
+
+    # Generic CSV with explicit verified vendor provenance gets MANUFACTURER_STRUCTURED
+    prov_ind = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "coilcraft:XEL4020-222",
+        FIXTURES_DIR / "generic_inductor_l_vs_i.csv",
+        curve_type=CurveType.INDUCTOR_L_VS_I,
+        csv_format=CurveCsvFormat.GENERIC,
+        source_vendor="coilcraft",
+    )
+    assert prov_ind.source_tier == SourceTier.MANUFACTURER_STRUCTURED
+    assert prov_ind.source_vendor == "coilcraft"
+
+    # CLI --source-vendor works end-to-end
+    monkeypatch.setenv("EPF_HOME", str(tmp_path / "cli_home"))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "cli_cfg.toml"))
+    app = _make_cli_app()
+    runner = CliRunner()
+    res_plain = runner.invoke(
+        app,
+        [
+            "curve",
+            "import",
+            "coilcraft:XEL4020-222",
+            "--file",
+            str(FIXTURES_DIR / "generic_inductor_l_vs_i.csv"),
+            "--type",
+            "inductor_l_vs_i",
+            "--format",
+            "generic",
+            "--json",
+        ],
+    )
+    assert res_plain.exit_code == 0, res_plain.output
+    assert json.loads(res_plain.output)["data"]["source_tier"] == "datasheet_llm_unverified"
+
+    res_prov = runner.invoke(
+        app,
+        [
+            "curve",
+            "import",
+            "coilcraft:XEL4020-222",
+            "--file",
+            str(FIXTURES_DIR / "generic_inductor_l_vs_i.csv"),
+            "--type",
+            "inductor_l_vs_i",
+            "--format",
+            "generic",
+            "--source-vendor",
+            "coilcraft",
+            "--json",
+        ],
+    )
+    assert res_prov.exit_code == 0, res_prov.output
+    assert json.loads(res_prov.output)["data"]["source_tier"] == "manufacturer_structured"
+    assert json.loads(res_prov.output)["data"]["source_vendor"] == "coilcraft"

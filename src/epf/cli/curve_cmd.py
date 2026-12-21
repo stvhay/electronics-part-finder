@@ -34,6 +34,8 @@ from epf.silicon_truth.curves import (
     link_simulation_model,
     list_curves,
     list_simulation_models,
+    normalize_package_code,
+    package_matches_candidate,
 )
 from epf.silicon_truth.nda import load_merged_part
 from epf.silicon_truth.service import is_target_project_owned
@@ -299,6 +301,16 @@ def curve_import(
             help="Optional nominal capacitance with SI unit (e.g. '10uF') for % Change CSVs.",
         ),
     ] = None,
+    source_vendor: Annotated[
+        str | None,
+        typer.Option(
+            "--source-vendor",
+            help=(
+                "Optional explicit vendor provenance for generic CSV imports "
+                "(grants manufacturer_structured trust tier)."
+            ),
+        ),
+    ] = None,
     scope: Annotated[
         str | None,
         typer.Option(
@@ -402,6 +414,7 @@ def curve_import(
                 csv_format=csv_fmt,
                 package_code=eff_pkg,
                 nominal_cap_f=nom_cap_f,
+                source_vendor=source_vendor,
                 scope=Scope.PROJECT,
             )
         else:
@@ -420,6 +433,7 @@ def curve_import(
                 csv_format=csv_fmt,
                 package_code=eff_pkg,
                 nominal_cap_f=nom_cap_f,
+                source_vendor=source_vendor,
                 scope=Scope.GLOBAL,
                 project_db=ro_proj_db,
                 project_blobs=proj_blobs,
@@ -764,8 +778,20 @@ def curve_eval(
             package_code=eff_pkg,
             scope=resolved_scope,
         )
+        # Enforce strict canonical key & package applicability (unknown package never matches
+        # a package-specific curve; package-neutral curves apply to any package).
+        curves = [
+            c
+            for c in curves
+            if c.base_electrical_key == key and package_matches_candidate(c.package_code, eff_pkg)
+        ]
         if not curves:
-            msg = f"No {ct.value!r} curve found for {key!r}."
+            pkg_hint = (
+                f" for package {eff_pkg!r}"
+                if eff_pkg
+                else " (specify --package if only package-specific curves are stored)"
+            )
+            msg = f"No applicable {ct.value!r} curve found for {key!r}{pkg_hint}."
             emit_envelope(
                 {"error": msg, "base_electrical_key": key, "curve_type": ct.value},
                 ok=False,
@@ -778,12 +804,12 @@ def curve_eval(
             return
 
         # Prefer project scope, then in-domain coverage, then exact package, then highest trust.
-        pkg_upper = (eff_pkg or "").upper()
+        pkg_upper = normalize_package_code(eff_pkg)
         curves.sort(
             key=lambda c: (
                 0 if c.scope == Scope.PROJECT else 1,
                 0 if (c.domain_min <= qty.value <= c.domain_max) else 1,
-                0 if (pkg_upper and c.package_code.upper() == pkg_upper) else 1,
+                0 if (pkg_upper and normalize_package_code(c.package_code) == pkg_upper) else 1,
                 c.source_tier.rank,
                 -c.updated_at.timestamp(),
             )

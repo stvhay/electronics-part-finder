@@ -42,6 +42,7 @@ from epf.silicon_truth.curves import (
     CurvePoint,
     CurveType,
     import_curve_csv,
+    parse_curve_csv_text,
     upsert_curve,
 )
 from epf.sourcing.query import evaluate_part, parse_constraint, search_parts
@@ -508,3 +509,279 @@ def test_other_layer_c_curves_and_direct_claim_precedence(
     assert ev_conflict.verdict == ConstraintVerdict.UNKNOWN_SPEC
     assert ev_conflict.has_conflict is True
     assert ev_conflict.constraint_results[0].has_conflict is True
+
+
+def test_p1_3_efficiency_ppm_fails_percentage_gate_and_rejects_bypassed_units() -> None:
+    """P1-3 integration: Iout [A],Efficiency [ppm] fails >= 92% with actual 80.0."""
+    buck = CanonicalPart(
+        manufacturer_norm="texas_instruments",
+        manufacturer_display="Texas Instruments",
+        mpn_norm="TPS62840YBGR",
+        mpn_display="TPS62840YBGR",
+        base_electrical_key="texas_instruments:TPS62840YBG",
+        category="power_ics",
+        lifecycle_status=LifecycleStatus.ACTIVE,
+    )
+    eff_curve = parse_curve_csv_text(
+        "Iout [A],Efficiency [ppm]\n0,750000\n1,800000\n",
+        base_electrical_key=buck.base_electrical_key,
+        curve_type=CurveType.EFFICIENCY_VS_IOUT,
+        source_vendor="texas_instruments",
+    )
+    ev = evaluate_part(
+        buck,
+        [],
+        [parse_constraint("efficiency_pct@iout=1A >= 92%")],
+        curves=[eff_curve],
+    )
+    assert ev.verdict == ConstraintVerdict.FAIL
+    assert ev.constraint_results[0].actual_value == pytest.approx(80.0)
+
+    # Non-canonical curve bypassed via model_construct must NEVER certify PASS
+    raw_uf_curve = BehavioralCurve.model_construct(
+        curve_id="non-canonical-uf",
+        base_electrical_key=buck.base_electrical_key,
+        package_code="",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        x_key="vdc_v",
+        x_unit="V",
+        y_key="capacitance_eff_f",
+        y_unit="uF",
+        conditions_json={},
+        points=[CurvePoint(x=0.0, y=10.0), CurvePoint(x=3.8, y=6.0)],
+        source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        source_vendor="murata",
+        source_blob_sha256=None,
+        metadata_json={},
+    )
+    ev_bad = evaluate_part(
+        buck,
+        [],
+        [parse_constraint("capacitance_eff_f@vdc_v=3.8 >= 4.7uF")],
+        curves=[raw_uf_curve],
+    )
+    assert ev_bad.verdict == ConstraintVerdict.UNKNOWN_SPEC
+    assert ev_bad.constraint_results[0].reason is not None
+    assert "canonical y_unit" in ev_bad.constraint_results[0].reason
+
+
+def test_p1_4_package_and_key_isolation_in_evaluate_part_and_search(tmp_db: Database) -> None:
+    """P1-4 integration: unknown-pkg never matches 1206 curve; unrelated key ignored."""
+    unknown_pkg_part = tmp_db.upsert_part(
+        CanonicalPart(
+            manufacturer_norm="murata",
+            manufacturer_display="Murata",
+            mpn_norm="GRM_UNKNOWN_PKG",
+            mpn_display="GRM_UNKNOWN_PKG",
+            base_electrical_key="murata:GRM_UNKNOWN_PKG",
+            category="capacitors",
+            lifecycle_status=LifecycleStatus.ACTIVE,
+            package_code=None,
+        )
+    )
+    curve_1206 = upsert_curve(
+        tmp_db,
+        BehavioralCurve(
+            base_electrical_key=unknown_pkg_part.base_electrical_key,
+            package_code="1206",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            x_key="vdc_v",
+            x_unit="V",
+            y_key="capacitance_eff_f",
+            y_unit="F",
+            points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=5.0, y=7e-6)],
+        ),
+    )
+    unrelated_curve = BehavioralCurve(
+        base_electrical_key="tdk:UNRELATED_PART",
+        package_code="",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        x_key="vdc_v",
+        x_unit="V",
+        y_key="capacitance_eff_f",
+        y_unit="F",
+        points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=5.0, y=8e-6)],
+    )
+
+    constraint = parse_constraint("capacitance_eff_f@vdc_v=3.8 >= 4.7uF")
+
+    # 1. Unknown-package candidate does NOT match 1206-specific curve or unrelated key
+    ev_direct = evaluate_part(
+        unknown_pkg_part,
+        [],
+        [constraint],
+        curves=[curve_1206, unrelated_curve],
+    )
+    assert ev_direct.verdict == ConstraintVerdict.UNKNOWN_SPEC
+    assert ev_direct.constraint_results[0].curve_id is None
+
+    # Also via search_parts
+    res_search = search_parts(
+        tmp_db,
+        query="GRM_UNKNOWN_PKG",
+        where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF"],
+        strict=True,
+        source="local",
+    )
+    assert res_search.candidates == []
+
+    # 2. Package-neutral curve (package_code="") DOES apply to unknown-package candidate
+    neutral_curve = BehavioralCurve(
+        base_electrical_key=unknown_pkg_part.base_electrical_key,
+        package_code="",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        x_key="vdc_v",
+        x_unit="V",
+        y_key="capacitance_eff_f",
+        y_unit="F",
+        points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=5.0, y=7e-6)],
+    )
+    ev_neutral = evaluate_part(
+        unknown_pkg_part,
+        [],
+        [constraint],
+        curves=[curve_1206, unrelated_curve, neutral_curve],
+    )
+    assert ev_neutral.verdict == ConstraintVerdict.PASS
+    assert ev_neutral.constraint_results[0].curve_id == neutral_curve.curve_id
+
+
+def test_p1_5_stored_analytical_curve_and_generic_csv_trust_gates(
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    tmp_path: Path,
+) -> None:
+    """P1-5 integration: stored ANALYTICAL_ESTIMATE never passes; generic CSV fails min-trust."""
+    part = _seed_mlcc(
+        tmp_db,
+        manufacturer_norm="samsung_electro_mechanics",
+        manufacturer_display="Samsung Electro-Mechanics",
+        mpn="CL05A106ANALYTICAL",
+        base_key="samsung_electro_mechanics:CL05A106ANALYTICAL",
+        package_code="0402",
+        max_height_m=0.00055,
+        nominal_cap_f=10e-6,
+        voltage_rated_v=10.0,
+        dielectric="X5R",
+    )
+    analytical_curve = upsert_curve(
+        tmp_db,
+        BehavioralCurve(
+            base_electrical_key=part.base_electrical_key,
+            package_code="0402",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            x_key="vdc_v",
+            x_unit="V",
+            y_key="capacitance_eff_f",
+            y_unit="F",
+            points=[
+                CurvePoint(x=0.0, y=10e-6),
+                CurvePoint(x=3.8, y=7.5e-6),
+                CurvePoint(x=5.0, y=6e-6),
+            ],
+            source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+        ),
+    )
+
+    constraint = parse_constraint("capacitance_eff_f@vdc_v=3.8 >= 4.7uF")
+
+    # 1. Stored ANALYTICAL_ESTIMATE yields UNKNOWN_SPEC with min_trust=None AND every SourceTier
+    for mt in (None, *list(SourceTier)):
+        ev = evaluate_part(part, [], [constraint], curves=[analytical_curve], min_trust=mt)
+        assert ev.verdict == ConstraintVerdict.UNKNOWN_SPEC, f"failed for min_trust={mt}"
+        assert ev.constraint_results[0].source_tier == SourceTier.ANALYTICAL_ESTIMATE
+        assert ev.constraint_results[0].curve_id == analytical_curve.curve_id
+        assert ev.constraint_results[0].actual_value == pytest.approx(7.5e-6)
+        assert ev.constraint_results[0].reason is not None
+        assert any("epf curve import" in h for h in ev.enrich_hints)
+
+    # Excluded by strict=True even with min_trust=None
+    res_strict = search_parts(
+        tmp_db,
+        query=part.mpn_norm,
+        where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF"],
+        strict=True,
+        min_trust=None,
+        source="local",
+    )
+    assert res_strict.candidates == []
+
+    # 2. When both measured + analytical exist, measured curve is preferred
+    measured_curve = BehavioralCurve(
+        base_electrical_key=part.base_electrical_key,
+        package_code="0402",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        x_key="vdc_v",
+        x_unit="V",
+        y_key="capacitance_eff_f",
+        y_unit="F",
+        points=[
+            CurvePoint(x=0.0, y=10e-6),
+            CurvePoint(x=3.8, y=5.5e-6),
+            CurvePoint(x=5.0, y=4.0e-6),
+        ],
+        source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        source_vendor="samsung",
+    )
+    ev_both = evaluate_part(part, [], [constraint], curves=[analytical_curve, measured_curve])
+    assert ev_both.verdict == ConstraintVerdict.PASS
+    assert ev_both.constraint_results[0].curve_id == measured_curve.curve_id
+    assert ev_both.constraint_results[0].actual_value == pytest.approx(5.5e-6)
+
+    # 3. Unidentified generic CSV fails --min-trust datasheet_verified; explicit provenance passes
+    ind_part = tmp_db.upsert_part(
+        CanonicalPart(
+            manufacturer_norm="coilcraft",
+            manufacturer_display="Coilcraft",
+            mpn_norm="XEL4020-TRUST",
+            mpn_display="XEL4020-TRUST",
+            base_electrical_key="coilcraft:XEL4020-TRUST",
+            category="inductors",
+            lifecycle_status=LifecycleStatus.ACTIVE,
+        )
+    )
+    gen_csv = tmp_path / "generic_ind.csv"
+    gen_csv.write_text("I_DC [A],Inductance [uH]\n0.0,2.20\n2.0,1.76\n", encoding="utf-8")
+
+    unid_curve = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        ind_part.base_electrical_key,
+        gen_csv,
+        curve_type=CurveType.INDUCTOR_L_VS_I,
+        csv_format=CurveCsvFormat.GENERIC,
+    )
+    assert unid_curve.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+
+    res_fail_trust = search_parts(
+        tmp_db,
+        query="XEL4020-TRUST",
+        where=["inductance_h@i_dc_a=2.0 >= 1.7uH"],
+        strict=True,
+        min_trust=SourceTier.DATASHEET_VERIFIED,
+        source="local",
+    )
+    assert res_fail_trust.candidates == []
+
+    # Importing with explicit vendor provenance upgrades to MANUFACTURER_STRUCTURED & passes gate
+    prov_curve = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        ind_part.base_electrical_key,
+        gen_csv,
+        curve_type=CurveType.INDUCTOR_L_VS_I,
+        csv_format=CurveCsvFormat.GENERIC,
+        source_vendor="coilcraft",
+    )
+    assert prov_curve.source_tier == SourceTier.MANUFACTURER_STRUCTURED
+
+    res_pass_trust = search_parts(
+        tmp_db,
+        query="XEL4020-TRUST",
+        where=["inductance_h@i_dc_a=2.0 >= 1.7uH"],
+        strict=True,
+        min_trust=SourceTier.DATASHEET_VERIFIED,
+        source="local",
+    )
+    assert len(res_pass_trust.candidates) == 1
+    assert res_pass_trust.candidates[0].verdict == ConstraintVerdict.PASS
