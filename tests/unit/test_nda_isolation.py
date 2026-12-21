@@ -21,8 +21,14 @@ from epf.core.models import (
     SourceTier,
     SpecClaim,
     ValueType,
+    utc_now,
 )
-from epf.silicon_truth.nda import add_custom_part, load_merged_part, promote_part
+from epf.silicon_truth.nda import (
+    PromotePartResult,
+    add_custom_part,
+    load_merged_part,
+    promote_part,
+)
 from epf.silicon_truth.pdf_indexer import extract_page_tables, locate_in_datasheet
 from epf.silicon_truth.specs import SpecService
 
@@ -987,6 +993,447 @@ def test_p1_2_promote_part_accepts_blob_already_verified_in_global_store(tmp_pat
             assert curve.source_blob_sha256 not in res.copied_blobs
             assert target.part.primary_datasheet_sha256 in res.copied_blobs
             assert global_blobs.verify_blob(curve.source_blob_sha256) is True
+        finally:
+            proj_db.close()
+    finally:
+        global_db.close()
+
+
+# ---------------------------------------------------------------------------
+# Verify-BL-A R2 Closure Tests: P1-1 (blob_meta_map), P1-R2-1, P1-R2-2
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sibling_provenance_kind", ["private_file_url", "unrelated_project_digest"]
+)
+def test_p1_1_r2_shared_blob_meta_map_provenance_blocks_promote(
+    tmp_path: Path,
+    sibling_provenance_kind: str,
+) -> None:
+    """P1-1 (R2): shared blob metadata inherited from a sibling project part blocks promotion."""
+    from epf.silicon_truth.curves import SimulationModelType, link_simulation_model
+
+    global_db = Database(tmp_path / "global" / "kb.sqlite")
+    global_db.migrate()
+    global_blobs = BlobStore(tmp_path / "global" / "blobs")
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    pdf_a = _make_nda_pdf(tmp_path / "part_a.pdf")
+    pdf_b = _make_nda_pdf(tmp_path / "part_b.pdf")
+    pdf_b.write_bytes(pdf_b.read_bytes() + b"\n%part-b-distinct\n")
+    pdf_other = _make_nda_pdf(tmp_path / "other_secret.pdf")
+    pdf_other.write_bytes(pdf_other.read_bytes() + b"\n%other-secret-part\n")
+
+    shared_spice = tmp_path / "shared_model.lib"
+    shared_spice.write_text(".SUBCKT SHARED_MODEL 1 2\nR1 1 2 100\n.ENDS\n", encoding="utf-8")
+
+    try:
+        other = add_custom_part(
+            project_root,
+            manufacturer="SecretCo",
+            mpn="SECRET-OTHER-1",
+            datasheet_path=pdf_other,
+            scope=Scope.PROJECT,
+        )
+        other_sha = other.part.primary_datasheet_sha256
+        assert other_sha is not None
+
+        part_1 = add_custom_part(
+            project_root,
+            manufacturer="Acme Silicon",
+            mpn="ACME-SIBLING-1",
+            datasheet_path=pdf_a,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        part_2 = add_custom_part(
+            project_root,
+            manufacturer="Acme Silicon",
+            mpn="ACME-SIBLING-2",
+            datasheet_path=pdf_b,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+
+        proj_db = Database(resolve_project_db_path(project_root))
+        proj_blobs = BlobStore(resolve_project_blobs_dir(project_root))
+        try:
+            # Part 1 links the SPICE bytes FIRST with tainted source_url -> stored on blobs table.
+            tainted_url = (
+                "file:///Users/alice/nda_vault/secret_sibling.lib"
+                if sibling_provenance_kind == "private_file_url"
+                else f"https://vendor.example/models/{other_sha}.lib"
+            )
+            link_simulation_model(
+                proj_db,
+                proj_blobs,
+                part_1.part.base_electrical_key,
+                SimulationModelType.SPICE,
+                shared_spice,
+                package_code="QFN-24",
+                source_url=tainted_url,
+                scope=Scope.PROJECT,
+            )
+            # Part 2 links the IDENTICAL SPICE bytes with a clean public HTTPS URL.
+            link_simulation_model(
+                proj_db,
+                proj_blobs,
+                part_2.part.base_electrical_key,
+                SimulationModelType.SPICE,
+                shared_spice,
+                package_code="QFN-24",
+                source_url="https://vendor.example/public/shared_model.lib",
+                scope=Scope.PROJECT,
+            )
+
+            before_counts = _snapshot_global_counts(global_db)
+            before_blobs = _all_blob_files(global_blobs)
+
+            with pytest.raises(PermissionError):
+                promote_part(
+                    "ACME-SIBLING-2",
+                    project_db=proj_db,
+                    project_blobs=proj_blobs,
+                    global_db=global_db,
+                    global_blobs=global_blobs,
+                    confirm_public=True,
+                )
+
+            assert _snapshot_global_counts(global_db) == before_counts
+            assert _all_blob_files(global_blobs) == before_blobs
+            assert global_db.find_part_by_mpn("acme_silicon", "ACME-SIBLING-2") is None
+
+            # Linked-digest exemption control: citing part_2's OWN datasheet digest succeeds.
+            part_2_own_sha = part_2.part.primary_datasheet_sha256
+            assert part_2_own_sha is not None
+            proj_db.connection.execute(
+                "UPDATE blobs SET source_url = ? WHERE sha256 = ?",
+                (
+                    f"https://vendor.example/models/{part_2_own_sha}.lib",
+                    proj_blobs.put_bytes(shared_spice.read_bytes()).sha256,
+                ),
+            )
+            proj_db.connection.commit()
+
+            res = promote_part(
+                "ACME-SIBLING-2",
+                project_db=proj_db,
+                project_blobs=proj_blobs,
+                global_db=global_db,
+                global_blobs=global_blobs,
+                confirm_public=True,
+            )
+            assert res.copied_models == 1
+        finally:
+            proj_db.close()
+    finally:
+        global_db.close()
+
+
+@pytest.mark.parametrize(
+    "interleaving",
+    ["a_holds_lock_then_aborts_b_commits", "b_commits_after_a_preflight_then_a_aborts"],
+)
+def test_p1_r2_1_concurrent_promote_rollback_never_deletes_committed_shared_blob(
+    tmp_path: Path,
+    interleaving: str,
+) -> None:
+    """P1-R2-1: two-connection interleaved promotions preserve committed shared blobs."""
+    import sqlite3
+    import threading
+
+    from epf.silicon_truth.curves import SimulationModelType, link_simulation_model
+
+    global_db_path = tmp_path / "global" / "kb.sqlite"
+    global_blobs_dir = tmp_path / "global" / "blobs"
+    setup_db = Database(global_db_path)
+    setup_db.migrate()
+    # Inject abort trigger ONLY for part A's simulation_models insert.
+    setup_db.connection.execute(
+        """
+        CREATE TRIGGER fail_only_race_part_a
+        BEFORE INSERT ON simulation_models
+        WHEN NEW.base_electrical_key = 'acme_silicon:ACME-RACE-A'
+        BEGIN
+            SELECT RAISE(ABORT, 'injected race abort for part A');
+        END;
+        """
+    )
+    setup_db.close()
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    pdf_a = _make_nda_pdf(tmp_path / "race_a.pdf")
+    pdf_b = _make_nda_pdf(tmp_path / "race_b.pdf")
+    pdf_b.write_bytes(pdf_b.read_bytes() + b"\n%race-b\n")
+    shared_spice = tmp_path / "race_shared.lib"
+    shared_spice.write_text(".SUBCKT RACE_SHARED 1 2\nR1 1 2 47\n.ENDS\n", encoding="utf-8")
+
+    part_a = add_custom_part(
+        project_root,
+        manufacturer="Acme Silicon",
+        mpn="ACME-RACE-A",
+        datasheet_path=pdf_a,
+        package_code="QFN-24",
+        scope=Scope.PROJECT,
+    )
+    part_b = add_custom_part(
+        project_root,
+        manufacturer="Acme Silicon",
+        mpn="ACME-RACE-B",
+        datasheet_path=pdf_b,
+        package_code="QFN-24",
+        scope=Scope.PROJECT,
+    )
+
+    proj_db_path = resolve_project_db_path(project_root)
+    proj_blobs_dir = resolve_project_blobs_dir(project_root)
+    setup_proj_db = Database(proj_db_path)
+    setup_proj_blobs = BlobStore(proj_blobs_dir)
+    try:
+        model_a = link_simulation_model(
+            setup_proj_db,
+            setup_proj_blobs,
+            part_a.part.base_electrical_key,
+            SimulationModelType.SPICE,
+            shared_spice,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        model_b = link_simulation_model(
+            setup_proj_db,
+            setup_proj_blobs,
+            part_b.part.base_electrical_key,
+            SimulationModelType.SPICE,
+            shared_spice,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        assert model_a.blob_sha256 == model_b.blob_sha256
+        shared_model_sha = model_a.blob_sha256
+    finally:
+        setup_proj_db.close()
+
+    a_ready_evt = threading.Event()
+    b_proceed_evt = threading.Event()
+    errors: dict[str, BaseException] = {}
+    results: dict[str, PromotePartResult] = {}
+
+    class _CoordinatedGlobalBlobs(BlobStore):
+        def put_bytes(self, data: bytes) -> Any:
+            rec = super().put_bytes(data)
+            if (
+                interleaving == "a_holds_lock_then_aborts_b_commits"
+                and rec.sha256 == shared_model_sha
+            ):
+                # A is now INSIDE BEGIN IMMEDIATE and has written shared_model_sha.
+                # Wake B so B tries to enter BEGIN IMMEDIATE while A holds the lock.
+                a_ready_evt.set()
+                b_proceed_evt.wait(timeout=5.0)
+            return rec
+
+    class _CoordinatedProjectBlobs(BlobStore):
+        def read_bytes(self, sha256: str) -> bytes:
+            data = super().read_bytes(sha256)
+            if (
+                interleaving == "b_commits_after_a_preflight_then_a_aborts"
+                and sha256 == shared_model_sha
+            ):
+                # A is in Preflight 3 while global_blobs is still empty; let B commit first!
+                a_ready_evt.set()
+                b_proceed_evt.wait(timeout=5.0)
+            return data
+
+    def _run_a() -> None:
+        gdb_a = Database(global_db_path)
+        pdb_a = Database(proj_db_path)
+        try:
+            gblobs_a: BlobStore = (
+                _CoordinatedGlobalBlobs(global_blobs_dir)
+                if interleaving == "a_holds_lock_then_aborts_b_commits"
+                else BlobStore(global_blobs_dir)
+            )
+            pblobs_a: BlobStore = (
+                _CoordinatedProjectBlobs(proj_blobs_dir)
+                if interleaving == "b_commits_after_a_preflight_then_a_aborts"
+                else BlobStore(proj_blobs_dir)
+            )
+            promote_part(
+                "ACME-RACE-A",
+                project_db=pdb_a,
+                project_blobs=pblobs_a,
+                global_db=gdb_a,
+                global_blobs=gblobs_a,
+                confirm_public=True,
+            )
+        except BaseException as exc:
+            errors["A"] = exc
+        finally:
+            a_ready_evt.set()
+            pdb_a.close()
+            gdb_a.close()
+
+    def _run_b() -> None:
+        assert a_ready_evt.wait(timeout=5.0)
+        gdb_b = Database(global_db_path)
+        pdb_b = Database(proj_db_path)
+        try:
+            if interleaving == "a_holds_lock_then_aborts_b_commits":
+                # Release A shortly after B starts so B waits on BEGIN IMMEDIATE until A rolls back.
+                timer = threading.Timer(0.05, b_proceed_evt.set)
+                timer.start()
+                try:
+                    results["B"] = promote_part(
+                        "ACME-RACE-B",
+                        project_db=pdb_b,
+                        project_blobs=BlobStore(proj_blobs_dir),
+                        global_db=gdb_b,
+                        global_blobs=BlobStore(global_blobs_dir),
+                        confirm_public=True,
+                    )
+                finally:
+                    timer.cancel()
+                    b_proceed_evt.set()
+            else:
+                try:
+                    results["B"] = promote_part(
+                        "ACME-RACE-B",
+                        project_db=pdb_b,
+                        project_blobs=BlobStore(proj_blobs_dir),
+                        global_db=gdb_b,
+                        global_blobs=BlobStore(global_blobs_dir),
+                        confirm_public=True,
+                    )
+                finally:
+                    b_proceed_evt.set()
+        except BaseException as exc:
+            errors["B"] = exc
+            b_proceed_evt.set()
+        finally:
+            pdb_b.close()
+            gdb_b.close()
+
+    t_a = threading.Thread(target=_run_a)
+    t_b = threading.Thread(target=_run_b)
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=15.0)
+    t_b.join(timeout=15.0)
+    assert not t_a.is_alive()
+    assert not t_b.is_alive()
+
+    assert isinstance(errors.get("A"), sqlite3.IntegrityError)
+    assert "B" not in errors
+    assert results["B"].copied_models == 1
+
+    verify_db = Database(global_db_path)
+    verify_blobs = BlobStore(global_blobs_dir)
+    try:
+        assert verify_db.find_part_by_mpn("acme_silicon", "ACME-RACE-A") is None
+        assert verify_db.find_part_by_mpn("acme_silicon", "ACME-RACE-B") is not None
+        row_b = verify_db.connection.execute(
+            "SELECT blob_sha256 FROM simulation_models WHERE base_electrical_key = ?",
+            ("acme_silicon:ACME-RACE-B",),
+        ).fetchone()
+        assert row_b is not None
+        assert str(row_b["blob_sha256"]) == shared_model_sha
+        assert verify_blobs.verify_blob(shared_model_sha) is True
+        assert part_b.part.primary_datasheet_sha256 is not None
+        assert verify_blobs.verify_blob(part_b.part.primary_datasheet_sha256) is True
+        assert part_a.part.primary_datasheet_sha256 is not None
+        assert not verify_blobs.exists(part_a.part.primary_datasheet_sha256)
+    finally:
+        verify_db.close()
+
+
+def test_p1_r2_2_promote_part_preserves_caller_owned_transaction(tmp_path: Path) -> None:
+    """P1-R2-2: promote_part refuses active caller transactions without rollback or blob writes."""
+    import sqlite3
+
+    from epf.silicon_truth.curves import SimulationModelType, link_simulation_model
+
+    global_db = Database(tmp_path / "global" / "kb.sqlite")
+    global_db.migrate()
+    global_blobs = BlobStore(tmp_path / "global" / "blobs")
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    nda_pdf = _make_nda_pdf(tmp_path / "caller_tx.pdf")
+    spice_path = tmp_path / "caller_tx.lib"
+    spice_path.write_text(".SUBCKT CALLER_TX 1 2\nR1 1 2 10\n.ENDS\n", encoding="utf-8")
+
+    try:
+        target = add_custom_part(
+            project_root,
+            manufacturer="Acme Silicon",
+            mpn="ACME-CALLER-TX",
+            datasheet_path=nda_pdf,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        proj_db = Database(resolve_project_db_path(project_root))
+        proj_blobs = BlobStore(resolve_project_blobs_dir(project_root))
+        try:
+            link_simulation_model(
+                proj_db,
+                proj_blobs,
+                target.part.base_electrical_key,
+                SimulationModelType.SPICE,
+                spice_path,
+                package_code="QFN-24",
+                scope=Scope.PROJECT,
+            )
+
+            before_blobs = _all_blob_files(global_blobs)
+            gconn = global_db.connection
+            gconn.execute("BEGIN IMMEDIATE")
+            now = utc_now().isoformat()
+            gconn.execute(
+                """
+                INSERT INTO device_families (
+                    family_id, manufacturer_norm, family_name, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                ("fam_caller_pending", "caller_co", "CallerPendingFamily", "{}", now),
+            )
+            assert gconn.in_transaction is True
+
+            with pytest.raises(
+                sqlite3.OperationalError,
+                match="cannot start a transaction within a transaction",
+            ):
+                promote_part(
+                    "ACME-CALLER-TX",
+                    project_db=proj_db,
+                    project_blobs=proj_blobs,
+                    global_db=global_db,
+                    global_blobs=global_blobs,
+                    confirm_public=True,
+                )
+
+            # Caller's tx MUST remain open with pending row intact, and 0 blobs written!
+            assert gconn.in_transaction is True
+            assert _all_blob_files(global_blobs) == before_blobs
+            pending = gconn.execute(
+                "SELECT family_name FROM device_families WHERE family_id = ?",
+                ("fam_caller_pending",),
+            ).fetchone()
+            assert pending is not None
+            assert str(pending["family_name"]) == "CallerPendingFamily"
+
+            # Caller can commit normally and the promoted part was never written.
+            gconn.execute("COMMIT")
+            assert gconn.in_transaction is False
+            committed = gconn.execute(
+                "SELECT family_name FROM device_families WHERE family_id = ?",
+                ("fam_caller_pending",),
+            ).fetchone()
+            assert committed is not None
+            assert str(committed["family_name"]) == "CallerPendingFamily"
+            assert global_db.find_part_by_mpn("acme_silicon", "ACME-CALLER-TX") is None
+            assert _all_blob_files(global_blobs) == before_blobs
         finally:
             proj_db.close()
     finally:

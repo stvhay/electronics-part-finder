@@ -538,8 +538,24 @@ def promote_part(
             global_blobs=global_blobs,
         )
 
-    # Snapshot preexisting global blobs so rollback ONLY unlinks newly written blobs.
-    preexisting_global_blobs = {sha for sha in blob_shas if global_blobs.exists(sha)}
+    for sha, (media_type, source_url) in blob_meta_map.items():
+        _assert_no_nda_leak_for_promote(
+            label=f"Blob {sha[:12]}",
+            payload={"media_type": media_type, "source_url": source_url},
+            allowed_promoted_shas=allowed_promoted_shas,
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        )
+
+    gconn = global_db.connection
+    if gconn.in_transaction:
+        raise sqlite3.OperationalError("cannot start a transaction within a transaction")
+
+    has_global_curves_table = _has_table(global_db, "behavioral_curves")
+    has_global_models_table = _has_table(global_db, "simulation_models")
+
+    preexisting_global_blobs: set[str] = set()
     newly_written_shas: list[str] = []
     blob_records: dict[str, tuple[int, str]] = {}
 
@@ -549,21 +565,33 @@ def promote_part(
     copied_curves = 0
     copied_models = 0
 
-    gconn = global_db.connection
+    tx_started = False
     try:
+        gconn.execute("BEGIN IMMEDIATE")
+        tx_started = True
+
+        # Snapshot preexisting global blobs inside the BEGIN IMMEDIATE write lock so
+        # concurrent promotions serialize cleanly and rollback ONLY unlinks newly written blobs.
         for sha in sorted(blob_shas):
-            if sha in preexisting_global_blobs:
+            in_global_store = global_blobs.exists(sha)
+            in_global_db = (
+                gconn.execute(
+                    "SELECT 1 FROM blobs WHERE sha256 = ? LIMIT 1",
+                    (sha,),
+                ).fetchone()
+                is not None
+            )
+            if in_global_store or in_global_db:
+                preexisting_global_blobs.add(sha)
+
+        for sha in sorted(blob_shas):
+            if sha in preexisting_global_blobs and global_blobs.exists(sha):
                 blob_records[sha] = (len(verified_blobs[sha]), f"sha256/{sha[:2]}/{sha}")
             else:
                 rec = global_blobs.put_bytes(verified_blobs[sha])
-                if not rec.existed:
+                if not rec.existed and sha not in preexisting_global_blobs:
                     newly_written_shas.append(rec.sha256)
                 blob_records[sha] = (rec.size_bytes, rec.rel_path)
-
-        has_global_curves_table = _has_table(global_db, "behavioral_curves")
-        has_global_models_table = _has_table(global_db, "simulation_models")
-
-        gconn.execute("BEGIN IMMEDIATE")
 
         # 0. Upsert part and register all referenced blobs inside ONE atomic transaction.
         part_row = gconn.execute(
@@ -897,10 +925,26 @@ def promote_part(
 
         gconn.execute("COMMIT")
     except BaseException:
-        if gconn.in_transaction:
-            gconn.execute("ROLLBACK")
-        for sha in newly_written_shas:
-            global_blobs.get_path(sha).unlink(missing_ok=True)
+        if tx_started:
+            try:
+                still_in_tx = gconn.in_transaction
+                for sha in newly_written_shas:
+                    if sha in preexisting_global_blobs:
+                        continue
+                    if not still_in_tx:
+                        try:
+                            committed_row = gconn.execute(
+                                "SELECT 1 FROM blobs WHERE sha256 = ? LIMIT 1",
+                                (sha,),
+                            ).fetchone()
+                        except sqlite3.Error:
+                            continue
+                        if committed_row is not None:
+                            continue
+                    global_blobs.get_path(sha).unlink(missing_ok=True)
+            finally:
+                if gconn.in_transaction:
+                    gconn.execute("ROLLBACK")
         raise
 
     return PromotePartResult(

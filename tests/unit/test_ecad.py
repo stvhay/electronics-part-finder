@@ -1538,3 +1538,318 @@ def test_p1_6_multi_symbol_unique_value_match_and_selected_parse_failure(tmp_pat
         assert get_ecad_ref(db, "acme:BROKEN-SELECTED-1", "SOT23-2") is None
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Verify-BL-A R2 Closure Tests: P1-4 (contradictory EP) & P1-6 (MPN/Value union)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_4_r2_contradictory_numeric_ep_rejected_across_readiness_cli_and_bom_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-4 (R2): symbol EP pin 26 vs footprint heatsink pad 25 fails readiness, CLI, and BOM."""
+    from epf.bom.audit import audit_bom
+    from epf.bom.models import BomDocument, BomLine, RiskFlagCode, RiskSeverity
+
+    epf_home = tmp_path / "epf_home_r2"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no-config.toml"))
+
+    db_path = epf_home / "kb.sqlite"
+    blobs = BlobStore(epf_home / "blobs")
+    key = "texas_instruments:QFN24_EP_CONTRA"
+
+    def _build_sym_with_ep(sym_name: str, ep_num: str, ep_name: str = "EP") -> str:
+        lines = [
+            "(kicad_symbol_lib (version 20231120)",
+            f'  (symbol "{sym_name}"',
+            f'    (property "Value" "{sym_name}" (at 0 0 0))',
+            f'    (symbol "{sym_name}_1_1"',
+        ]
+        for pnum in range(1, 25):
+            lines.append(
+                f"      (pin bidirectional line (at 0 0 0) (length 2.54) "
+                f'(name "P{pnum}") (number "{pnum}"))'
+            )
+        lines.append(
+            f"      (pin power_in line (at 0 0 0) (length 2.54) "
+            f'(name "{ep_name}") (number "{ep_num}"))'
+        )
+        lines.extend(["    )", "  )", ")"])
+        return "\n".join(lines) + "\n"
+
+    sym_ep26 = tmp_path / "sym_ep26.kicad_sym"
+    sym_ep26.write_text(_build_sym_with_ep("QFN24_EP_CONTRA", "26", "EP"), encoding="utf-8")
+    sym_ep25 = tmp_path / "sym_ep25.kicad_sym"
+    sym_ep25.write_text(_build_sym_with_ep("QFN24_EP_CONTRA", "25", "EP"), encoding="utf-8")
+    sym_ep_named = tmp_path / "sym_ep_named.kicad_sym"
+    sym_ep_named.write_text(_build_sym_with_ep("QFN24_EP_CONTRA", "EP", "GND"), encoding="utf-8")
+
+    mod_ep25 = tmp_path / "QFN-24-1EP_25.kicad_mod"
+    mod_ep25.write_text(
+        _build_qfn_mod(name="QFN-24-1EP_4x4mm", perimeter_pins=24, include_ep=True, ep_name="25"),
+        encoding="utf-8",
+    )
+    step_file = tmp_path / "qfn24_r2.step"
+    step_file.write_text(VALID_STEP_CONTENT, encoding="utf-8")
+
+    with Database(db_path) as db:
+        db.migrate()
+        upsert_pinmap(db, _make_pinmap(key=key, pkg="QFN-24", pin_count=24))
+
+        # 1. Contradictory explicit numeric EP: Symbol 26 (EP) vs Footprint 25 (heatsink)
+        res_contra = link_ecad(
+            key,
+            package_code="QFN-24",
+            symbol_path=sym_ep26,
+            footprint=mod_ep25,
+            step_path=step_file,
+            global_db=db,
+            global_blobs=blobs,
+        )
+        rep = res_contra.readiness
+        assert rep.ready is False
+        assert ecad_gate_passed(rep, strict=False) is False
+        assert ecad_gate_passed(rep, strict=True) is False
+        assert any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH
+            and f.severity == "error"
+            and f.details.get("check") == "symbol_vs_pinmap"
+            for f in rep.findings
+        )
+        assert any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH
+            and f.severity == "error"
+            and f.details.get("check") == "symbol_vs_footprint"
+            for f in rep.findings
+        )
+
+        # BOM audit emits SYMBOL_PIN_MISMATCH with ERROR severity
+        bom = BomDocument(
+            project_name="ep-contra-check",
+            lines=[
+                BomLine(
+                    refdes=["U1"],
+                    manufacturer="Texas Instruments",
+                    mpn="QFN24_EP_CONTRA",
+                    package_code="QFN-24",
+                    qty_per_board=1,
+                )
+            ],
+        )
+        audit = audit_bom(bom, global_db=db)
+        sym_flags = [f for f in audit.all_flags if f.code == RiskFlagCode.SYMBOL_PIN_MISMATCH]
+        assert sym_flags
+        assert all(f.severity == RiskSeverity.ERROR for f in sym_flags)
+
+    # CLI `epf ecad check --strict` exits 3 (GATE_FAIL)
+    runner = CliRunner()
+    app = _make_cli_app()
+    chk_fail = runner.invoke(
+        app,
+        ["ecad", "check", key, "--package", "QFN-24", "--strict", "--json"],
+    )
+    assert chk_fail.exit_code == int(ExitCode.GATE_FAIL), chk_fail.stdout
+    fail_payload = orjson.loads(chk_fail.stdout)
+    assert fail_payload["ok"] is False
+    assert any(f["code"] == "SYMBOL_PIN_MISMATCH" for f in fail_payload["data"]["findings"])
+
+    # 2. Matching numeric EP control: Symbol 25 (EP) vs Footprint 25 (heatsink) -> ready / exit 0
+    with Database(db_path) as db:
+        res_match = link_ecad(
+            key,
+            package_code="QFN-24",
+            symbol_path=sym_ep25,
+            footprint=mod_ep25,
+            step_path=step_file,
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert res_match.readiness.ready is True
+        assert ecad_gate_passed(res_match.readiness, strict=True) is True
+        assert not any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH for f in res_match.readiness.findings
+        )
+        assert any(
+            f.code == EcadFindingCode.EXPOSED_PAD_TOLERANCE for f in res_match.readiness.findings
+        )
+
+    chk_ok_num = runner.invoke(
+        app,
+        ["ecad", "check", key, "--package", "QFN-24", "--strict", "--json"],
+    )
+    assert chk_ok_num.exit_code == int(ExitCode.OK), chk_ok_num.stdout
+
+    # 3. Non-numeric symbolic EP control: Symbol EP (GND) vs Footprint 25 -> ready / exit 0
+    with Database(db_path) as db:
+        res_sym_ep = link_ecad(
+            key,
+            package_code="QFN-24",
+            symbol_path=sym_ep_named,
+            footprint=mod_ep25,
+            step_path=step_file,
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert res_sym_ep.readiness.ready is True
+        assert ecad_gate_passed(res_sym_ep.readiness, strict=True) is True
+        assert not any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH for f in res_sym_ep.readiness.findings
+        )
+
+    chk_ok_sym = runner.invoke(
+        app,
+        ["ecad", "check", key, "--package", "QFN-24", "--strict", "--json"],
+    )
+    assert chk_ok_sym.exit_code == int(ExitCode.OK), chk_ok_sym.stdout
+
+
+@pytest.mark.parametrize(
+    "broken_competitor_kind",
+    [
+        "malformed_epf_pin_metadata",
+        "unsupported_pin_type",
+        "missing_extends_parent",
+    ],
+)
+def test_p1_6_r2_mpn_and_value_union_rejects_competing_value_match(
+    tmp_path: Path,
+    broken_competitor_kind: str,
+) -> None:
+    """P1-6 (R2): Red(Value=ABC987) + Green(MPN=ALT123, Value=ABC987) is ambiguous."""
+    db = Database(tmp_path / "kb.sqlite")
+    db.migrate()
+    blobs = BlobStore(tmp_path / "blobs")
+
+    if broken_competitor_kind == "malformed_epf_pin_metadata":
+        green_block = """
+  (symbol "Green"
+    (property "Reference" "U" (at 0 0 0))
+    (property "MPN" "ALT123" (at 0 0 0))
+    (property "Value" "ABC987" (at 0 0 0))
+    (property "epf_pin_metadata" "{not valid json" (at 0 0 0))
+    (symbol "Green_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "IN") (number "1"))
+    )
+  )"""
+    elif broken_competitor_kind == "unsupported_pin_type":
+        green_block = """
+  (symbol "Green"
+    (property "Reference" "U" (at 0 0 0))
+    (property "MPN" "ALT123" (at 0 0 0))
+    (property "Value" "ABC987" (at 0 0 0))
+    (symbol "Green_1_1"
+      (pin bogus_elec_type line (at 0 0 0) (length 2.54) (name "IN") (number "1"))
+    )
+  )"""
+    else:
+        green_block = """
+  (symbol "Green"
+    (extends "MISSING_BASE_SYMBOL")
+    (property "Reference" "U" (at 0 0 0))
+    (property "MPN" "ALT123" (at 0 0 0))
+    (property "Value" "ABC987" (at 0 0 0))
+  )"""
+
+    sym_file = tmp_path / f"abc987_{broken_competitor_kind}.kicad_sym"
+    sym_file.write_text(
+        f"""(kicad_symbol_lib (version 20231120)
+  (symbol "Red"
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "ABC987" (at 0 0 0))
+    (symbol "Red_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "IN") (number "1"))
+      (pin output line (at 0 0 0) (length 2.54) (name "OUT") (number "2"))
+    )
+  )
+{green_block}
+)
+""",
+        encoding="utf-8",
+    )
+
+    try:
+        with pytest.raises(EcadError, match="Ambiguous") as exc_info:
+            link_ecad(
+                "acme:ABC987",
+                package_code="SOT23-2",
+                kicad_lib=str(sym_file),
+                global_db=db,
+                global_blobs=blobs,
+            )
+        msg = str(exc_info.value)
+        assert "Red" in msg
+        assert "Green" in msg
+        assert get_ecad_ref(db, "acme:ABC987", "SOT23-2") is None
+
+        # Explicit :SymbolName control succeeds cleanly
+        res_explicit = link_ecad(
+            "acme:ABC987",
+            package_code="SOT23-2",
+            kicad_lib=f"{sym_file}:Red",
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert res_explicit.ecad_ref.kicad_symbol_ref == f"{sym_file.stem}:Red"
+        assert res_explicit.ecad_ref.kicad_pin_count == 2
+    finally:
+        db.close()
+
+
+def test_p1_6_r2_unique_mpn_and_unique_value_controls_pass(tmp_path: Path) -> None:
+    """P1-6 (R2): unique MPN match and unique Value match both resolve deterministically."""
+    db = Database(tmp_path / "kb.sqlite")
+    db.migrate()
+    blobs = BlobStore(tmp_path / "blobs")
+
+    sym_file = tmp_path / "unique_props.kicad_sym"
+    sym_file.write_text(
+        """(kicad_symbol_lib (version 20231120)
+  (symbol "Red"
+    (property "Reference" "U" (at 0 0 0))
+    (property "MPN" "ONLY-MPN-1" (at 0 0 0))
+    (property "Value" "GENERIC_REG" (at 0 0 0))
+    (symbol "Red_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "IN") (number "1"))
+      (pin output line (at 0 0 0) (length 2.54) (name "OUT") (number "2"))
+    )
+  )
+  (symbol "Green"
+    (property "Reference" "U" (at 0 0 0))
+    (property "MPN" "ALT123" (at 0 0 0))
+    (property "Value" "ONLY-VAL-2" (at 0 0 0))
+    (symbol "Green_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "IN") (number "1"))
+      (pin output line (at 0 0 0) (length 2.54) (name "OUT") (number "2"))
+      (pin power_in line (at 0 0 0) (length 2.54) (name "GND") (number "3"))
+    )
+  )
+)
+""",
+        encoding="utf-8",
+    )
+
+    try:
+        res_mpn = link_ecad(
+            "acme:ONLY-MPN-1",
+            package_code="SOT23-2",
+            kicad_lib=str(sym_file),
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert res_mpn.ecad_ref.kicad_symbol_ref == "unique_props:Red"
+        assert res_mpn.ecad_ref.kicad_pin_count == 2
+
+        res_val = link_ecad(
+            "acme:ONLY-VAL-2",
+            package_code="SOT23-3",
+            kicad_lib=str(sym_file),
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert res_val.ecad_ref.kicad_symbol_ref == "unique_props:Green"
+        assert res_val.ecad_ref.kicad_pin_count == 3
+    finally:
+        db.close()

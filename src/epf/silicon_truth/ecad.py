@@ -1341,6 +1341,16 @@ def check_ecad_readiness(
         else set()
     )
 
+    sym_numeric_eps: set[str] = {n for n in symbol_ep_nums if n.isdigit()}
+    fp_numeric_eps: set[str] = {n for n in footprint_ep_nums if n.isdigit()}
+    ep_numeric_contradiction = bool(
+        parsed_symbol is not None
+        and parsed_footprint is not None
+        and sym_numeric_eps
+        and fp_numeric_eps
+        and not (sym_numeric_eps & fp_numeric_eps)
+    )
+
     pinmap_has_ep = bool(
         pinmap is not None
         and (
@@ -1359,12 +1369,19 @@ def check_ecad_readiness(
     # Pin-count parity checks:
     # 1. Symbol pins vs PinMap.pin_count (with +1 exposed thermal pad tolerance)
     if symbol_pin_count is not None and pinmap_pin_count is not None:
-        sym_vs_pm_allowed_extra = (
-            (footprint_ep_nums | symbol_ep_nums) if footprint_ep_nums else None
-        )
+        if footprint_ep_nums:
+            if fp_numeric_eps:
+                sym_vs_pm_allowed_extra: set[str] | None = footprint_ep_nums | {
+                    n for n in symbol_ep_nums if not n.isdigit()
+                }
+            else:
+                sym_vs_pm_allowed_extra = footprint_ep_nums | symbol_ep_nums
+        else:
+            sym_vs_pm_allowed_extra = None
+
         if symbol_pin_count == pinmap_pin_count:
             pass
-        elif _is_exposed_pad_tolerance_eligible(
+        elif (not ep_numeric_contradiction) and _is_exposed_pad_tolerance_eligible(
             has_exposed_pad=has_exposed_pad,
             smaller_count=pinmap_pin_count,
             larger_count=symbol_pin_count,
@@ -1464,7 +1481,28 @@ def check_ecad_readiness(
     # 3. Symbol pins vs Footprint pads (with +1 exposed thermal pad tolerance)
     if symbol_pin_count is not None and footprint_pad_count is not None:
         fp_allowed_extra = footprint_ep_nums if footprint_ep_nums else None
-        if symbol_pin_count == footprint_pad_count:
+        if ep_numeric_contradiction:
+            findings.append(
+                EcadCheckFinding(
+                    code=EcadFindingCode.SYMBOL_PIN_MISMATCH,
+                    severity="error",
+                    message=(
+                        f"Symbol exposed pad pin number(s) ({', '.join(sorted(sym_numeric_eps))}) "
+                        f"contradict footprint exposed pad number(s) "
+                        f"({', '.join(sorted(fp_numeric_eps))})."
+                    ),
+                    details={
+                        "check": "symbol_vs_footprint",
+                        "symbol_pin_count": symbol_pin_count,
+                        "footprint_pad_count": footprint_pad_count,
+                        "symbol_ep_pins": sorted(sym_numeric_eps),
+                        "footprint_ep_pads": sorted(fp_numeric_eps),
+                        "has_exposed_pad": has_exposed_pad,
+                        "symbol_has_exposed_pad": symbol_has_ep,
+                    },
+                )
+            )
+        elif symbol_pin_count == footprint_pad_count:
             pass
         elif _is_exposed_pad_tolerance_eligible(
             has_exposed_pad=has_exposed_pad,
@@ -1628,31 +1666,15 @@ def _resolve_multi_symbol_selection(
                 return True
             return bool(norm_mpn and normalize_mpn(cleaned) == norm_mpn)
 
-        primary_prop_hits = [
+        prop_hits = [
             sym_name
             for sym_name in avail_symbols
-            if _prop_matches(
-                props_by_symbol.get(sym_name, {}).get("MPN")
-                or props_by_symbol.get(sym_name, {}).get("Value")
-            )
+            if _prop_matches(props_by_symbol.get(sym_name, {}).get("MPN"))
+            or _prop_matches(props_by_symbol.get(sym_name, {}).get("Value"))
         ]
-        if len(primary_prop_hits) == 1:
-            return primary_prop_hits[0]
-        if len(primary_prop_hits) > 1:
-            raise EcadError(
-                f"Ambiguous symbol match for {mpn_or_key!r} in multi-symbol KiCad library "
-                f"{sym_path}; specify ':SymbolName' or --symbol-name. "
-                f"Available symbols: {', '.join(avail_symbols)}"
-            )
-
-        value_prop_hits = [
-            sym_name
-            for sym_name in avail_symbols
-            if _prop_matches(props_by_symbol.get(sym_name, {}).get("Value"))
-        ]
-        if len(value_prop_hits) == 1:
-            return value_prop_hits[0]
-        if len(value_prop_hits) > 1:
+        if len(prop_hits) == 1:
+            return prop_hits[0]
+        if len(prop_hits) > 1:
             raise EcadError(
                 f"Ambiguous symbol match for {mpn_or_key!r} in multi-symbol KiCad library "
                 f"{sym_path}; specify ':SymbolName' or --symbol-name. "
