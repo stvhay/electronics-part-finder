@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from pydantic import Field, ValidationError
@@ -29,15 +29,20 @@ from epf.silicon_truth.specs import (
     SpecPutResult,
     SpecService,
     SpecVerificationError,
-    _infer_db_scope,
-    _normalize_claim_payload,
-    _sanitize_caller_claim,
+    infer_db_scope,
 )
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _TOKENS_PER_IMAGE = 850
+_SENSITIVE_QUERY_PARAMS: frozenset[str] = frozenset(
+    {"key", "api_key", "apikey", "token", "access_token", "client_secret"}
+)
+_SENSITIVE_QUERY_RE = re.compile(
+    r"([?&](?:key|api_key|apikey|token|access_token|client_secret)=)([^&#\s'\"<>]+)",
+    re.IGNORECASE,
+)
 
 
 class NdaRemoteSendError(RuntimeError):
@@ -171,6 +176,30 @@ def is_loopback_host(host: str) -> bool:
     return cleaned in LOOPBACK_HOSTS
 
 
+def redact_endpoint_url(url: str) -> str:
+    """Redact secret-like query parameter values on an endpoint URL."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return _SENSITIVE_QUERY_RE.sub(r"\1REDACTED", url)
+    if not parsed.query:
+        return url
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    redacted_pairs: list[tuple[str, str]] = []
+    changed = False
+    for param_key, param_val in pairs:
+        if param_key.strip().lower() in _SENSITIVE_QUERY_PARAMS:
+            redacted_pairs.append((param_key, "REDACTED"))
+            changed = True
+        else:
+            redacted_pairs.append((param_key, param_val))
+    if not changed:
+        return url
+    return urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, urlencode(redacted_pairs), parsed.fragment)
+    )
+
+
 def validate_endpoint_url(endpoint: str) -> tuple[str, str]:
     """Validate HTTP(S) endpoint URL, rejecting non-HTTP(S) schemes and embedded credentials."""
     raw = endpoint.strip()
@@ -179,12 +208,16 @@ def validate_endpoint_url(endpoint: str) -> tuple[str, str]:
     try:
         parsed = urlsplit(raw)
     except ValueError as exc:
-        raise EnricherConfigError(f"Invalid LLM endpoint URL: {exc}") from None
+        raise EnricherConfigError(
+            f"Invalid LLM endpoint URL: {_scrub_secret(str(exc), None)}"
+        ) from None
 
     try:
         httpx_url = httpx.URL(raw)
     except httpx.InvalidURL as exc:
-        raise EnricherConfigError(f"Invalid LLM endpoint URL: {exc}") from None
+        raise EnricherConfigError(
+            f"Invalid LLM endpoint URL: {_scrub_secret(str(exc), None)}"
+        ) from None
 
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
@@ -239,18 +272,29 @@ def assert_nda_endpoint_allowed(
     host: str,
     allow_remote_nda: bool,
     db: Database | None = None,
+    stores_by_scope: Mapping[Scope, tuple[Database, BlobStore]] | None = None,
 ) -> None:
     """Block sending project-scoped/NDA items to non-loopback endpoints unless opted in."""
     if allow_remote_nda:
         return
     if is_loopback_host(host):
         return
-    is_project_db = db is not None and _infer_db_scope(db) == Scope.PROJECT
-    protected = [
-        item.target
-        for item in items
-        if is_project_db or item.scope == Scope.PROJECT or item.is_custom_nda
-    ]
+    default_is_project_db = db is not None and infer_db_scope(db) == Scope.PROJECT
+    protected: list[str] = []
+    for item in items:
+        item_db = (
+            stores_by_scope[item.scope][0]
+            if stores_by_scope is not None and item.scope in stores_by_scope
+            else db
+        )
+        item_db_is_project = item_db is not None and infer_db_scope(item_db) == Scope.PROJECT
+        if (
+            (stores_by_scope is None and default_is_project_db)
+            or item_db_is_project
+            or item.scope == Scope.PROJECT
+            or item.is_custom_nda
+        ):
+            protected.append(item.target)
     if protected:
         joined = ", ".join(protected)
         raise NdaRemoteSendError(
@@ -290,13 +334,23 @@ def _resolve_api_key(
     )
 
 
-def _scrub_secret(text: str, secret: SecretValue | None) -> str:
-    if secret is None:
-        return text
-    raw = secret.reveal()
-    if raw and raw in text:
-        return text.replace(raw, "***")
-    return text
+def _scrub_secret(
+    text: str,
+    secret: SecretValue | None,
+    *,
+    endpoint_url: str | None = None,
+) -> str:
+    cleaned = text
+    if endpoint_url:
+        safe_url = redact_endpoint_url(endpoint_url)
+        if safe_url != endpoint_url and endpoint_url in cleaned:
+            cleaned = cleaned.replace(endpoint_url, safe_url)
+    cleaned = _SENSITIVE_QUERY_RE.sub(r"\1REDACTED", cleaned)
+    if secret is not None:
+        raw = secret.reveal()
+        if raw and raw in cleaned:
+            cleaned = cleaned.replace(raw, "***")
+    return cleaned
 
 
 def _compute_cost_usd(input_tokens: int, output_tokens: int, budget: EnrichBudget) -> float:
@@ -439,11 +493,13 @@ def _build_provider_request(
     page_png_b64: dict[int, str],
     secret: SecretValue | None,
     max_output_tokens: int | None = None,
+    max_output_tokens_per_call: int = DEFAULT_MAX_OUTPUT_TOKENS,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     headers: dict[str, str] = {"Content-Type": "application/json"}
     sorted_imgs = [b64 for _p, b64 in sorted(page_png_b64.items()) if b64]
+    upper_cap = max(1, max_output_tokens_per_call)
     capped_out = (
-        max(1, max_output_tokens) if max_output_tokens is not None else DEFAULT_MAX_OUTPUT_TOKENS
+        min(max(1, max_output_tokens), upper_cap) if max_output_tokens is not None else upper_cap
     )
 
     if provider in (
@@ -757,9 +813,8 @@ def _prevalidate_single_claim(
     *,
     expected_scope: Scope | None,
 ) -> SpecClaim:
-    """Validate a single SpecClaim via SpecService's pure pre-persistence checks without DB I/O."""
-    sanitized = _sanitize_caller_claim(claim, expected_scope=expected_scope)
-    return _normalize_claim_payload(sanitized)
+    """Validate a single SpecClaim via SpecService's public pre-persistence check without DB I/O."""
+    return SpecService.prevalidate_claim(claim, expected_scope=expected_scope)
 
 
 def _persist_verified_claims(
@@ -862,6 +917,7 @@ def run_enrich_batch(
     *,
     db: Database,
     blobs: BlobStore,
+    stores_by_scope: Mapping[Scope, tuple[Database, BlobStore]] | None = None,
     provider: EnricherProvider = EnricherProvider.OPENROUTER,
     model: str | None = None,
     endpoint: str | None = None,
@@ -887,6 +943,7 @@ def run_enrich_batch(
         host=host,
         allow_remote_nda=allow_remote_nda,
         db=db,
+        stores_by_scope=stores_by_scope,
     )
 
     eff_budget = budget if budget is not None else EnrichBudget()
@@ -901,7 +958,7 @@ def run_enrich_batch(
     report = EnrichBatchReport(
         provider=provider,
         model=eff_model,
-        endpoint=eff_url,
+        endpoint=redact_endpoint_url(eff_url),
         dry_run=dry_run,
     )
     if not items:
@@ -918,13 +975,37 @@ def run_enrich_batch(
 
     try:
         for idx, item in enumerate(items):
-            page_texts = _load_item_page_texts(item, db)
-            system_prompt, user_prompt = _build_prompts(item, page_texts)
-            est_in, est_out = _estimate_tokens(system_prompt, user_prompt, item)
-            est_total = est_in + est_out
-            est_cost = _compute_cost_usd(est_in, est_out, eff_budget)
+            if stores_by_scope is not None:
+                store_pair = stores_by_scope.get(item.scope)
+                if store_pair is None:
+                    raise EnricherConfigError(
+                        f"No database/BlobStore configured for scope {item.scope.value!r} "
+                        f"(target {item.target!r})."
+                    )
+                item_db, item_blobs = store_pair
+            else:
+                item_db, item_blobs = db, blobs
 
-            if report.tokens_used + est_total > eff_budget.max_tokens:
+            page_texts = _load_item_page_texts(item, item_db)
+            system_prompt, user_prompt = _build_prompts(item, page_texts)
+            est_in, raw_est_out = _estimate_tokens(system_prompt, user_prompt, item)
+            est_out = min(raw_est_out, eff_budget.max_output_tokens_per_call)
+            est_total = est_in + est_out
+            in_rate = (
+                0.0
+                if provider == EnricherProvider.LOCAL
+                else eff_budget.estimated_input_cost_per_1m
+            )
+            out_rate = (
+                0.0
+                if provider == EnricherProvider.LOCAL
+                else eff_budget.estimated_output_cost_per_1m
+            )
+            est_in_cost = (est_in / 1_000_000.0) * in_rate
+            est_cost = est_in_cost + (est_out / 1_000_000.0) * out_rate
+            remaining_tokens = eff_budget.max_tokens - report.tokens_used - est_in
+
+            if report.tokens_used + est_total > eff_budget.max_tokens or remaining_tokens < 1:
                 report.halted = True
                 report.halted_reason = "TOKEN_CAP_EXCEEDED"
                 report.warnings.append(
@@ -945,7 +1026,18 @@ def run_enrich_batch(
                     report.skipped_count += 1
                 break
 
-            if report.cost_usd + est_cost > eff_budget.max_cost_usd + 1e-12:
+            cost_derived_max_out: int | None = None
+            if out_rate > 0.0:
+                remaining_cost_for_output = eff_budget.max_cost_usd - report.cost_usd - est_in_cost
+                if remaining_cost_for_output <= 0.0:
+                    cost_derived_max_out = 0
+                else:
+                    raw_affordable_out = (remaining_cost_for_output * 1_000_000.0) / out_rate
+                    cost_derived_max_out = math.floor(raw_affordable_out * (1.0 + 1e-12))
+
+            if report.cost_usd + est_cost > eff_budget.max_cost_usd + 1e-12 or (
+                cost_derived_max_out is not None and cost_derived_max_out < 1
+            ):
                 report.halted = True
                 report.halted_reason = "COST_CAP_EXCEEDED"
                 report.warnings.append(
@@ -988,12 +1080,9 @@ def run_enrich_batch(
                 continue
 
             assert http_client is not None
-            remaining_tokens = eff_budget.max_tokens - report.tokens_used - est_in
-            max_output_tokens = (
-                min(max(1, remaining_tokens), eff_budget.max_output_tokens_per_call)
-                if eff_budget.max_tokens > 0
-                else 1
-            )
+            max_output_tokens = min(remaining_tokens, eff_budget.max_output_tokens_per_call)
+            if cost_derived_max_out is not None:
+                max_output_tokens = min(max_output_tokens, cost_derived_max_out)
 
             req_url, req_headers, req_payload = _build_provider_request(
                 provider=provider,
@@ -1004,6 +1093,7 @@ def run_enrich_batch(
                 page_png_b64=item.page_png_b64,
                 secret=secret,
                 max_output_tokens=max_output_tokens,
+                max_output_tokens_per_call=eff_budget.max_output_tokens_per_call,
             )
 
             actual_in = 0
@@ -1012,6 +1102,15 @@ def run_enrich_batch(
             try:
                 response = http_client.post(req_url, headers=req_headers, json=req_payload)
                 response.raise_for_status()
+                # HTTP 2xx received: conservatively attribute estimated tokens & cost
+                # if response decoding or shape validation subsequently fails.
+                actual_in = est_in
+                actual_out = est_out
+                actual_cost = (
+                    0.0
+                    if provider == EnricherProvider.LOCAL
+                    else _compute_cost_usd(est_in, est_out, eff_budget)
+                )
                 body = response.json()
                 if not isinstance(body, dict):
                     raise ValueError("LLM response body was not a JSON object.")
@@ -1020,15 +1119,18 @@ def run_enrich_batch(
                 if shape_err is not None:
                     raise ValueError(shape_err)
 
-                raw_text, actual_in, actual_out = _extract_provider_text_and_usage(provider, body)
-                if actual_in == 0 and actual_out == 0:
+                raw_text, parsed_in, parsed_out = _extract_provider_text_and_usage(provider, body)
+                if parsed_in == 0 and parsed_out == 0:
                     actual_in, actual_out = est_in, est_out
+                else:
+                    actual_in, actual_out = parsed_in, parsed_out
                 reported_cost = _extract_reported_cost_usd(provider, body)
-                actual_cost = (
-                    reported_cost
-                    if reported_cost is not None
-                    else _compute_cost_usd(actual_in, actual_out, eff_budget)
-                )
+                if provider == EnricherProvider.LOCAL:
+                    actual_cost = 0.0
+                elif reported_cost is not None:
+                    actual_cost = reported_cost
+                else:
+                    actual_cost = _compute_cost_usd(actual_in, actual_out, eff_budget)
                 candidates, parse_warnings = _parse_candidate_claims(raw_text)
                 spec_claims = [
                     _candidate_to_spec_claim(c, item, provider=provider, model=eff_model)
@@ -1037,7 +1139,7 @@ def run_enrich_batch(
             except (NdaRemoteSendError, EnricherConfigError, KeyboardInterrupt):
                 raise
             except Exception as exc:
-                safe_msg = _scrub_secret(str(exc), secret)
+                safe_msg = _scrub_secret(str(exc), secret, endpoint_url=eff_url)
                 err_prefix = (
                     "LLM HTTP request failed"
                     if isinstance(exc, httpx.HTTPError)
@@ -1073,13 +1175,15 @@ def run_enrich_batch(
                     put_result, put_warnings = _persist_verified_claims(
                         spec_claims,
                         item,
-                        db=db,
-                        blobs=blobs,
+                        db=item_db,
+                        blobs=item_blobs,
                         require_verified=require_verified,
                         secret=secret,
                     )
+                except (NdaRemoteSendError, EnricherConfigError, KeyboardInterrupt):
+                    raise
                 except SpecVerificationError as exc:
-                    safe_spec_msg = _scrub_secret(exc.message, secret)
+                    safe_spec_msg = _scrub_secret(exc.message, secret, endpoint_url=eff_url)
                     all_warns = [*parse_warnings, f"{exc.code}: {safe_spec_msg}"]
                     report.processed_count += 1
                     report.results.append(
@@ -1097,6 +1201,29 @@ def run_enrich_batch(
                             claims_extracted=len(candidates),
                             warnings=all_warns,
                             error=f"{exc.code}: {safe_spec_msg}",
+                        )
+                    )
+                    report.warnings.extend(all_warns)
+                except Exception as exc:
+                    safe_err_msg = _scrub_secret(str(exc), secret, endpoint_url=eff_url)
+                    err_text = f"Claim persistence failed ({type(exc).__name__}): {safe_err_msg}"
+                    all_warns = [*parse_warnings, err_text]
+                    report.processed_count += 1
+                    report.results.append(
+                        EnrichTargetResult(
+                            target=item.target,
+                            subject_key=item.subject_key,
+                            scope=item.scope,
+                            doc_sha256=item.doc_sha256,
+                            status="error",
+                            estimated_input_tokens=est_in,
+                            estimated_output_tokens=est_out,
+                            input_tokens=actual_in,
+                            output_tokens=actual_out,
+                            cost_usd=actual_cost,
+                            claims_extracted=len(candidates),
+                            warnings=all_warns,
+                            error=err_text,
                         )
                     )
                     report.warnings.extend(all_warns)

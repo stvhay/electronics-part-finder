@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import os
+import stat
 import sys
 import types
 from pathlib import Path
@@ -23,11 +26,13 @@ from epf.core.models import (
     SourceTier,
     VerificationStatus,
 )
+from epf.silicon_truth import enricher as enricher_mod
 from epf.silicon_truth import pdf_indexer
 from epf.silicon_truth.docling_backend import (
     DOCLING_INSTALL_HINT,
     DoclingNotAvailableError,
     extract_tables_with_docling,
+    extract_tables_with_docling_pages,
 )
 from epf.silicon_truth.enricher import (
     DEFAULT_MAX_OUTPUT_TOKENS,
@@ -36,8 +41,10 @@ from epf.silicon_truth.enricher import (
     EnricherProvider,
     EnrichRequestItem,
     NdaRemoteSendError,
+    _build_provider_request,
     _extract_provider_text_and_usage,
     is_loopback_host,
+    redact_endpoint_url,
     run_enrich_batch,
     validate_endpoint_url,
 )
@@ -45,6 +52,7 @@ from epf.silicon_truth.pdf_indexer import (
     extract_page_tables,
     fetch_datasheet,
     index_datasheet,
+    render_pages_png_bytes,
     slice_datasheet,
 )
 from epf.silicon_truth.specs import SpecService
@@ -1638,3 +1646,685 @@ def test_r2_n2_mixed_non_physics_and_physics_violation_drops_pair_atomically(
     assert rep_single_unit.results[0].status == "enriched"
     assert SpecService.get_specs("vishay:MIXED_SINGLE", global_db=tmp_db) == []
     assert any("vgs_th_v" in w and "INVALID_UNIT" in w for w in rep_single_unit.results[0].warnings)
+
+
+def test_fu022_shape_err_charges_estimated_tokens_and_cost(
+    tmp_path: Path, tmp_db: Database, tmp_blobs: BlobStore
+) -> None:
+    """FU-022: Malformed HTTP 200 (shape_err) charges est_in/est_out & est cost (0.0 for local)."""
+    pdf_path = _make_mosfet_pdf(tmp_path / "shape_bill.pdf")
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha, subject_key="vishay:SHAPE1")
+
+    item = EnrichRequestItem(
+        target="SHAPE1",
+        subject_key="vishay:SHAPE1",
+        attr_keys=["rds_on_ohm"],
+        doc_sha256=sha,
+        page_nums=[1],
+    )
+    bad_shape_resp = {"choices": [{"message": "not-an-object"}], "usage": {"prompt_tokens": 1}}
+
+    # Remote provider bills est_in/est_out and configured USD rates.
+    rep_remote = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        budget=EnrichBudget(
+            max_cost_usd=1.0,
+            max_tokens=50_000,
+            estimated_input_cost_per_1m=2.0,
+            estimated_output_cost_per_1m=8.0,
+        ),
+        environ={"EPF_LLM_API_KEY": "sk-shape"},
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=bad_shape_resp)),
+    )
+    res_remote = rep_remote.results[0]
+    assert res_remote.status == "error"
+    assert res_remote.input_tokens == res_remote.estimated_input_tokens
+    assert res_remote.output_tokens == res_remote.estimated_output_tokens
+    assert res_remote.input_tokens > 0 and res_remote.output_tokens > 0
+    expected_cost = (res_remote.estimated_input_tokens / 1_000_000.0) * 2.0 + (
+        res_remote.estimated_output_tokens / 1_000_000.0
+    ) * 8.0
+    assert res_remote.cost_usd == pytest.approx(expected_cost)
+    assert rep_remote.tokens_used == res_remote.input_tokens + res_remote.output_tokens
+    assert rep_remote.cost_usd == pytest.approx(expected_cost)
+
+    # Local provider still bills estimated tokens, but USD cost is strictly 0.0.
+    rep_local = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.LOCAL,
+        budget=EnrichBudget(
+            max_cost_usd=1.0,
+            max_tokens=50_000,
+            estimated_input_cost_per_1m=2.0,
+            estimated_output_cost_per_1m=8.0,
+        ),
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=bad_shape_resp)),
+    )
+    res_local = rep_local.results[0]
+    assert res_local.status == "error"
+    assert res_local.input_tokens == res_local.estimated_input_tokens
+    assert res_local.output_tokens == res_local.estimated_output_tokens
+    assert res_local.cost_usd == 0.0
+    assert rep_local.cost_usd == 0.0
+
+
+def test_fu022_cost_derived_output_cap_and_defensive_builder_clamp(
+    tmp_path: Path, tmp_db: Database, tmp_blobs: BlobStore
+) -> None:
+    """FU-022: Derive max_output_tokens from USD cost cap; halt pre-call if unaffordable."""
+    pdf_path = _make_mosfet_pdf(tmp_path / "cost_cap.pdf")
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha, subject_key="vishay:CC1")
+
+    item = EnrichRequestItem(
+        target="CC1",
+        subject_key="vishay:CC1",
+        attr_keys=["rds_on_ohm"],
+        doc_sha256=sha,
+        page_nums=[1],
+    )
+
+    # 1. Cost budget allows est_in + ~485 output tokens (far below 4096 and remaining_tokens).
+    captured: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(req.content.decode("utf-8")))
+        return _openai_response([], prompt_tokens=100, comp_tokens=50)
+
+    rep = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        budget=EnrichBudget(
+            max_cost_usd=0.005,
+            max_tokens=100_000,
+            max_output_tokens_per_call=4096,
+            estimated_input_cost_per_1m=1.0,
+            estimated_output_cost_per_1m=10.0,
+        ),
+        environ={"EPF_LLM_API_KEY": "sk-cc"},
+        transport=httpx.MockTransport(handler),
+    )
+    assert rep.halted is False
+    assert len(captured) == 1
+    est_in = rep.results[0].estimated_input_tokens
+    expected_cap = int(((0.005 - (est_in / 1_000_000.0) * 1.0) * 1_000_000.0) / 10.0)
+    assert captured[0]["max_tokens"] == expected_cap
+    assert 256 <= captured[0]["max_tokens"] < DEFAULT_MAX_OUTPUT_TOKENS
+
+    # 2. Remaining cost budget covers est_in ONLY (cannot cover minimal 1 output token) ->
+    # halts pre-call with COST_CAP_EXCEEDED and zero HTTP calls.
+    calls = 0
+
+    def should_not_run(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return _openai_response([])
+
+    exact_in_only_usd = (est_in / 1_000_000.0) * 1.0
+    rep_halt = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        budget=EnrichBudget(
+            max_cost_usd=exact_in_only_usd,
+            max_tokens=100_000,
+            max_output_tokens_per_call=1,
+            estimated_input_cost_per_1m=1.0,
+            estimated_output_cost_per_1m=10.0,
+        ),
+        environ={"EPF_LLM_API_KEY": "sk-cc"},
+        transport=httpx.MockTransport(should_not_run),
+    )
+    assert calls == 0
+    assert rep_halt.halted is True
+    assert rep_halt.halted_reason == "COST_CAP_EXCEEDED"
+    assert rep_halt.skipped_count == 1
+
+    # 3. Defensive clamp inside _build_provider_request caps explicit huge max_output_tokens.
+    _u, _h, p_default = _build_provider_request(
+        provider=EnricherProvider.OPENAI,
+        model="gpt-4o-mini",
+        url="https://api.openai.com/v1/chat/completions",
+        system_prompt="sys",
+        user_prompt="usr",
+        page_png_b64={},
+        secret=None,
+        max_output_tokens=999_999,
+    )
+    assert p_default["max_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
+
+    _u2, _h2, p_custom = _build_provider_request(
+        provider=EnricherProvider.GEMINI,
+        model="gemini-2.5-flash",
+        url="https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        system_prompt="sys",
+        user_prompt="usr",
+        page_png_b64={},
+        secret=None,
+        max_output_tokens=999_999,
+        max_output_tokens_per_call=768,
+    )
+    assert p_custom["generationConfig"]["maxOutputTokens"] == 768
+
+
+def test_fu022_persist_unexpected_exception_isolated_and_fatal_never_swallowed(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FU-022: Non-SpecVerificationError persistence errors stay per-target & scrubbed."""
+    pdf_path = _make_mosfet_pdf(tmp_path / "persist_err.pdf")
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha, subject_key="vishay:PE1")
+
+    items = [
+        EnrichRequestItem(
+            target="PE1",
+            subject_key="vishay:PE1",
+            attr_keys=["rds_on_ohm"],
+            doc_sha256=sha,
+            page_nums=[1],
+        ),
+        EnrichRequestItem(
+            target="PE2",
+            subject_key="vishay:PE2",
+            attr_keys=["rds_on_ohm"],
+            doc_sha256=sha,
+            page_nums=[1],
+        ),
+    ]
+    real_persist = enricher_mod._persist_verified_claims
+    calls = 0
+
+    def _flaky_persist(claims: Any, item: EnrichRequestItem, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if item.target == "PE1":
+            raise RuntimeError("sqlite locked with sk-persist-secret and ?api_key=leakval")
+        return real_persist(claims, item, **kwargs)
+
+    monkeypatch.setattr(enricher_mod, "_persist_verified_claims", _flaky_persist)
+    rep = run_enrich_batch(
+        items,
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        environ={"EPF_LLM_API_KEY": "sk-persist-secret"},
+        transport=httpx.MockTransport(
+            lambda _req: _openai_response([_sample_verified_and_unverified_claims()[0]])
+        ),
+    )
+    assert calls == 2
+    assert [r.status for r in rep.results] == ["error", "enriched"]
+    assert rep.results[0].error is not None
+    assert "RuntimeError" in rep.results[0].error
+    assert "sk-persist-secret" not in rep.model_dump_json()
+    assert "leakval" not in rep.model_dump_json()
+    assert SpecService.get_specs("vishay:PE2", global_db=tmp_db)
+
+    # Fatal/guard exceptions must NEVER be swallowed.
+    for fatal_exc in (
+        KeyboardInterrupt(),
+        NdaRemoteSendError("nda guard"),
+        EnricherConfigError("bad cfg"),
+    ):
+
+        def _raise_fatal(
+            _claims: Any, _item: EnrichRequestItem, _exc: BaseException = fatal_exc, **_kw: Any
+        ) -> Any:
+            raise _exc
+
+        monkeypatch.setattr(enricher_mod, "_persist_verified_claims", _raise_fatal)
+        with pytest.raises(type(fatal_exc)):
+            run_enrich_batch(
+                [items[0]],
+                db=tmp_db,
+                blobs=tmp_blobs,
+                provider=EnricherProvider.OPENAI,
+                environ={"EPF_LLM_API_KEY": "sk-persist-secret"},
+                transport=httpx.MockTransport(
+                    lambda _req: _openai_response([_sample_verified_and_unverified_claims()[0]])
+                ),
+            )
+
+
+def test_fu022_endpoint_query_param_redaction_in_reports_errors_and_warnings(
+    tmp_path: Path, tmp_db: Database, tmp_blobs: BlobStore
+) -> None:
+    """FU-022: Redact secret-like query params on endpoints in reports, errors, and warnings."""
+    sensitive_url = (
+        "https://proxy.example.test/v1/chat/completions"
+        "?key=val1&api_key=val2&apikey=val3&token=val4"
+        "&access_token=val5&client_secret=val6&version=2025"
+    )
+    redacted = redact_endpoint_url(sensitive_url)
+    for leaked in ("val1", "val2", "val3", "val4", "val5", "val6"):
+        assert leaked not in redacted
+    assert "version=2025" in redacted
+    assert "REDACTED" in redacted
+
+    pdf_path = _make_mosfet_pdf(tmp_path / "redact.pdf")
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha, subject_key="vishay:RED1")
+    item = EnrichRequestItem(
+        target="RED1",
+        subject_key="vishay:RED1",
+        attr_keys=["rds_on_ohm"],
+        doc_sha256=sha,
+        page_nums=[1],
+    )
+
+    def _error_handler(request: httpx.Request) -> httpx.Response:
+        # Return 401 so httpx.HTTPStatusError embeds the full request URL.
+        return httpx.Response(401, request=request, text="unauthorized")
+
+    rep = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        endpoint=sensitive_url,
+        environ={"EPF_LLM_API_KEY": "sk-header-secret"},
+        transport=httpx.MockTransport(_error_handler),
+    )
+    dumped = rep.model_dump_json()
+    for leaked in ("val1", "val2", "val3", "val4", "val5", "val6", "sk-header-secret"):
+        assert leaked not in dumped
+    assert "version=2025" in rep.endpoint
+    assert "REDACTED" in rep.endpoint
+    assert rep.results[0].status == "error"
+    assert rep.results[0].error is not None and "REDACTED" in rep.results[0].error
+    assert any("REDACTED" in w for w in rep.warnings)
+
+
+@pytest.mark.parametrize("provider", list(EnricherProvider))
+def test_fu022_png_multimodal_payloads_all_five_providers(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    provider: EnricherProvider,
+) -> None:
+    """FU-022: Rendered PNG bytes attach in the native VLM schema for all 5 providers."""
+    pdf_path = _make_mosfet_pdf(tmp_path / f"vlm_{provider.value}.pdf")
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha, subject_key="vishay:VLM1")
+
+    png_bytes = render_pages_png_bytes(tmp_blobs, sha, [1], dpi=100)[1]
+    png_b64 = base64.b64encode(png_bytes).decode("ascii")
+
+    captured_payloads: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(req.content.decode("utf-8")))
+        if provider == EnricherProvider.ANTHROPIC:
+            return _anthropic_response([])
+        if provider == EnricherProvider.GEMINI:
+            return _gemini_response([])
+        return _openai_response([])
+
+    rep = run_enrich_batch(
+        [
+            EnrichRequestItem(
+                target="VLM1",
+                subject_key="vishay:VLM1",
+                attr_keys=["rds_on_ohm"],
+                doc_sha256=sha,
+                page_nums=[1],
+                page_png_b64={1: png_b64},
+            )
+        ],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=provider,
+        environ={} if provider == EnricherProvider.LOCAL else {"EPF_LLM_API_KEY": "sk-vlm"},
+        transport=httpx.MockTransport(handler),
+    )
+    assert rep.processed_count == 1
+    assert len(captured_payloads) == 1
+    payload = captured_payloads[0]
+
+    if provider in (EnricherProvider.OPENAI, EnricherProvider.OPENROUTER, EnricherProvider.LOCAL):
+        user_content = payload["messages"][1]["content"]
+        assert isinstance(user_content, list)
+        img_parts = [p for p in user_content if p.get("type") == "image_url"]
+        assert len(img_parts) == 1
+        url_val = img_parts[0]["image_url"]["url"]
+        assert url_val.startswith("data:image/png;base64,")
+        decoded = base64.b64decode(url_val.split(",", 1)[1])
+        assert decoded.startswith(b"\x89PNG\r\n\x1a\n")
+    elif provider == EnricherProvider.ANTHROPIC:
+        user_content = payload["messages"][0]["content"]
+        img_parts = [p for p in user_content if p.get("type") == "image"]
+        assert len(img_parts) == 1
+        src = img_parts[0]["source"]
+        assert src["type"] == "base64"
+        assert src["media_type"] == "image/png"
+        assert base64.b64decode(src["data"]).startswith(b"\x89PNG\r\n\x1a\n")
+    else:
+        parts = payload["contents"][0]["parts"]
+        img_parts = [p for p in parts if "inline_data" in p]
+        assert len(img_parts) == 1
+        inline = img_parts[0]["inline_data"]
+        assert inline["mime_type"] == "image/png"
+        assert base64.b64decode(inline["data"]).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_fu022_cli_options_include_png_max_output_tokens_help_and_mixed_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FU-022 CLI: --max-output-tokens, --include-png/--dpi, --endpoint help, mixed-scope."""
+    epf_home = tmp_path / "epf_home_mixed"
+    project_root = tmp_path / "proj_mixed"
+    project_root.mkdir()
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.delenv("EPF_LLM_API_KEY", raising=False)
+
+    test_app = typer.Typer()
+    part_app = typer.Typer()
+    test_app.add_typer(part_app, name="part")
+    register_datasheet_commands(test_app, part_app)
+    runner = CliRunner()
+
+    # 1. --endpoint help clarifies localhost. trailing-dot rejection, and loopback rejects it.
+    assert is_loopback_host("localhost.") is False
+    r_help = runner.invoke(test_app, ["spec", "enrich", "--help"])
+    assert r_help.exit_code == 0
+    assert "localhost." in r_help.stdout
+
+    # Seed one GLOBAL part and one PROJECT/NDA part.
+    global_pdf = _make_mosfet_pdf(
+        tmp_path / "global_part.pdf",
+        page_text="Electrical Characteristics\nRDS(on) VGS = 1.8 V, ID = 1.0 A: 18 mohm max\n",
+    )
+    project_pdf = _make_mosfet_pdf(
+        tmp_path / "project_part.pdf",
+        page_text="Confidential NDA Spec\nRDS(on) VGS = 1.8 V, ID = 1.0 A: 12 mohm max\n",
+    )
+
+    with Database(epf_home / "kb.sqlite") as gdb:
+        gdb.migrate()
+        gdb.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="vishay",
+                manufacturer_display="Vishay",
+                mpn_norm="GLOB_MOS",
+                mpn_display="GLOB_MOS",
+                base_electrical_key="vishay:GLOB_MOS",
+                category="mosfets_bjts",
+            )
+        )
+    assert (
+        runner.invoke(
+            test_app, ["datasheet", "fetch", str(global_pdf), "--mpn", "GLOB_MOS", "--json"]
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(test_app, ["datasheet", "index", "GLOB_MOS", "--json"]).exit_code == 0
+
+    r_add_nda = runner.invoke(
+        test_app,
+        [
+            "part",
+            "add-custom",
+            "--manufacturer",
+            "SecretCo",
+            "--mpn",
+            "PROJ_NDA",
+            "--datasheet",
+            str(project_pdf),
+            "--scope",
+            "project",
+            "--project-root",
+            str(project_root),
+            "--json",
+        ],
+    )
+    assert r_add_nda.exit_code == 0, r_add_nda.stdout
+
+    # 2. Mixed-scope remote run WITHOUT --allow-remote-nda MUST fail NDA check across ALL items
+    # BEFORE any HTTP call or DB write!
+    called_remote = False
+    orig_run_batch = enricher_mod.run_enrich_batch
+
+    def _spy_remote(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called_remote
+        called_remote = True
+        return orig_run_batch(*args, **kwargs)
+
+    monkeypatch.setattr("epf.cli.datasheet_cmd.run_enrich_batch", _spy_remote)
+    r_mixed_blocked = runner.invoke(
+        test_app,
+        [
+            "spec",
+            "enrich",
+            "GLOB_MOS",
+            "PROJ_NDA",
+            "--auto-enrich",
+            "--provider",
+            "openai",
+            "--project-root",
+            str(project_root),
+            "--json",
+        ],
+    )
+    assert r_mixed_blocked.exit_code == 3
+    assert json.loads(r_mixed_blocked.stdout)["data"]["code"] == "NDA_REMOTE_SEND_BLOCKED"
+    assert called_remote is False
+
+    # 3. --dry-run --include-png --dpi 120 --max-output-tokens 512: key-free, zero writes,
+    # and image tokens reflected in estimate.
+    monkeypatch.setattr("epf.cli.datasheet_cmd.run_enrich_batch", orig_run_batch)
+    r_dry_no_png = runner.invoke(
+        test_app,
+        ["spec", "enrich", "GLOB_MOS", "--dry-run", "--max-output-tokens", "512", "--json"],
+    )
+    r_dry_png = runner.invoke(
+        test_app,
+        [
+            "spec",
+            "enrich",
+            "GLOB_MOS",
+            "--dry-run",
+            "--include-png",
+            "--dpi",
+            "120",
+            "--max-output-tokens",
+            "512",
+            "--json",
+        ],
+    )
+    assert r_dry_no_png.exit_code == 0, r_dry_no_png.stdout
+    assert r_dry_png.exit_code == 0, r_dry_png.stdout
+    no_png_data = json.loads(r_dry_no_png.stdout)["data"]
+    png_data = json.loads(r_dry_png.stdout)["data"]
+    assert png_data["input_tokens"] - no_png_data["input_tokens"] >= 850
+
+    # 4. Mixed-scope batch via loopback local provider with --include-png --dpi 120
+    # --max-output-tokens 600 dispatches global -> kb.sqlite and project -> .epf/local.sqlite.
+    captured_reqs: list[dict[str, Any]] = []
+
+    def _mock_local_transport(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        captured_reqs.append(body)
+        user_msg = body["messages"][1]["content"]
+        text_part = user_msg[0]["text"] if isinstance(user_msg, list) else user_msg
+        if "PROJ_NDA" in text_part:
+            return _openai_response(
+                [
+                    {
+                        "attr_key": "rds_on_ohm",
+                        "value_type": "scalar",
+                        "value_json": {"value": 0.012, "unit": "ohm"},
+                        "conditions_json": {"vgs_v": 1.8, "id_a": 1.0},
+                        "page_num": 1,
+                        "verbatim_quote": "RDS(on) VGS = 1.8 V, ID = 1.0 A: 12 mohm max",
+                        "confidence": 0.9,
+                    }
+                ]
+            )
+        return _openai_response(
+            [
+                {
+                    "attr_key": "rds_on_ohm",
+                    "value_type": "scalar",
+                    "value_json": {"value": 0.018, "unit": "ohm"},
+                    "conditions_json": {"vgs_v": 1.8, "id_a": 1.0},
+                    "page_num": 1,
+                    "verbatim_quote": "RDS(on) VGS = 1.8 V, ID = 1.0 A: 18 mohm max",
+                    "confidence": 0.9,
+                }
+            ]
+        )
+
+    def _wrapped_run_batch(*args: Any, **kwargs: Any) -> Any:
+        kwargs["transport"] = httpx.MockTransport(_mock_local_transport)
+        return orig_run_batch(*args, **kwargs)
+
+    monkeypatch.setattr("epf.cli.datasheet_cmd.run_enrich_batch", _wrapped_run_batch)
+    r_mixed_ok = runner.invoke(
+        test_app,
+        [
+            "spec",
+            "enrich",
+            "GLOB_MOS",
+            "PROJ_NDA",
+            "--auto-enrich",
+            "--provider",
+            "local",
+            "--include-png",
+            "--dpi",
+            "120",
+            "--max-output-tokens",
+            "600",
+            "--project-root",
+            str(project_root),
+            "--json",
+        ],
+    )
+    assert r_mixed_ok.exit_code == 0, r_mixed_ok.stdout
+    mixed_data = json.loads(r_mixed_ok.stdout)["data"]
+    assert mixed_data["processed_count"] == 2
+    assert [r["scope"] for r in mixed_data["results"]] == ["global", "project"]
+    assert all(r["verified_count"] == 1 for r in mixed_data["results"])
+    assert len(captured_reqs) == 2
+    for req_body in captured_reqs:
+        assert req_body["max_tokens"] == 600
+        parts = req_body["messages"][1]["content"]
+        assert isinstance(parts, list)
+        assert any(
+            p.get("type") == "image_url"
+            and p["image_url"]["url"].startswith("data:image/png;base64,")
+            for p in parts
+        )
+
+    # Verify strict DB isolation: global claim in kb.sqlite, project claim in local.sqlite.
+    with (
+        Database(epf_home / "kb.sqlite", read_only=True) as gdb,
+        Database(project_root / ".epf" / "local.sqlite", read_only=True) as pdb,
+    ):
+        g_glob = SpecService.get_specs("vishay:GLOB_MOS", global_db=gdb)
+        g_proj_in_glob = SpecService.get_specs("secretco:PROJ_NDA", global_db=gdb)
+        p_proj = SpecService.get_specs("secretco:PROJ_NDA", global_db=None, project_db=pdb)
+        p_glob_in_proj = SpecService.get_specs("vishay:GLOB_MOS", global_db=None, project_db=pdb)
+        assert len(g_glob) == 1
+        assert g_glob[0].effective_claim is not None
+        assert g_glob[0].effective_claim.value_json["value"] == pytest.approx(0.018)
+        assert g_proj_in_glob == []
+        assert len(p_proj) == 1
+        assert p_proj[0].effective_claim is not None
+        assert p_proj[0].effective_claim.value_json["value"] == pytest.approx(0.012)
+        assert p_glob_in_proj == []
+
+
+def test_fu023_docling_provless_guard_and_private_0700_tempdir(
+    tmp_path: Path,
+    tmp_blobs: BlobStore,
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FU-023: Prov-less Docling tables do not duplicate across pages; tempdir is 0700."""
+    pdf_path = _make_multipage_pdf(tmp_path / "provless.pdf", page_count=3)
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    pdf_bytes = tmp_blobs.read_bytes(sha)
+
+    observed_dirs: list[tuple[Path, int, int]] = []
+
+    class _Cell:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class _Data:
+        def __init__(self, grid: list[list[str]]) -> None:
+            self.grid = [[_Cell(c) for c in row] for row in grid]
+
+    class _Prov:
+        def __init__(self, page_no: int) -> None:
+            self.page_no = page_no
+            self.bbox = None
+
+    class _Table:
+        def __init__(self, prov: list[Any], grid: list[list[str]]) -> None:
+            self.prov = prov
+            self.data = _Data(grid)
+
+    class _Doc:
+        def __init__(self) -> None:
+            self.tables = [
+                _Table([], [["Unattributed", "Value"], ["Row1", "1"]]),
+                _Table([_Prov(2)], [["Attributed", "Value"], ["Row2", "2"]]),
+            ]
+
+    class _Result:
+        document = _Doc()
+
+    class _InspectingConverter:
+        def convert(self, path: str) -> _Result:
+            p = Path(path)
+            dir_mode = stat.S_IMODE(os.stat(p.parent).st_mode)
+            file_mode = stat.S_IMODE(os.stat(p).st_mode)
+            observed_dirs.append((p.parent, dir_mode, file_mode))
+            return _Result()
+
+    fake_pkg = types.ModuleType("docling")
+    fake_mod = types.ModuleType("docling.document_converter")
+    fake_mod.DocumentConverter = _InspectingConverter  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "docling", fake_pkg)
+    monkeypatch.setitem(sys.modules, "docling.document_converter", fake_mod)
+
+    # 1. Multi-page request [1, 2, 3]: prov-less table is NOT duplicated; skipped with warning.
+    warns: list[str] = []
+    by_page = extract_tables_with_docling_pages(
+        pdf_bytes, sha, [1, 2, 3], total_pages=3, warnings_out=warns
+    )
+    assert by_page[1] == []
+    assert len(by_page[2]) == 1
+    assert by_page[2][0].headers == ["Attributed", "Value"]
+    assert by_page[3] == []
+    assert len(warns) == 1
+    assert "provenance" in warns[0].lower()
+
+    # Temp dir had 0700 permissions, file had 0600, and directory was cleaned up on exit.
+    assert len(observed_dirs) == 1
+    tmpdir_path, dir_mode, file_mode = observed_dirs[0]
+    assert dir_mode == 0o700
+    assert file_mode == 0o600
+    assert not tmpdir_path.exists()
+
+    # 2. Single-page PDF (total_pages=1, request [1]): prov-less table assigns cleanly to page 1.
+    warns_single: list[str] = []
+    single_by_page = extract_tables_with_docling_pages(
+        pdf_bytes, sha, [1], total_pages=1, warnings_out=warns_single
+    )
+    assert len(single_by_page[1]) == 1
+    assert single_by_page[1][0].headers == ["Unattributed", "Value"]
+    assert warns_single == []

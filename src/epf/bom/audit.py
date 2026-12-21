@@ -57,7 +57,7 @@ from epf.silicon_truth.ecad import EcadFindingCode, check_ecad_readiness
 from epf.silicon_truth.pinmap_models import DefectSeverity, PinMap, SymbolDefectCode
 from epf.silicon_truth.verify_symbol import SymbolLoadError, verify_symbol_file
 from epf.sourcing.jlcpcb import JlcpcbCatalog
-from epf.sourcing.query import evaluate_part, parse_constraint
+from epf.sourcing.query import _CONSTRAINT_CURVE_SPECS, evaluate_part, parse_constraint
 
 # Compact voltage tokens such as 1V8, 3V3, 0V9, 2V85, VDD3V3 (excluding REV1V2).
 _COMPACT_VOLT_RE = re.compile(r"(?<!REV)(?<!rev)(?<![0-9])(\d+)[vV](\d+)(?![0-9A-Za-z])")
@@ -1146,11 +1146,30 @@ def audit_bom(
             # ----------------------------------------------------------------
             parsed_constraints = [parse_constraint(expr) for expr in where_exprs]
             if parsed_constraints:
+                line_curves: list[Any] = []
+                if any(c.attr_key in _CONSTRAINT_CURVE_SPECS for c in parsed_constraints):
+                    from epf.silicon_truth.curves import list_curves
+
+                    if line.scope == Scope.PROJECT:
+                        line_curves = list_curves(
+                            project_db,
+                            part.base_electrical_key,
+                            package_code=part.package_code,
+                            scope=Scope.PROJECT,
+                        )
+                    else:
+                        line_curves = list_curves(
+                            global_db,
+                            part.base_electrical_key,
+                            package_code=part.package_code,
+                            scope=Scope.GLOBAL,
+                        )
                 ev = evaluate_part(
                     part,
                     claims,
                     parsed_constraints,
                     offers=offers,
+                    curves=line_curves,
                     min_trust=effective_min_trust,
                 )
                 missing_attrs.extend(ev.missing_attrs)

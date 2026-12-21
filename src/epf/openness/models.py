@@ -12,6 +12,47 @@ from epf.core.models import ConstraintVerdict, EpfModel, OpennessClass, utc_now
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
+# Curated, strictly conservative SoC-family alias groups aligned with mainline Linux
+# devicetree compatibles and linux-firmware directory conventions (FU-012).
+_SOC_FAMILY_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("sc7280", "qcm6490", "qcs6490"),
+    ("sm8250", "qrb5165"),
+    ("sm6115", "qrb4210"),
+    ("qcm2290", "qrb2210"),
+    ("rk3588", "rk3588s"),
+    ("imx8mp", "imx8mplus"),
+    ("imx8mm", "imx8mmini"),
+    ("imx8mn", "imx8mnano"),
+    ("imx8mq", "imx8mquad"),
+    ("bcm2712", "rpi5"),
+)
+
+SOC_FAMILY_ALIASES: dict[str, tuple[str, ...]] = {
+    member: tuple(other for other in group if other != member)
+    for group in _SOC_FAMILY_GROUPS
+    for member in group
+}
+
+
+def expand_soc_aliases(identifier: str) -> list[str]:
+    """Return ``[identifier, *curated_aliases]``, preserving any ``vendor,`` DT prefix."""
+    cleaned = identifier.strip()
+    if not cleaned:
+        return []
+    results: list[str] = [cleaned]
+    if "," in cleaned:
+        vendor, model = (part.strip() for part in cleaned.split(",", 1))
+        if vendor and model:
+            for alias in SOC_FAMILY_ALIASES.get(model.lower(), ()):
+                candidate = f"{vendor},{alias}"
+                if candidate.lower() != cleaned.lower():
+                    results.append(candidate)
+        return results
+    for alias in SOC_FAMILY_ALIASES.get(cleaned.lower(), ()):
+        if alias != cleaned.lower():
+            results.append(alias)
+    return results
+
 
 def validate_commit_sha40(value: str) -> str:
     """Validate and normalize a full 40-character hexadecimal Git commit SHA (FU-006)."""
@@ -119,6 +160,7 @@ class WhenceEntry(EpfModel):
     license_summary: str | None = None
     redistributable_class: WhenceRedistributableClass = WhenceRedistributableClass.UNKNOWN
     soc_scopes: list[str] = Field(default_factory=list)
+    file_soc_scopes: dict[str, list[str]] = Field(default_factory=dict)
     no_source_visible: bool = False
     commit_sha: str
     line_start: int = Field(ge=1)

@@ -1699,6 +1699,8 @@ def search_parts(
     now = clock()
     now_utc = now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
 
+    needs_curves = any(c.attr_key in _CONSTRAINT_CURVE_SPECS for c in parsed_constraints)
+
     evaluated: list[EvaluatedCandidate] = []
     for cand in collected:
         part, offers, claims = cand.part, cand.offers, cand.claims
@@ -1709,14 +1711,16 @@ def search_parts(
             continue
         if offers and any(o.check_stale(now_utc) for o in offers):
             stale = True
-        from epf.silicon_truth.curves import list_curves
+        part_curves: list[BehavioralCurve] = []
+        if needs_curves:
+            from epf.silicon_truth.curves import list_curves
 
-        part_curves = list_curves(
-            global_db,
-            part.base_electrical_key,
-            project_db=project_db,
-            package_code=part.package_code,
-        )
+            part_curves = list_curves(
+                global_db,
+                part.base_electrical_key,
+                project_db=project_db,
+                package_code=part.package_code,
+            )
         ev = evaluate_part(
             part,
             claims,

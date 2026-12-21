@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import logging
+import os
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from epf.silicon_truth.pdf_indexer import ExtractedTable
+
+_logger = logging.getLogger(__name__)
 
 DOCLING_INSTALL_HINT = "uv sync --extra docling"
 
@@ -136,12 +140,45 @@ def _extract_grid_from_docling_table(table: Any, doc: Any) -> list[list[str]]:
     return []
 
 
+def _infer_doc_page_count(doc: Any) -> int | None:
+    """Best-effort extraction of total page count from a Docling document object."""
+    num_pages_attr = getattr(doc, "num_pages", None)
+    if callable(num_pages_attr):
+        try:
+            val = num_pages_attr()
+            if isinstance(val, int) and val >= 1:
+                return val
+        except Exception:
+            pass
+    elif isinstance(num_pages_attr, int) and num_pages_attr >= 1:
+        return num_pages_attr
+    doc_pages = getattr(doc, "pages", None)
+    if isinstance(doc_pages, (dict, list, tuple)) and len(doc_pages) >= 1:
+        return len(doc_pages)
+    return None
+
+
 def extract_tables_with_docling_pages(
     pdf_bytes: bytes,
     doc_sha256: str,
     page_nums: list[int],
+    *,
+    total_pages: int | None = None,
+    warnings_out: list[str] | None = None,
 ) -> dict[int, list[ExtractedTable]]:
     """Extract tables across ``page_nums`` with a single lazy-imported Docling conversion.
+
+    Provenance-less table rule:
+        When a Docling table lacks ``prov`` page numbers, it is assigned to page 1 ONLY when
+        the document is known to have a single page (``total_pages == 1``) or when total page
+        count is unknown and the caller requested solely the page-1 fallback slot
+        (``unique_pages == [1]``). For multi-page documents or multi-page/non-page-1 requests,
+        unattributed tables are skipped cleanly with a logged warning rather than duplicated
+        across every requested page.
+
+    Security:
+        Writes ``pdf_bytes`` into a private ``0700`` temporary directory (file mode ``0600``)
+        and removes it automatically on exit.
 
     Raises:
         DoclingNotAvailableError: If ``docling`` is not installed in the active environment.
@@ -152,6 +189,8 @@ def extract_tables_with_docling_pages(
     for page_num in unique_pages:
         if page_num < 1:
             raise ValueError(f"page_num must be >= 1, got {page_num}")
+    if total_pages is not None and total_pages < 1:
+        raise ValueError(f"total_pages must be >= 1, got {total_pages}")
 
     try:
         converter_mod = importlib.import_module("docling.document_converter")
@@ -170,19 +209,38 @@ def extract_tables_with_docling_pages(
     target_set = set(unique_pages)
     extracted: dict[int, list[ExtractedTable]] = {p: [] for p in unique_pages}
 
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-        tmp.write(pdf_bytes)
-        tmp_path = Path(tmp.name)
+    with tempfile.TemporaryDirectory(prefix="epf-docling-") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        tmp_path = Path(tmpdir) / "datasheet.pdf"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(pdf_bytes)
 
-    try:
         converter = converter_cls()
         conv_result = converter.convert(str(tmp_path))
         doc = getattr(conv_result, "document", conv_result)
         raw_tables = getattr(doc, "tables", None) or []
+        eff_total_pages = total_pages if total_pages is not None else _infer_doc_page_count(doc)
 
-        for raw_tbl in raw_tables:
+        for tbl_idx, raw_tbl in enumerate(raw_tables):
             pages = _table_page_numbers(raw_tbl)
-            matched_pages = sorted(pages & target_set) if pages else unique_pages
+            if pages:
+                matched_pages = sorted(pages & target_set)
+            elif (eff_total_pages == 1 and 1 in target_set) or (
+                eff_total_pages is None and unique_pages == [1]
+            ):
+                matched_pages = [1]
+            else:
+                warn_msg = (
+                    f"Skipping Docling table #{tbl_idx} without provenance page metadata "
+                    f"(requested pages={unique_pages}, total_pages={eff_total_pages}); "
+                    "avoiding multi-page duplication."
+                )
+                _logger.warning(warn_msg)
+                if warnings_out is not None:
+                    warnings_out.append(warn_msg)
+                continue
+
             if not matched_pages:
                 continue
             grid = _extract_grid_from_docling_table(raw_tbl, doc)
@@ -205,14 +263,15 @@ def extract_tables_with_docling_pages(
                     )
                 )
         return extracted
-    finally:
-        tmp_path.unlink(missing_ok=True)
 
 
 def extract_tables_with_docling(
     pdf_bytes: bytes,
     doc_sha256: str,
     page_num: int,
+    *,
+    total_pages: int | None = None,
+    warnings_out: list[str] | None = None,
 ) -> list[ExtractedTable]:
     """Extract tables for ``page_num`` using optional lazy-imported Docling.
 
@@ -221,4 +280,10 @@ def extract_tables_with_docling(
     """
     if page_num < 1:
         raise ValueError(f"page_num must be >= 1, got {page_num}")
-    return extract_tables_with_docling_pages(pdf_bytes, doc_sha256, [page_num])[page_num]
+    return extract_tables_with_docling_pages(
+        pdf_bytes,
+        doc_sha256,
+        [page_num],
+        total_pages=total_pages,
+        warnings_out=warnings_out,
+    )[page_num]

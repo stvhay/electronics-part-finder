@@ -388,3 +388,160 @@ def test_fu014_part_compare_reuses_lazy_providers_until_end(
     assert res.exit_code == int(ExitCode.OK), res.output
     assert factory_calls == 1
     assert events == ["get:UNSEEN1:closed=False", "get:UNSEEN2:closed=False", "close"]
+
+
+def test_fu021_candidate_summary_curve_fields_and_compare_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from epf.core.models import ConstraintVerdict
+    from epf.silicon_truth.curves import BehavioralCurve, CurvePoint, CurveType, upsert_curve
+    from epf.sourcing.query import ConstraintCheckResult, EvaluatedCandidate
+    from epf.sourcing.service import candidate_to_summary, run_part_compare_service
+
+    # 1. candidate_to_summary omits curve keys on non-curve constraints and includes them when set
+    part_dummy = CanonicalPart(
+        manufacturer_norm="tdk",
+        manufacturer_display="TDK",
+        mpn_norm="DEMO1",
+        mpn_display="DEMO1",
+        base_electrical_key="tdk:DEMO1",
+        category="capacitors",
+        package_code="0402",
+    )
+    ev = EvaluatedCandidate(
+        part=part_dummy,
+        verdict=ConstraintVerdict.PASS,
+        constraint_results=[
+            ConstraintCheckResult(
+                expression="max_height_m <= 0.65mm",
+                attr_key="max_height_m",
+                verdict=ConstraintVerdict.PASS,
+                actual_value=0.00055,
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+            ),
+            ConstraintCheckResult(
+                expression="capacitance_eff_f@vdc_v=3.8 >= 4.7uF",
+                attr_key="capacitance_eff_f",
+                verdict=ConstraintVerdict.PASS,
+                actual_value=5.42e-6,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                curve_id="curve-123",
+                extrapolated=False,
+            ),
+            ConstraintCheckResult(
+                expression="capacitance_eff_f@vdc_v=9.0 >= 4.7uF",
+                attr_key="capacitance_eff_f",
+                verdict=ConstraintVerdict.UNKNOWN_SPEC,
+                actual_value=None,
+                source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+                extrapolated=True,
+                uncertainty_low=2.1e-6,
+                uncertainty_high=3.9e-6,
+            ),
+        ],
+    )
+    summary = candidate_to_summary(ev)
+    c_plain, c_curve, c_est = summary["constraints"]
+    for key in ("curve_id", "extrapolated", "uncertainty_low", "uncertainty_high"):
+        assert key not in c_plain
+    assert c_curve["curve_id"] == "curve-123"
+    assert c_curve["extrapolated"] is False
+    assert "uncertainty_low" not in c_curve
+    assert "uncertainty_high" not in c_curve
+    assert c_est["extrapolated"] is True
+    assert c_est["uncertainty_low"] == pytest.approx(2.1e-6)
+    assert c_est["uncertainty_high"] == pytest.approx(3.9e-6)
+
+    # 2. run_part_compare_service passes curves (with project overlay) into evaluate_part
+    home = tmp_path / "epf_home"
+    proj = tmp_path / "proj"
+    proj_epf = proj / ".epf"
+    cfg = tmp_path / "config.toml"
+    proj_epf.mkdir(parents=True)
+    monkeypatch.setenv("EPF_HOME", str(home))
+    monkeypatch.setenv("EPF_CONFIG", str(cfg))
+
+    with Database(home / "kb.sqlite") as gdb:
+        gdb.migrate()
+        p_pass = gdb.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="tdk",
+                manufacturer_display="TDK",
+                mpn_norm="MLCC_PASS",
+                mpn_display="MLCC_PASS",
+                base_electrical_key="tdk:MLCC_PASS",
+                category="capacitors",
+                package_code="0402",
+            )
+        )
+        p_fail = gdb.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="murata",
+                manufacturer_display="Murata",
+                mpn_norm="MLCC_FAIL",
+                mpn_display="MLCC_FAIL",
+                base_electrical_key="murata:MLCC_FAIL",
+                category="capacitors",
+                package_code="0402",
+            )
+        )
+        c_pass = upsert_curve(
+            gdb,
+            BehavioralCurve(
+                base_electrical_key=p_pass.base_electrical_key,
+                package_code="0402",
+                curve_type=CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=5.0, y=6e-6)],
+            ),
+        )
+        # Global curve fails (3.0uF @ 3.8V), overridden by project curve below (5.2uF @ 3.8V)
+        upsert_curve(
+            gdb,
+            BehavioralCurve(
+                base_electrical_key=p_fail.base_electrical_key,
+                package_code="0402",
+                curve_type=CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=3.8, y=3.0e-6)],
+            ),
+        )
+
+    with Database(proj_epf / "local.sqlite") as pdb:
+        pdb.migrate()
+        c_proj = upsert_curve(
+            pdb,
+            BehavioralCurve(
+                base_electrical_key="murata:MLCC_FAIL",
+                package_code="0402",
+                curve_type=CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+                points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=3.8, y=5.2e-6)],
+            ),
+        )
+
+    svc = run_part_compare_service(
+        ["MLCC_PASS", "MLCC_FAIL"],
+        where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF"],
+        source="local",
+        project_root=proj,
+    )
+    assert svc.ok is True
+    by_mpn = {p["mpn"]: p for p in svc.data["parts"]}
+    assert by_mpn["MLCC_PASS"]["verdict"] == "PASS"
+    assert by_mpn["MLCC_PASS"]["constraints"][0]["curve_id"] == c_pass.curve_id
+    # Project overlay curve shadows the failing global curve
+    assert by_mpn["MLCC_FAIL"]["verdict"] == "PASS"
+    assert by_mpn["MLCC_FAIL"]["constraints"][0]["curve_id"] == c_proj.curve_id

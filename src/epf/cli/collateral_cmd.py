@@ -22,6 +22,7 @@ from epf.silicon_truth.collateral import (
     CollateralType,
     DesignCollateral,
     add_collateral,
+    delete_collateral,
     get_collateral,
     list_collateral,
     resolve_collateral_base_key,
@@ -366,7 +367,7 @@ def collateral_list(
             scope=parsed_scope,
             project_db=project_db,
         )
-    except ValueError as exc:
+    except (BlobError, ValueError) as exc:
         _fail(
             str(exc),
             started=started,
@@ -450,6 +451,14 @@ def collateral_get(
             scope=parsed_scope,
             project_db=project_db,
         )
+    except (BlobError, ValueError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=cmd_title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
     except sqlite3.DatabaseError as exc:
         _fail(
             f"Database error: {exc}",
@@ -486,6 +495,102 @@ def collateral_get(
             ("type", found.collateral_type.value),
             ("severity", found.severity.value),
             ("title", found.title),
+        ],
+    )
+
+
+@collateral_app.command("delete")
+def collateral_delete(
+    collateral_id: Annotated[str, typer.Argument(help="Collateral record ID to delete.")],
+    scope: Annotated[
+        str | None,
+        typer.Option("--scope", help="Restrict deletion to global or project scope."),
+    ] = None,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Hardware project root for .epf/ overlay."),
+    ] = None,
+    json_flag: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON envelope."),
+    ] = False,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: json or table."),
+    ] = None,
+) -> None:
+    """Delete a single Layer-D design collateral record by ID with strict scope matching."""
+    started = time.perf_counter()
+    cmd_title = "epf collateral delete"
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=cmd_title)
+
+    try:
+        parsed_scope = _parse_scope(scope) if scope is not None else None
+        global_db_path, _ = resolve_global_store_paths()
+        proj_db_path, _ = resolve_project_store_paths(project_root)
+    except (ConfigError, ValueError) as exc:
+        code = ExitCode.CONFIG_ERROR if isinstance(exc, ConfigError) else ExitCode.USAGE_ERROR
+        _fail(str(exc), started=started, json_out=json_out, title=cmd_title, exit_code=code)
+
+    global_db: Database | None = None
+    project_db: Database | None = None
+    try:
+        if parsed_scope != Scope.PROJECT and global_db_path.is_file():
+            global_db = Database(global_db_path)
+        if parsed_scope != Scope.GLOBAL and proj_db_path.is_file():
+            project_db = Database(proj_db_path)
+        deleted = delete_collateral(
+            global_db,
+            collateral_id,
+            scope=parsed_scope,
+            project_db=project_db,
+        )
+    except (BlobError, ValueError) as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=cmd_title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    except sqlite3.DatabaseError as exc:
+        _fail(
+            f"Database error: {exc}",
+            started=started,
+            json_out=json_out,
+            title=cmd_title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+    finally:
+        if global_db is not None:
+            global_db.close()
+        if project_db is not None:
+            project_db.close()
+
+    if not deleted:
+        _fail(
+            f"Collateral record {collateral_id!r} not found.",
+            started=started,
+            json_out=json_out,
+            title=cmd_title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    cid = collateral_id.strip()
+    emit_envelope(
+        {
+            "collateral_id": cid,
+            "deleted": True,
+            "scope": parsed_scope.value if parsed_scope is not None else None,
+        },
+        ok=True,
+        meta=EnvelopeMeta(timing_ms=elapsed_ms),
+        json_output=json_out,
+        title=cmd_title,
+        rows=[
+            ("collateral_id", cid),
+            ("deleted", "true"),
         ],
     )
 
@@ -571,7 +676,7 @@ def pack_export(
             title=cmd_title,
             exit_code=ExitCode.GATE_FAIL,
         )
-    except SpecPackError as exc:
+    except (SpecPackError, BlobError) as exc:
         _fail(
             str(exc),
             started=started,
@@ -628,7 +733,13 @@ def pack_verify(
 
     try:
         report = verify_spec_pack(pack_path)
-    except (ToSViolationError, NdaPackExportError, PackIntegrityError, SpecPackError) as exc:
+    except (
+        ToSViolationError,
+        NdaPackExportError,
+        PackIntegrityError,
+        SpecPackError,
+        BlobError,
+    ) as exc:
         _fail(
             str(exc),
             started=started,
@@ -715,16 +826,15 @@ def pack_import(
                     global_blobs=glob_blobs,
                 )
         elif dry_run:
-            with Database(Path(":memory:")) as global_db:
-                report = import_spec_pack(
-                    pack_path,
-                    global_db,
-                    openness_db_path=eff_openness,
-                    dry_run=True,
-                    project_db=project_db_ro,
-                    project_blobs=proj_blobs,
-                    global_blobs=glob_blobs,
-                )
+            report = import_spec_pack(
+                pack_path,
+                None,
+                openness_db_path=eff_openness,
+                dry_run=True,
+                project_db=project_db_ro,
+                project_blobs=proj_blobs,
+                global_blobs=glob_blobs,
+            )
         else:
             with Database(global_db_path) as global_db:
                 global_db.migrate()
@@ -737,7 +847,13 @@ def pack_import(
                     project_blobs=proj_blobs,
                     global_blobs=glob_blobs,
                 )
-    except (ToSViolationError, NdaPackExportError, PackIntegrityError, SpecPackError) as exc:
+    except (
+        ToSViolationError,
+        NdaPackExportError,
+        PackIntegrityError,
+        SpecPackError,
+        BlobError,
+    ) as exc:
         _fail(
             str(exc),
             started=started,

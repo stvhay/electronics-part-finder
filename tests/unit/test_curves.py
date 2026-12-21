@@ -2050,3 +2050,604 @@ def test_r4_p1_5_option_a_cli_vendor_fixture_without_and_with_source_vendor(
     ver_data = json.loads(res_verified.output)["data"]
     assert ver_data["source_vendor"] == "tdk"
     assert ver_data["source_tier"] == "manufacturer_structured"
+
+
+# ---------------------------------------------------------------------------
+# FU-021 Tests: upsert_curve validation, legacy rows, alias preamble, CLI scope
+# ---------------------------------------------------------------------------
+
+
+def test_fu021_upsert_curve_validates_before_sql_and_legacy_rows_handled_gracefully(
+    tmp_path: Path,
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """upsert_curve rejects mutated non-canonical axes pre-SQL; legacy rows don't crash list."""
+    valid = BehavioralCurve(
+        base_electrical_key="murata:FU021_CAP",
+        package_code="0402",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        x_key="vdc_v",
+        x_unit="V",
+        y_key="capacitance_eff_f",
+        y_unit="F",
+        points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=4.0, y=3.5e-6)],
+    )
+
+    # 1. Mutated model_copy rejected before inserting into SQLite.
+    mutated_new = valid.model_copy(update={"y_unit": "uF"})
+    with pytest.raises((CurveError, ValidationError), match="canonical y_unit"):
+        upsert_curve(tmp_db, mutated_new)
+    assert list_curves(tmp_db, "murata:FU021_CAP") == []
+    curve_count = int(
+        tmp_db.connection.execute("SELECT COUNT(*) FROM behavioral_curves").fetchone()[0]
+    )
+    assert curve_count == 0
+
+    # 2. Persist valid curve, then attempt invalid update -> existing SQLite row stays intact.
+    persisted = upsert_curve(tmp_db, valid)
+    mutated_update = persisted.model_copy(update={"y_unit": "uF"})
+    with pytest.raises((CurveError, ValidationError), match="canonical y_unit"):
+        upsert_curve(tmp_db, mutated_update)
+    reloaded = get_curve(tmp_db, persisted.curve_id)
+    assert reloaded is not None
+    assert reloaded.y_unit == "F"
+
+    # 3. Insert a legacy invalid row directly into SQLite (bypassing upsert_curve).
+    tmp_db.connection.execute(
+        """
+        INSERT INTO behavioral_curves (
+            curve_id, scope, base_electrical_key, package_code, curve_type,
+            x_key, x_unit, y_key, y_unit, conditions_json, points_json,
+            source_tier, source_vendor, source_blob_sha256, metadata_json,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "legacy-bad-curve-1",
+            Scope.GLOBAL.value,
+            "murata:FU021_CAP",
+            "0402",
+            CurveType.DC_BIAS_CAP_VS_V.value,
+            "vdc_v",
+            "V",
+            "capacitance_eff_f",
+            "uF",  # Legacy invalid non-SI y_unit
+            "{}",
+            json.dumps([{"x": 0.0, "y": 10.0}, {"x": 4.0, "y": 3.5}]),
+            SourceTier.MANUFACTURER_STRUCTURED.value,
+            "murata",
+            None,
+            "{}",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00+00:00",
+        ),
+    )
+    tmp_db.connection.commit()
+
+    # list_curves skips legacy invalid row and returns unrelated valid curve cleanly.
+    listed = list_curves(tmp_db, "murata:FU021_CAP")
+    assert [c.curve_id for c in listed] == [persisted.curve_id]
+
+    # get_curve on legacy invalid ID raises a clear typed CurveError.
+    with pytest.raises(CurveError, match="legacy-bad-curve-1"):
+        get_curve(tmp_db, "legacy-bad-curve-1")
+
+    # CLI `epf curve get` surfaces CurveError cleanly as Usage Error (exit code 2).
+    epf_home = tmp_path / "cli_legacy_home"
+    epf_home.mkdir()
+    with _make_db(epf_home, "kb.sqlite") as cli_db:
+        cli_db.connection.execute(
+            """
+            INSERT INTO behavioral_curves (
+                curve_id, scope, base_electrical_key, package_code, curve_type,
+                x_key, x_unit, y_key, y_unit, conditions_json, points_json,
+                source_tier, source_vendor, source_blob_sha256, metadata_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "legacy-bad-cli",
+                Scope.GLOBAL.value,
+                "murata:FU021_CAP",
+                "0402",
+                CurveType.DC_BIAS_CAP_VS_V.value,
+                "vdc_v",
+                "V",
+                "capacitance_eff_f",
+                "uF",
+                "{}",
+                json.dumps([{"x": 0.0, "y": 10.0}, {"x": 4.0, "y": 3.5}]),
+                SourceTier.MANUFACTURER_STRUCTURED.value,
+                "murata",
+                None,
+                "{}",
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        cli_db.connection.commit()
+
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "cfg.toml"))
+    runner = CliRunner()
+    res = runner.invoke(_make_cli_app(), ["curve", "get", "legacy-bad-cli", "--json"])
+    assert res.exit_code == 2
+    assert json.loads(res.output)["ok"] is False
+
+
+def test_fu021_preamble_repeated_mpn_alias_equivalence_passes_and_conflicts_reject(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+) -> None:
+    """Repeated preamble MPNs resolving to same canonical target via mpn_aliases pass."""
+    tmp_db.connection.execute(
+        """
+        INSERT INTO mpn_aliases (
+            alias_id, alias_manufacturer_norm, alias_mpn_norm,
+            canonical_base_electrical_key, reason, confidence, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "alias-fu021",
+            "tdk",
+            "C1005X5R1A106M050BC",
+            "tdk:C1005X5R1A106M_ALIAS",
+            "vendor-alias",
+            1.0,
+            "2026-01-01T00:00:00+00:00",
+        ),
+    )
+    tmp_db.connection.commit()
+
+    # Forward order: Part Name (alias) + MPN (canonical target)
+    csv_fwd = tmp_path / "alias_fwd.csv"
+    csv_fwd.write_text(
+        (
+            "TDK Corporation CCV Synthetic Export\n"
+            "Part Name,C1005X5R1A106M050BC\n"
+            "MPN,C1005X5R1A106M_ALIAS\n"
+            "DC Bias,Capacitance\n"
+            "V,uF\n"
+            "0.0,10.0\n"
+            "3.8,5.42\n"
+        ),
+        encoding="utf-8",
+    )
+    c_fwd = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "tdk:C1005X5R1A106M_ALIAS",
+        csv_fwd,
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        source_vendor="tdk",
+    )
+    assert evaluate_curve(c_fwd, 3.8).value == pytest.approx(5.42e-6)
+
+    # Reverse order: MPN (canonical target) + Part Name (alias)
+    csv_rev = tmp_path / "alias_rev.csv"
+    csv_rev.write_text(
+        (
+            "TDK Corporation CCV Synthetic Export\n"
+            "MPN,C1005X5R1A106M_ALIAS\n"
+            "Part Name,C1005X5R1A106M050BC\n"
+            "DC Bias,Capacitance\n"
+            "V,uF\n"
+            "0.0,10.0\n"
+            "3.8,5.42\n"
+        ),
+        encoding="utf-8",
+    )
+    c_rev = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "tdk:C1005X5R1A106M_ALIAS",
+        csv_rev,
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        source_vendor="tdk",
+    )
+    assert evaluate_curve(c_rev, 3.8).value == pytest.approx(5.42e-6)
+
+    # Genuinely conflicting MPNs still reject with zero writes
+    blobs_before = int(tmp_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+    csv_bad = tmp_path / "alias_conflict.csv"
+    csv_bad.write_text(
+        (
+            "TDK Corporation CCV Synthetic Export\n"
+            "Part Name,C1005X5R1A106M050BC\n"
+            "MPN,C1005X5R1A106M_UNRELATED\n"
+            "DC Bias,Capacitance\n"
+            "V,uF\n"
+            "0.0,10.0\n"
+            "3.8,5.42\n"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(CurveError, match="Conflicting CSV preamble part declarations"):
+        import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            "tdk:C1005X5R1A106M_ALIAS",
+            csv_bad,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            source_vendor="tdk",
+        )
+    assert (
+        int(tmp_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == blobs_before
+    )
+
+
+def test_fu021_cli_scope_project_resolves_global_mpn_without_leaking_global_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--scope project resolves globally known MPNs while returning ONLY project artifacts."""
+    epf_home = tmp_path / "epf_home"
+    proj_root = tmp_path / "proj"
+    proj_root.mkdir()
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "config.toml"))
+
+    global_blobs = BlobStore(epf_home / "blobs")
+    with _make_db(epf_home, "kb.sqlite") as gdb:
+        # Seed two globally known public parts (neither exists in project local.sqlite).
+        gdb.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="murata",
+                manufacturer_display="Murata",
+                mpn_norm="GRM155R60J106ME15D",
+                mpn_display="GRM155R60J106ME15D",
+                base_electrical_key="murata:GRM155R60J106ME15",
+                category="capacitors",
+                package_code="0402",
+                scope=Scope.GLOBAL,
+                lifecycle_status=LifecycleStatus.ACTIVE,
+            )
+        )
+        gdb.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="tdk",
+                manufacturer_display="TDK",
+                mpn_norm="C1005X5R1A106M050BC",
+                mpn_display="C1005X5R1A106M050BC",
+                base_electrical_key="tdk:C1005X5R1A106M050BC",
+                category="capacitors",
+                package_code="0402",
+                scope=Scope.GLOBAL,
+                lifecycle_status=LifecycleStatus.ACTIVE,
+            )
+        )
+        # Global curve (3.41 uF @ 3.8 V) & global SPICE model for Murata part
+        import_curve_csv(
+            gdb,
+            global_blobs,
+            "murata:GRM155R60J106ME15",
+            FIXTURES_DIR / "murata_grm155r60j106me15_dc_bias.csv",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            package_code="0402",
+            source_vendor="murata",
+            scope=Scope.GLOBAL,
+        )
+        link_simulation_model(
+            gdb,
+            global_blobs,
+            "murata:GRM155R60J106ME15",
+            SimulationModelType.SPICE,
+            FIXTURES_DIR / "sample_mlcc.lib",
+            package_code="0402",
+            scope=Scope.GLOBAL,
+        )
+        # Global-only curve & model for TDK part (NO project artifacts)
+        import_curve_csv(
+            gdb,
+            global_blobs,
+            "tdk:C1005X5R1A106M050BC",
+            FIXTURES_DIR / "tdk_c1005x5r1a106m_dc_bias.csv",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            package_code="0402",
+            source_vendor="tdk",
+            scope=Scope.GLOBAL,
+        )
+        link_simulation_model(
+            gdb,
+            global_blobs,
+            "tdk:C1005X5R1A106M050BC",
+            SimulationModelType.SPICE,
+            FIXTURES_DIR / "sample_mlcc.lib",
+            package_code="0402",
+            scope=Scope.GLOBAL,
+        )
+
+    app = _make_cli_app()
+    runner = CliRunner()
+
+    # Import a project-scoped curve (distinct 6.20 uF @ 3.8 V) & S2P model using global MPN
+    proj_csv = tmp_path / "proj_bench.csv"
+    proj_csv.write_text("DC Bias [V],Capacitance [uF]\n0.0,10.0\n3.8,6.20\n5.0,5.0\n")
+    r_imp = runner.invoke(
+        app,
+        [
+            "curve",
+            "import",
+            "GRM155R60J106ME15D",
+            "--file",
+            str(proj_csv),
+            "--type",
+            "dc_bias_cap_vs_v",
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert r_imp.exit_code == 0, r_imp.output
+    proj_curve_id = json.loads(r_imp.output)["data"]["curve_id"]
+
+    r_mod = runner.invoke(
+        app,
+        [
+            "model",
+            "link",
+            "GRM155R60J106ME15D",
+            "--type",
+            "s2p",
+            "--file",
+            str(FIXTURES_DIR / "sample_mlcc.s2p"),
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert r_mod.exit_code == 0, r_mod.output
+    proj_model_id = json.loads(r_mod.output)["data"]["model_id"]
+
+    # 1. curve list --scope project finds the project curve (NOT the global curve)
+    r_clist = runner.invoke(
+        app,
+        [
+            "curve",
+            "list",
+            "GRM155R60J106ME15D",
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert r_clist.exit_code == 0, r_clist.output
+    clist_data = json.loads(r_clist.output)["data"]
+    assert clist_data["base_electrical_key"] == "murata:GRM155R60J106ME15"
+    assert clist_data["count"] == 1
+    assert clist_data["curves"][0]["curve_id"] == proj_curve_id
+    assert clist_data["curves"][0]["scope"] == "project"
+
+    # 2. model list --scope project finds ONLY the project S2P model (NOT the global SPICE)
+    r_mlist = runner.invoke(
+        app,
+        [
+            "model",
+            "list",
+            "GRM155R60J106ME15D",
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert r_mlist.exit_code == 0, r_mlist.output
+    mlist_data = json.loads(r_mlist.output)["data"]
+    assert mlist_data["base_electrical_key"] == "murata:GRM155R60J106ME15"
+    assert mlist_data["count"] == 1
+    assert mlist_data["models"][0]["model_id"] == proj_model_id
+    assert mlist_data["models"][0]["scope"] == "project"
+
+    # 3. curve eval --scope project evaluates the project curve (6.20 uF, not global 3.41 uF)
+    r_ceval = runner.invoke(
+        app,
+        [
+            "curve",
+            "eval",
+            "GRM155R60J106ME15D",
+            "--type",
+            "dc_bias_cap_vs_v",
+            "--at",
+            "3.8V",
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert r_ceval.exit_code == 0, r_ceval.output
+    ceval_data = json.loads(r_ceval.output)["data"]
+    assert ceval_data["scope"] == "project"
+    assert ceval_data["curve_id"] == proj_curve_id
+    assert ceval_data["value"] == pytest.approx(6.20e-6)
+
+    # 4. Global-only TDK part has ZERO project artifacts -> --scope project never leaks global
+    r_tdk_c = runner.invoke(
+        app,
+        [
+            "curve",
+            "list",
+            "C1005X5R1A106M050BC",
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert r_tdk_c.exit_code == 0, r_tdk_c.output
+    assert json.loads(r_tdk_c.output)["data"]["count"] == 0
+
+    r_tdk_m = runner.invoke(
+        app,
+        [
+            "model",
+            "list",
+            "C1005X5R1A106M050BC",
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert r_tdk_m.exit_code == 0, r_tdk_m.output
+    assert json.loads(r_tdk_m.output)["data"]["count"] == 0
+
+    r_tdk_eval = runner.invoke(
+        app,
+        [
+            "curve",
+            "eval",
+            "C1005X5R1A106M050BC",
+            "--type",
+            "dc_bias_cap_vs_v",
+            "--at",
+            "3.8V",
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert r_tdk_eval.exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+# Verify-BL-A R1 Closure Tests: P1-3 (Malformed Legacy Digest BlobError Guard)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_3_malformed_legacy_source_blob_sha256_isolated_in_model_store_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P1-3: source_blob_sha256='bad' wraps into ValidationError/CurveError and skips cleanly."""
+    import logging
+    import sqlite3
+
+    from pydantic import ValidationError
+
+    # 1. BehavioralCurve validator converts BlobError to ValueError -> Pydantic ValidationError
+    with pytest.raises(ValidationError, match="Invalid SHA-256"):
+        BehavioralCurve(
+            base_electrical_key="murata:BAD_SHA_TEST",
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            x_key="vdc_v",
+            x_unit="V",
+            y_key="capacitance_eff_f",
+            y_unit="F",
+            points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=5.0, y=5e-6)],
+            source_blob_sha256="bad",
+        )
+
+    epf_home = tmp_path / "epf_home"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no_cfg.toml"))
+
+    db_path = epf_home / "kb.sqlite"
+    with Database(db_path) as db:
+        db.migrate()
+        valid = upsert_curve(
+            db,
+            BehavioralCurve(
+                base_electrical_key="murata:BAD_SHA_TEST",
+                package_code="0402",
+                curve_type=CurveType.DC_BIAS_CAP_VS_V,
+                x_key="vdc_v",
+                x_unit="V",
+                y_key="capacitance_eff_f",
+                y_unit="F",
+                points=[CurvePoint(x=0.0, y=10e-6), CurvePoint(x=5.0, y=5e-6)],
+            ),
+        )
+        # Insert a legacy malformed row with source_blob_sha256='bad'
+        bad_id = "curve-legacy-bad-sha"
+        db.connection.execute(
+            """
+            INSERT INTO behavioral_curves (
+                curve_id, scope, base_electrical_key, package_code, curve_type,
+                x_key, x_unit, y_key, y_unit, conditions_json, points_json,
+                source_tier, source_vendor, source_blob_sha256, metadata_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                bad_id,
+                "global",
+                "murata:BAD_SHA_TEST",
+                "0402",
+                "dc_bias_cap_vs_v",
+                "vdc_v",
+                "V",
+                "capacitance_eff_f",
+                "F",
+                "{}",
+                '[{"x": 0.0, "y": 1e-5}, {"x": 5.0, "y": 4e-6}]',
+                "manufacturer_structured",
+                "murata",
+                "bad",
+                "{}",
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        db.connection.commit()
+
+        # 2. list_curves skips malformed row with warning & preserves valid sibling
+        with caplog.at_level(logging.WARNING, logger="epf.silicon_truth.curves"):
+            listed = list_curves(db, "murata:BAD_SHA_TEST")
+        assert [c.curve_id for c in listed] == [valid.curve_id]
+        assert any(bad_id in rec.message for rec in caplog.records)
+
+        # 3. get_curve raises typed CurveError (NOT raw BlobError)
+        with pytest.raises(CurveError, match="invalid"):
+            get_curve(db, bad_id)
+
+        # 4. Genuine sqlite3.Error still propagates (never swallowed)
+        db.close()
+        with pytest.raises(sqlite3.Error):
+            list_curves(db, "murata:BAD_SHA_TEST")
+
+    # 5. CLI `epf curve get` returns JSON envelope with ExitCode.USAGE_ERROR (exit 2)
+    #    and `epf curve eval` evaluates valid sibling cleanly despite bad legacy row.
+    app = _make_cli_app()
+    runner = CliRunner()
+    res_get = runner.invoke(app, ["curve", "get", bad_id, "--json"])
+    assert res_get.exit_code == 2, res_get.output
+    get_payload = json.loads(res_get.output)
+    assert get_payload["ok"] is False
+    assert bad_id in get_payload["data"]["error"]
+
+    res_eval = runner.invoke(
+        app,
+        [
+            "curve",
+            "eval",
+            "murata:BAD_SHA_TEST",
+            "--type",
+            "dc_bias_cap_vs_v",
+            "--package",
+            "0402",
+            "--at",
+            "2.5V",
+            "--json",
+        ],
+    )
+    assert res_eval.exit_code == 0, res_eval.output
+    eval_payload = json.loads(res_eval.output)
+    assert eval_payload["ok"] is True
+    assert eval_payload["data"]["curve_id"] == valid.curve_id
+    assert eval_payload["data"]["value"] == pytest.approx(7.5e-6)

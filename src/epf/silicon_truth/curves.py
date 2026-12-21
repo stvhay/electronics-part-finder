@@ -6,6 +6,7 @@ import bisect
 import csv
 import hashlib
 import io
+import logging
 import math
 import re
 import sqlite3
@@ -18,9 +19,9 @@ from pathlib import Path
 from typing import Any
 
 import orjson
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 
-from epf.core.blobs import BlobStore, validate_sha256
+from epf.core.blobs import BlobError, BlobStore, validate_sha256
 from epf.core.db import Database
 from epf.core.models import (
     EpfModel,
@@ -44,6 +45,9 @@ from epf.core.units import (
 
 class CurveError(ValueError):
     """Raised on behavioral curve validation, CSV import, model link, or NDA isolation errors."""
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class CurveType(StrEnum):
@@ -314,7 +318,10 @@ class BehavioralCurve(EpfModel):
     def _validate_blob_sha(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
-        return validate_sha256(value)
+        try:
+            return validate_sha256(value)
+        except BlobError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="after")
     def _normalize_and_validate(self) -> BehavioralCurve:
@@ -377,7 +384,10 @@ class SimulationModelLink(EpfModel):
     @field_validator("blob_sha256")
     @classmethod
     def _validate_sha(cls, value: str) -> str:
-        return validate_sha256(value)
+        try:
+            return validate_sha256(value)
+        except BlobError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="after")
     def _norm_conds(self) -> SimulationModelLink:
@@ -561,7 +571,15 @@ def _assert_no_nda_leak_for_global_write(
 
 def _row_to_curve(row: sqlite3.Row) -> BehavioralCurve:
     raw_pts = orjson.loads(row["points_json"])
+    if not isinstance(raw_pts, list):
+        raise ValueError("points_json must be a JSON array")
     points = [CurvePoint(x=float(item["x"]), y=float(item["y"])) for item in raw_pts]
+    raw_conds = orjson.loads(row["conditions_json"])
+    if not isinstance(raw_conds, dict):
+        raise ValueError("conditions_json must be a JSON object")
+    raw_meta = orjson.loads(row["metadata_json"])
+    if not isinstance(raw_meta, dict):
+        raise ValueError("metadata_json must be a JSON object")
     return BehavioralCurve(
         curve_id=str(row["curve_id"]),
         scope=Scope(row["scope"]),
@@ -572,18 +590,24 @@ def _row_to_curve(row: sqlite3.Row) -> BehavioralCurve:
         x_unit=str(row["x_unit"] or ""),
         y_key=str(row["y_key"]),
         y_unit=str(row["y_unit"] or ""),
-        conditions_json=dict(orjson.loads(row["conditions_json"])),
+        conditions_json=dict(raw_conds),
         points=points,
         source_tier=SourceTier(row["source_tier"]),
         source_vendor=row["source_vendor"],
         source_blob_sha256=row["source_blob_sha256"],
-        metadata_json=dict(orjson.loads(row["metadata_json"])),
+        metadata_json=dict(raw_meta),
         created_at=datetime.fromisoformat(str(row["created_at"])),
         updated_at=datetime.fromisoformat(str(row["updated_at"])),
     )
 
 
 def _row_to_sim_model(row: sqlite3.Row) -> SimulationModelLink:
+    raw_conds = orjson.loads(row["conditions_json"])
+    if not isinstance(raw_conds, dict):
+        raise ValueError("conditions_json must be a JSON object")
+    raw_meta = orjson.loads(row["metadata_json"])
+    if not isinstance(raw_meta, dict):
+        raise ValueError("metadata_json must be a JSON object")
     return SimulationModelLink(
         model_id=str(row["model_id"]),
         scope=Scope(row["scope"]),
@@ -594,8 +618,8 @@ def _row_to_sim_model(row: sqlite3.Row) -> SimulationModelLink:
         filename=row["filename"],
         source_url=row["source_url"],
         source_tier=SourceTier(row["source_tier"]),
-        conditions_json=dict(orjson.loads(row["conditions_json"])),
-        metadata_json=dict(orjson.loads(row["metadata_json"])),
+        conditions_json=dict(raw_conds),
+        metadata_json=dict(raw_meta),
         created_at=datetime.fromisoformat(str(row["created_at"])),
     )
 
@@ -609,6 +633,10 @@ def upsert_curve(
     global_blobs: BlobStore | None = None,
 ) -> BehavioralCurve:
     """Persist a ``BehavioralCurve`` in ``db`` with strict NDA isolation checks for global scope."""
+    # Re-validate full model & canonical axes before any NDA check or SQLite transaction
+    # so model_copy(update=...) / model_construct(...) cannot bypass invariants.
+    curve = BehavioralCurve.model_validate(curve.model_dump())
+
     if curve.scope == Scope.GLOBAL:
         _assert_no_nda_leak_for_global_write(
             base_electrical_key=curve.base_electrical_key,
@@ -704,7 +732,19 @@ def get_curve(
                 "SELECT * FROM behavioral_curves WHERE curve_id = ?",
                 (cid,),
             ).fetchone()
-        return _row_to_curve(row) if row is not None else None
+        if row is None:
+            return None
+        try:
+            return _row_to_curve(row)
+        except (
+            BlobError,
+            ValidationError,
+            ValueError,
+            KeyError,
+            TypeError,
+            orjson.JSONDecodeError,
+        ) as exc:
+            raise CurveError(f"Stored behavioral curve {cid!r} is invalid: {exc}") from exc
 
     if scope == Scope.PROJECT:
         proj_target = project_db if project_db is not None else db
@@ -752,7 +792,25 @@ def _query_curves_single_db(
                 params.append(pkg)
     sql = f"SELECT * FROM behavioral_curves WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC"
     rows = db.connection.execute(sql, params).fetchall()
-    return [_row_to_curve(r) for r in rows]
+    curves: list[BehavioralCurve] = []
+    for r in rows:
+        try:
+            curves.append(_row_to_curve(r))
+        except (
+            BlobError,
+            ValidationError,
+            ValueError,
+            KeyError,
+            TypeError,
+            orjson.JSONDecodeError,
+        ) as exc:
+            _LOGGER.warning(
+                "Skipping invalid legacy behavioral_curves row %r for %r: %s",
+                r["curve_id"],
+                base_electrical_key,
+                exc,
+            )
+    return curves
 
 
 def list_curves(
@@ -1860,16 +1918,43 @@ def _validate_csv_preamble_identity(
                     f"target {base_electrical_key!r} (expected {target_mfr!r})."
                 )
 
-    # 3. Reject conflicting part-number declarations within the same CSV (in any order).
+    # Helper: check whether a declared MPN resolves to the canonical target (directly, via
+    # packaging-suffix equivalence, or via a DB mpn_aliases entry for this target).
     eff_mfr = resolved_decl_mfr or target_mfr or "unknown"
+    target_derived = derive_base_electrical_key(target_mfr or eff_mfr, target_mpn).split(":", 1)[1]
+
+    def _matches_canonical_target(part_mpn: str) -> bool:
+        if part_mpn == target_mpn:
+            return True
+        if derive_base_electrical_key(eff_mfr, part_mpn).split(":", 1)[1] == target_derived:
+            return True
+        for a_mfr, a_mpn in norm_aliases:
+            if resolved_decl_mfr and a_mfr and resolved_decl_mfr != a_mfr:
+                continue
+            if part_mpn == a_mpn:
+                return True
+            alias_mfr = a_mfr or eff_mfr
+            if (
+                derive_base_electrical_key(alias_mfr, part_mpn).split(":", 1)[1]
+                == derive_base_electrical_key(alias_mfr, a_mpn).split(":", 1)[1]
+            ):
+                return True
+        return False
+
+    # 3. Reject conflicting part-number declarations within the same CSV (in any order).
+    #    Repeated declarations that both resolve to the same canonical target via DB mpn_aliases
+    #    or packaging-suffix equivalence are accepted.
     if len(norm_parts) >= 2:
         first_part_row, first_part_raw, first_part_mpn = norm_parts[0]
         first_derived = derive_base_electrical_key(eff_mfr, first_part_mpn).split(":", 1)[1]
+        first_matches_target = _matches_canonical_target(first_part_mpn)
         for row_num, part_raw, part_mpn in norm_parts[1:]:
             if part_mpn == first_part_mpn:
                 continue
             part_derived = derive_base_electrical_key(eff_mfr, part_mpn).split(":", 1)[1]
             if part_derived == first_derived:
+                continue
+            if first_matches_target and _matches_canonical_target(part_mpn):
                 continue
             raise CurveError(
                 f"Conflicting CSV preamble part declarations: "
@@ -1878,30 +1963,8 @@ def _validate_csv_preamble_identity(
 
     # 4. Validate EVERY declared part number against target canonical key, packaging variant,
     #    or known DB alias.
-    target_derived = derive_base_electrical_key(target_mfr or eff_mfr, target_mpn).split(":", 1)[1]
     for row_num, part_raw, part_mpn in norm_parts:
-        if part_mpn == target_mpn:
-            continue
-        csv_derived = derive_base_electrical_key(eff_mfr, part_mpn).split(":", 1)[1]
-        if csv_derived == target_derived:
-            continue
-
-        matched_alias = False
-        for a_mfr, a_mpn in norm_aliases:
-            if resolved_decl_mfr and a_mfr and resolved_decl_mfr != a_mfr:
-                continue
-            if part_mpn == a_mpn:
-                matched_alias = True
-                break
-            alias_mfr = a_mfr or eff_mfr
-            if (
-                derive_base_electrical_key(alias_mfr, part_mpn).split(":", 1)[1]
-                == derive_base_electrical_key(alias_mfr, a_mpn).split(":", 1)[1]
-            ):
-                matched_alias = True
-                break
-
-        if not matched_alias:
+        if not _matches_canonical_target(part_mpn):
             raise CurveError(
                 f"CSV preamble declares part {part_raw!r} (row {row_num}) which does not match "
                 f"target {base_electrical_key!r}."

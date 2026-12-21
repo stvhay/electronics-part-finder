@@ -271,6 +271,9 @@ class FarnellAdapter:
         """Return persistent Farnell rate-limit snapshot."""
         return self.budgeter.get_status(FARNELL_PROVIDER)
 
+    def _negative_cache_key(self, ident: str) -> str:
+        return f"part:{self.store_id.strip().lower()}:{ident.strip().upper()}"
+
     def _api_get(
         self,
         term: str,
@@ -602,7 +605,7 @@ class FarnellAdapter:
             return mpn_matches[0]
 
         self.budgeter.record_negative_cache(
-            FARNELL_PROVIDER, f"part:{ident.upper()}", "no_farnell_exact_match"
+            FARNELL_PROVIDER, self._negative_cache_key(ident), "no_farnell_exact_match"
         )
         raise PartNotFoundError(
             FARNELL_PROVIDER,
@@ -620,7 +623,9 @@ class FarnellAdapter:
         if not ident:
             raise PartNotFoundError(FARNELL_PROVIDER, mpn_or_sku, detail="Empty identifier.")
 
-        cached_miss = self.budgeter.is_negative_cached(FARNELL_PROVIDER, f"part:{ident.upper()}")
+        cached_miss = self.budgeter.is_negative_cached(
+            FARNELL_PROVIDER, self._negative_cache_key(ident)
+        )
         if cached_miss is not None:
             raise PartNotFoundError(
                 FARNELL_PROVIDER,
@@ -634,7 +639,7 @@ class FarnellAdapter:
         products, _total = self._extract_products(body)
         if not products:
             self.budgeter.record_negative_cache(
-                FARNELL_PROVIDER, f"part:{ident.upper()}", "no_farnell_match"
+                FARNELL_PROVIDER, self._negative_cache_key(ident), "no_farnell_match"
             )
             raise PartNotFoundError(FARNELL_PROVIDER, ident, detail="No matching part on Farnell.")
 

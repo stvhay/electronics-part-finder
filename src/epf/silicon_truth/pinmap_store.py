@@ -785,15 +785,19 @@ def verify_pinmap(
     if note is not None and note.strip():
         metadata["verification_note"] = note.strip()
 
+    promotable_tiers = (
+        SourceTier.DATASHEET_LLM_UNVERIFIED,
+        SourceTier.ANALYTICAL_ESTIMATE,
+    )
     promoted_primary = existing.primary_source_tier
     promoted_pins = existing.pins
     if status in (VerificationStatus.HUMAN_VERIFIED, VerificationStatus.CROSS_CHECKED):
-        if promoted_primary == SourceTier.DATASHEET_LLM_UNVERIFIED:
+        if promoted_primary in promotable_tiers:
             promoted_primary = SourceTier.DATASHEET_VERIFIED
         promoted_pins = [
             (
                 pin.model_copy(update={"source_tier": SourceTier.DATASHEET_VERIFIED})
-                if pin.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+                if pin.source_tier in promotable_tiers
                 else pin
             )
             for pin in existing.pins

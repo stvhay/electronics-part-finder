@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS whence_firmware (
     license_summary TEXT,
     redistributable_class TEXT NOT NULL,
     soc_scopes_json TEXT NOT NULL DEFAULT '[]',
+    file_soc_scopes_json TEXT NOT NULL DEFAULT '{}',
     no_source_visible INTEGER NOT NULL DEFAULT 0,
     spdx_ids_json TEXT NOT NULL DEFAULT '[]',
     commit_sha TEXT NOT NULL CHECK (
@@ -271,6 +272,15 @@ class OpennessStore:
         if self._read_only:
             raise sqlite3.OperationalError("OpennessStore is opened in read-only mode")
         self._conn.executescript(_SCHEMA_SQL)
+        cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(whence_firmware)").fetchall()
+        }
+        if "file_soc_scopes_json" not in cols:
+            self._conn.execute(
+                "ALTER TABLE whence_firmware "
+                "ADD COLUMN file_soc_scopes_json TEXT NOT NULL DEFAULT '{}'"
+            )
 
     def replace_repo_drivers(
         self,
@@ -337,6 +347,7 @@ class OpennessStore:
                 entry.license_summary,
                 entry.redistributable_class.value,
                 _dumps(entry.soc_scopes),
+                _dumps(entry.file_soc_scopes),
                 int(entry.no_source_visible),
                 _dumps(entry.spdx_ids),
                 entry.commit_sha,
@@ -352,9 +363,9 @@ class OpennessStore:
                     """
                     INSERT INTO whence_firmware (
                         driver_name, firmware_files_json, license_summary,
-                        redistributable_class, soc_scopes_json, no_source_visible,
-                        spdx_ids_json, commit_sha, line_start, line_end
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        redistributable_class, soc_scopes_json, file_soc_scopes_json,
+                        no_source_visible, spdx_ids_json, commit_sha, line_start, line_end
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     payload,
                 )
@@ -388,12 +399,21 @@ class OpennessStore:
 
     @staticmethod
     def _row_to_whence(row: sqlite3.Row) -> WhenceEntry:
+        row_keys = set(row.keys())
+        file_soc_scopes: dict[str, list[str]] = {}
+        if "file_soc_scopes_json" in row_keys and row["file_soc_scopes_json"]:
+            raw_map = orjson.loads(row["file_soc_scopes_json"])
+            if isinstance(raw_map, dict):
+                file_soc_scopes = {
+                    str(k): [str(s) for s in v] for k, v in raw_map.items() if isinstance(v, list)
+                }
         return WhenceEntry(
             driver_name=str(row["driver_name"]),
             firmware_files=[str(x) for x in orjson.loads(row["firmware_files_json"])],
             license_summary=row["license_summary"],
             redistributable_class=WhenceRedistributableClass(row["redistributable_class"]),
             soc_scopes=[str(x) for x in orjson.loads(row["soc_scopes_json"])],
+            file_soc_scopes=file_soc_scopes,
             no_source_visible=bool(row["no_source_visible"]),
             spdx_ids=[str(x) for x in orjson.loads(row["spdx_ids_json"])],
             commit_sha=str(row["commit_sha"]),
