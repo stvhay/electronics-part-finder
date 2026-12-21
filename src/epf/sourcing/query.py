@@ -29,6 +29,7 @@ from epf.core.models import (
 )
 from epf.core.units import (
     UnitParseError,
+    _expected_condition_dimension,
     normalize_conditions,
     normalize_mpn,
     parse_quantity,
@@ -48,8 +49,8 @@ from epf.sourcing.quota import (
 )
 
 # Hook signature allowing epf.openness.gate to plug in without circular imports:
-# (mpn_norm, manufacturer_norm, policy_name) -> (verdict_str, reasons)
-OpennessChecker = Callable[[str, str | None, str], tuple[str, list[str]]]
+# (part, policy_name) -> (verdict_str, reasons)
+OpennessChecker = Callable[[CanonicalPart, str], tuple[str, list[str]]]
 
 Operator = Literal["<=", ">=", "==", "!=", "<", ">"]
 
@@ -235,9 +236,17 @@ def _parse_condition_list(raw_conds: str) -> dict[str, Any]:
         canonical_key = _CONDITION_KEY_ALIASES.get(k_norm, k_norm)
         raw_map[canonical_key] = _strip_quotes(v_raw)
     try:
-        return normalize_conditions(raw_map)
+        normalized = normalize_conditions(raw_map)
     except UnitParseError as exc:
         raise ConstraintParseError(f"Invalid condition value: {exc}") from None
+    for cond_key, cond_val in normalized.items():
+        if _expected_condition_dimension(cond_key) is not None and (
+            not isinstance(cond_val, (int, float)) or isinstance(cond_val, bool)
+        ):
+            raise ConstraintParseError(
+                f"Condition {cond_key!r} requires a numeric/SI value, got {raw_map[cond_key]!r}."
+            )
+    return normalized
 
 
 def parse_constraint(expr: str) -> ParsedConstraint:
@@ -680,9 +689,7 @@ def evaluate_part(
     openness_reasons: list[str] = []
     if openness_policy:
         if openness_checker is not None:
-            raw_v, raw_reasons = openness_checker(
-                part.mpn_norm, part.manufacturer_norm, openness_policy
-            )
+            raw_v, raw_reasons = openness_checker(part, openness_policy)
             openness_verdict = _coerce_openness_verdict(raw_v)
             openness_reasons = list(raw_reasons)
         else:

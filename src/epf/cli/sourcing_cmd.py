@@ -420,6 +420,18 @@ def search_command(
                     provider.close()
                 if project_db is not None:
                     project_db.close()
+    except ValueError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        emit_envelope(
+            {"error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
     except MissingCredentialsError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         emit_envelope(
@@ -597,6 +609,18 @@ def part_get_command(
                     provider.close()
                 if project_db is not None:
                     project_db.close()
+    except ValueError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        emit_envelope(
+            {"error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
     except MissingCredentialsError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         emit_envelope(
@@ -827,6 +851,18 @@ def part_compare_command(
                     provider.close()
                 if project_db is not None:
                     project_db.close()
+    except ValueError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        emit_envelope(
+            {"error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
     except MissingCredentialsError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         emit_envelope(

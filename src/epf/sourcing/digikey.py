@@ -619,6 +619,8 @@ class DigiKeyAdapter:
         try:
             raw = self.token_cache_path.read_bytes()
             data = orjson.loads(raw)
+            if not isinstance(data, dict):
+                return None
             token_str = str(data.get("access_token") or "")
             exp_raw = str(data.get("expires_at") or "")
             if not token_str or not exp_raw:
@@ -709,14 +711,7 @@ class DigiKeyAdapter:
                 status_code=resp.status_code,
             )
 
-        try:
-            body = resp.json()
-        except ValueError:
-            raise UpstreamError(
-                DIGIKEY_PROVIDER,
-                "DigiKey OAuth2 token endpoint returned malformed JSON.",
-                status_code=resp.status_code,
-            ) from None
+        body = self._decode_json(resp, context="OAuth2 token")
 
         access_token = str(body.get("access_token") or "")
         if not access_token:
@@ -840,7 +835,7 @@ class DigiKeyAdapter:
                 f"DigiKey categories endpoint returned HTTP {resp.status_code}.",
                 status_code=resp.status_code,
             )
-        raw = sanitize_digikey_payload(resp.json())
+        raw = sanitize_digikey_payload(self._decode_json(resp, context="categories"))
         # Ignore misleading top-level ProductCount: 50 (counts root categories, not SKUs).
         categories_list = raw.get("Categories")
         nodes = (
@@ -1425,7 +1420,7 @@ class DigiKeyAdapter:
                 status_code=resp.status_code,
             )
 
-        payload = sanitize_digikey_payload(resp.json())
+        payload = sanitize_digikey_payload(self._decode_json(resp, context="keyword search"))
         locale_used = payload.get("SearchLocaleUsed")
         currency = (
             str(locale_used.get("Currency") or self.locale_currency)
@@ -1507,7 +1502,7 @@ class DigiKeyAdapter:
             )
 
         # FU-001: immediately strip AccountIdUsed, CustomerIdUsed, and MyPricing!
-        sanitized = sanitize_digikey_payload(resp.json())
+        sanitized = sanitize_digikey_payload(self._decode_json(resp, context="productdetails"))
         product = sanitized.get("Product")
         if not isinstance(product, Mapping):
             raise UpstreamError(
@@ -1607,7 +1602,7 @@ class DigiKeyAdapter:
                 status_code=resp.status_code,
             )
 
-        payload = sanitize_digikey_payload(resp.json())
+        payload = sanitize_digikey_payload(self._decode_json(resp, context="substitutions"))
         locale_used = payload.get("SearchLocaleUsed")
         currency = (
             str(locale_used.get("Currency") or self.locale_currency)
@@ -1691,13 +1686,24 @@ class DigiKeyAdapter:
         )
 
     @staticmethod
+    def _decode_json(resp: httpx.Response, *, context: str) -> Any:
+        try:
+            return resp.json()
+        except (ValueError, orjson.JSONDecodeError):
+            raise UpstreamError(
+                DIGIKEY_PROVIDER,
+                f"Malformed JSON in DigiKey {context} response.",
+                status_code=resp.status_code,
+            ) from None
+
+    @staticmethod
     def _extract_error_detail(resp: httpx.Response) -> str | None:
         try:
-            data = resp.json()
+            data = DigiKeyAdapter._decode_json(resp, context="error")
             if isinstance(data, Mapping):
                 detail = data.get("detail") or data.get("title") or data.get("message")
                 if detail:
                     return str(detail)
-        except ValueError:
+        except UpstreamError:
             pass
         return None

@@ -251,10 +251,10 @@ def test_ranking_strict_and_openness_hook(tmp_path: Path) -> None:
 
         # Openness hook integration
         def fake_openness_gate(
-            mpn: str, mfr: str | None, policy: str
+            part: CanonicalPart, policy: str
         ) -> tuple[str, list[str]]:
             assert policy == "open-phone-strict"
-            if mpn == "CAP_PASS":
+            if part.mpn_norm == "CAP_PASS":
                 return ("PASS", ["mainline_verified"])
             return ("FAIL", ["NDA_LOCKED_SILICON"])
 

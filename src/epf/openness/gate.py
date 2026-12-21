@@ -32,6 +32,7 @@ _DISPLAY_DESC_RE = re.compile(
     r"\b(?:oled|amoled|lcd|displays?|panels?|mipi[\s_-]+dsi(?:[-_]?\d)?)\b",
     re.IGNORECASE,
 )
+_VERSION_SEGMENT_RE = re.compile(r"^(?:hw|rev)\d+(?:\.\d+)?$", re.IGNORECASE)
 
 _IDENT_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -159,6 +160,8 @@ def _matches_driver_identity(ident: str, entry: UpstreamDriverEntry) -> bool:
 
     if "," in q:
         q_vendor, q_model = (part.strip() for part in q.split(",", 1))
+        if not q_vendor or not q_model:
+            return False
         q_model_tokens = _ident_tokens(q_model)
         if not q_model_tokens or not _has_non_generic_tokens(q_model_tokens):
             return False
@@ -243,6 +246,8 @@ def _matches_whence_identity(ident: str, entry: WhenceEntry) -> bool:
             continue
         path_tokens = set(_ident_tokens(norm_path))
         for seg in parts[1:]:
+            if _VERSION_SEGMENT_RE.match(seg):
+                continue
             stem = Path(seg).stem if "." in seg else seg
             for candidate in (seg, stem):
                 cand_tokens = set(_ident_tokens(candidate))
@@ -276,10 +281,8 @@ def _resolve_media_role(
         return "camera"
     if cat_disp and not cat_cam:
         return "display"
-    if cat_low and not (cat_cam and cat_disp):
-        return None
 
-    # Composite/ambiguous category (e.g., "sensors_cameras_displays") or category is None.
+    # Composite/ambiguous category (e.g., "sensors_cameras_displays"), unrecognized label, or None.
     if description:
         desc_cam = bool(_CAMERA_DESC_RE.search(description))
         desc_disp = bool(_DISPLAY_DESC_RE.search(description))
@@ -528,7 +531,7 @@ def evaluate_for_search(
     store: OpennessStore | None = None,
     db_path: Path | None = None,
 ) -> tuple[str, list[str]]:
-    """Callback matching M1's ``openness_checker`` signature: ``(verdict_str, risk_flags)``."""
+    """Evaluate openness by identifier and category; prefer ``evaluate_part_openness`` for M1."""
     policy_obj = get_policy(policy)
     if store is not None:
         result = check_openness(

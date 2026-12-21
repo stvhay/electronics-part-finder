@@ -165,15 +165,34 @@ class RateLimitBudgeter:
         )
 
     def _apply_window_rollover(self, entry: QuotaEntry, now: datetime) -> QuotaEntry:
-        """If the recorded reset window has elapsed, treat the daily/minute quota as refreshed."""
-        if entry.reset_at is not None and now >= _ensure_utc(entry.reset_at):
-            return QuotaEntry(
-                remaining_day=entry.limit_day,
-                limit_day=entry.limit_day,
-                remaining_minute=entry.limit_minute,
-                limit_minute=entry.limit_minute,
-                reset_at=next_utc_midnight(now),
-            )
+        """If the recorded reset window has elapsed, refresh minute/daily quota appropriately."""
+        if entry.reset_at is not None:
+            reset_utc = _ensure_utc(entry.reset_at)
+            if now >= reset_utc:
+                is_midnight_reset = (
+                    reset_utc.hour == 0 and reset_utc.minute == 0 and reset_utc.second == 0
+                )
+                is_short_burst_cooldown = (
+                    entry.remaining_minute == 0
+                    and entry.remaining_day is not None
+                    and entry.remaining_day > 0
+                    and not is_midnight_reset
+                )
+                if is_short_burst_cooldown:
+                    return QuotaEntry(
+                        remaining_day=entry.remaining_day,
+                        limit_day=entry.limit_day,
+                        remaining_minute=entry.limit_minute,
+                        limit_minute=entry.limit_minute,
+                        reset_at=next_utc_midnight(now),
+                    )
+                return QuotaEntry(
+                    remaining_day=entry.limit_day,
+                    limit_day=entry.limit_day,
+                    remaining_minute=entry.limit_minute,
+                    limit_minute=entry.limit_minute,
+                    reset_at=next_utc_midnight(now),
+                )
         return entry
 
     def get_status(self, provider: str) -> QuotaEntry:

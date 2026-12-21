@@ -575,8 +575,21 @@ def pinmap_put(
             db.migrate()
             key = resolve_base_electrical_key(db, mpn)
             payload = dict(raw_payload)
-            payload.setdefault("base_electrical_key", key)
-            payload.setdefault("package_code", package)
+            raw_key = payload.get("base_electrical_key")
+            if raw_key is not None and str(raw_key).strip() != key:
+                raise ValueError(
+                    f"Payload base_electrical_key {raw_key!r} does not match CLI target {key!r}."
+                )
+            raw_pkg = payload.get("package_code")
+            if (
+                raw_pkg is not None
+                and str(raw_pkg).strip().upper() != package.strip().upper()
+            ):
+                raise ValueError(
+                    f"Payload package_code {raw_pkg!r} does not match --package {package!r}."
+                )
+            payload["base_electrical_key"] = key
+            payload["package_code"] = package
             payload["scope"] = resolved_scope.value
             candidate = PinMap.model_validate(payload)
 
@@ -680,6 +693,18 @@ def pinmap_verify(
     target_status = _parse_verification_status(
         status, started=started, json_out=json_out, title=title
     )
+    if target_status == VerificationStatus.UNVERIFIED:
+        msg = "pinmap verify requires --status human_verified or cross_checked."
+        emit_envelope(
+            {"error": msg},
+            ok=False,
+            warnings=[msg],
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
     global_db_path, _, project_db_path, _ = _resolve_storage_paths(
         project_root=project_root, started=started, json_out=json_out, title=title
     )

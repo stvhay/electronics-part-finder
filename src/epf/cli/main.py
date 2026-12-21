@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import sqlite3
 import sys
 import time
@@ -12,7 +13,16 @@ from typing import Annotated
 import typer
 
 from epf import __version__
+from epf.cli.datasheet_cmd import register_datasheet_commands
+from epf.cli.openness_cmd import register_openness_commands
 from epf.cli.output import emit_envelope, should_emit_json
+from epf.cli.pinmap_cmd import register_pinmap_commands, set_pinmap_quote_verifier
+from epf.cli.sourcing_cmd import (
+    part_app,
+    register_sourcing_commands,
+    set_openness_checker,
+)
+from epf.core.blobs import BlobError, BlobStore, validate_sha256
 from epf.core.config import (
     ConfigError,
     expand_user_path,
@@ -26,6 +36,9 @@ from epf.core.db import (
     resolve_project_db_path,
 )
 from epf.core.models import EnvelopeMeta, ExitCode
+from epf.openness.gate import evaluate_part_openness
+from epf.silicon_truth.pdf_indexer import DatasheetError, index_datasheet
+from epf.silicon_truth.pdf_normalize import normalize_for_quote_match, verify_quote_on_page
 
 app = typer.Typer(
     name="epf",
@@ -40,6 +53,66 @@ config_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(config_app, name="config")
+
+_MIN_PINMAP_QUOTE_NON_WS_CHARS = 8
+_MIN_PINMAP_QUOTE_TOKENS = 2
+
+
+def _verify_pinmap_quote(
+    db: Database,
+    blobs: BlobStore,
+    doc_sha: str,
+    page_num: int,
+    quote: str,
+) -> bool:
+    """Verify a PinMap verbatim quote against an indexed datasheet page (M2b <-> M2a hook)."""
+    if page_num < 1:
+        return False
+    try:
+        digest = validate_sha256(doc_sha)
+    except BlobError:
+        return False
+
+    norm_quote = normalize_for_quote_match(quote)
+    if (
+        len(re.sub(r"\s+", "", norm_quote)) < _MIN_PINMAP_QUOTE_NON_WS_CHARS
+        or len(re.findall(r"[a-z0-9]+", norm_quote)) < _MIN_PINMAP_QUOTE_TOKENS
+    ):
+        return False
+
+    doc_row = db.connection.execute(
+        "SELECT sha256 FROM datasheet_documents WHERE sha256 = ?",
+        (digest,),
+    ).fetchone()
+    if doc_row is None:
+        if not blobs.exists(digest):
+            return False
+        try:
+            index_datasheet(db, blobs, digest)
+        except (BlobError, DatasheetError):
+            return False
+
+    page_row = db.connection.execute(
+        """
+        SELECT raw_text, has_corrupted_cmap
+        FROM datasheet_pages
+        WHERE doc_sha256 = ? AND page_num = ?
+        """,
+        (digest, page_num),
+    ).fetchone()
+    if page_row is None or bool(page_row["has_corrupted_cmap"]):
+        return False
+
+    match = verify_quote_on_page(quote, str(page_row["raw_text"]))
+    return bool(match.matched and not match.corrupted_cmap)
+
+
+register_sourcing_commands(app, config_app)
+register_datasheet_commands(app, part_app)
+register_pinmap_commands(app)
+register_openness_commands(app)
+set_openness_checker(evaluate_part_openness)
+set_pinmap_quote_verifier(_verify_pinmap_quote)
 
 
 def _resolve_json_output(*, json_flag: bool, fmt: str | None, started: float, title: str) -> bool:
