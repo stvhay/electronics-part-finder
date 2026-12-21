@@ -1301,3 +1301,416 @@ def test_p1_5_generic_csv_trust_tier_and_explicit_provenance(
     assert res_prov.exit_code == 0, res_prov.output
     assert json.loads(res_prov.output)["data"]["source_tier"] == "manufacturer_structured"
     assert json.loads(res_prov.output)["data"]["source_vendor"] == "coilcraft"
+
+
+# ---------------------------------------------------------------------------
+# R2 Closure Tests: P1-2 (Strict Width/Units), P1-4 (All Identity Decls), P1-5 (Export Provenance)
+# ---------------------------------------------------------------------------
+
+_TDK_HEADER = (
+    "TDK Corporation CCV Synthetic Export\n"
+    "Part Name,C1005X5R1A106M050BC\n"
+    "Temperature,25 C\n"
+    "DC Bias,Capacitance\n"
+    "V,uF\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "bad_csv", "target_key", "expected_row"),
+    [
+        # Trailing/leading empty cells and single-numeric rows in headerless tables
+        ("headerless_trailing_empty_first", "3.8,\n0,10e-6\n5,6e-6\n", "murata:TEST", 1),
+        ("headerless_trailing_empty_interior", "0,10e-6\n3.8,\n5,6e-6\n", "murata:TEST", 2),
+        ("headerless_trailing_empty_last", "0,10e-6\n5,6e-6\n3.8,\n", "murata:TEST", 3),
+        ("headerless_leading_empty_first", ",10e-6\n0,10e-6\n5,6e-6\n", "murata:TEST", 1),
+        ("headerless_single_numeric_first", "3.8\n0,10e-6\n5,6e-6\n", "murata:TEST", 1),
+        # Standalone unit-row extra-column variants (first / interior / last / trailing comma)
+        ("standalone_extra_col_first", "V,uF\n0,10,99\n3.8,3.41\n5,3\n", "murata:TEST", 2),
+        ("standalone_extra_col_interior", "V,uF\n0,10\n3.8,10,3.41\n5,3\n", "murata:TEST", 3),
+        ("standalone_extra_col_last", "V,uF\n0,10\n3.8,3.41\n5,3,99\n", "murata:TEST", 4),
+        ("standalone_trailing_comma", "V,uF\n0,10,\n3.8,3.41\n5,3\n", "murata:TEST", 2),
+        # Headerless extra-column variants (first / interior / last)
+        ("headerless_extra_col_first", "0,10e-6,99\n3.8,3.41e-6\n5,3e-6\n", "murata:TEST", 1),
+        (
+            "headerless_extra_col_interior",
+            "0,10e-6\n3.8,10e-6,3.41e-6\n5,3e-6\n",
+            "murata:TEST",
+            2,
+        ),
+        ("headerless_extra_col_last", "0,10e-6\n3.8,3.41e-6\n5,3e-6,99\n", "murata:TEST", 3),
+        # TDK export extra-column variants (first / interior / last)
+        (
+            "tdk_extra_col_first",
+            _TDK_HEADER + "0,10,99\n3.8,5.42\n5,3\n",
+            "tdk:C1005X5R1A106M050BC",
+            6,
+        ),
+        (
+            "tdk_extra_col_interior",
+            _TDK_HEADER + "0,10\n3.8,10,5.42\n5,3\n",
+            "tdk:C1005X5R1A106M050BC",
+            7,
+        ),
+        (
+            "tdk_extra_col_last",
+            _TDK_HEADER + "0,10\n3.8,5.42\n5,3,99\n",
+            "tdk:C1005X5R1A106M050BC",
+            8,
+        ),
+        # Unknown unit tokens that previously bypassed _looks_like_partial_unit_row via "x"
+        ("unknown_unit_v_ufx", "V,uFx\n0,10\n3.8,3.41\n", "murata:TEST", 1),
+        ("unknown_unit_ufx_v", "uFx,V\n0,10\n3.8,3.41\n", "murata:TEST", 1),
+        ("unknown_unit_v_uf_bad", "V,uF_bad\n0,10\n3.8,3.41\n", "murata:TEST", 1),
+        ("unknown_unit_v_uf_x", "V,uF_x\n0,10\n3.8,3.41\n", "murata:TEST", 1),
+        ("incomplete_unit_row_trailing_empty", "V,\n0,10\n3.8,3.41\n", "murata:TEST", 1),
+        ("incomplete_unit_row_leading_empty", ",uF\n0,10\n3.8,3.41\n", "murata:TEST", 1),
+        ("unknown_both_vx_ufx", "Vx,uFx\n0,10\n3.8,3.41\n", "murata:TEST", 1),
+        (
+            "after_header_unknown_unit_ufx",
+            "DC Bias,Capacitance\nV,uFx\n0,10\n3.8,3.41\n",
+            "murata:TEST",
+            2,
+        ),
+        (
+            "after_header_unit_width_mismatch",
+            "DC Bias,Capacitance\nV,uF,%\n0,10\n3.8,3.41\n",
+            "murata:TEST",
+            2,
+        ),
+    ],
+)
+def test_r2_p1_2_malformed_width_and_unknown_units_rejected_cleanly(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    name: str,
+    bad_csv: str,
+    target_key: str,
+    expected_row: int,
+) -> None:
+    """R2 P1-2: malformed widths, trailing empty cells, and unknown units raise CurveError."""
+    csv_file = tmp_path / f"{name}.csv"
+    csv_file.write_text(bad_csv, encoding="utf-8")
+
+    with pytest.raises(CurveError, match=rf"row {expected_row}\b"):
+        import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            target_key,
+            csv_file,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        )
+
+    assert list_curves(tmp_db, target_key) == []
+    assert int(tmp_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == 0
+    assert list(tmp_blobs.root.rglob("*")) == [] or all(
+        p.is_dir() for p in tmp_blobs.root.rglob("*")
+    )
+
+
+def test_r2_p1_2_excel_padded_title_still_parses_cleanly() -> None:
+    """Excel-padded non-numeric title/header rows remain accepted while sample width is strict."""
+    padded_tdk = (
+        "TDK Corporation CCV Synthetic Export,,\n"
+        "Part Name,C1005X5R1A106M050BC,\n"
+        "Temperature,25 C,\n"
+        "DC Bias,Capacitance,\n"
+        "V,uF,\n"
+        "0.0,10.00\n"
+        "3.5,5.75\n"
+        "4.0,5.20\n"
+    )
+    curve = parse_curve_csv_text(
+        padded_tdk,
+        base_electrical_key="tdk:C1005X5R1A106M050BC",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+    )
+    assert curve.source_vendor == "tdk"
+    assert curve.source_tier == SourceTier.MANUFACTURER_STRUCTURED
+    assert evaluate_curve(curve, 3.8).value == pytest.approx(5.42e-6)
+
+
+@pytest.mark.parametrize(
+    ("name", "csv_text", "target_key"),
+    [
+        # TDK fixture + injected Murata identity AFTER Part Name (exact R2 P1-4 repro)
+        (
+            "tdk_injected_murata_after_part_name",
+            (
+                "TDK Corporation CCV Synthetic Export\n"
+                "Part Name,C1005X5R1A106M050BC\n"
+                "Manufacturer,Murata\n"
+                "MPN,GRM155R60J106ME15D\n"
+                "Temperature,25 C\n"
+                "DC Bias,Capacitance\n"
+                "V,uF\n"
+                "0.0,10.00\n"
+                "3.5,5.75\n"
+                "4.0,5.20\n"
+            ),
+            "murata:GRM155R60J106ME15",
+        ),
+        # TDK fixture + injected Murata identity BEFORE Part Name
+        (
+            "tdk_injected_murata_before_part_name",
+            (
+                "TDK Corporation CCV Synthetic Export\n"
+                "Manufacturer,Murata\n"
+                "MPN,GRM155R60J106ME15D\n"
+                "Part Name,C1005X5R1A106M050BC\n"
+                "Temperature,25 C\n"
+                "DC Bias,Capacitance\n"
+                "V,uF\n"
+                "0.0,10.00\n"
+                "3.5,5.75\n"
+                "4.0,5.20\n"
+            ),
+            "murata:GRM155R60J106ME15",
+        ),
+        # Same conflict targeting TDK must also fail
+        (
+            "tdk_injected_murata_against_tdk_target",
+            (
+                "TDK Corporation CCV Synthetic Export\n"
+                "Part Name,C1005X5R1A106M050BC\n"
+                "Manufacturer,Murata\n"
+                "MPN,GRM155R60J106ME15D\n"
+                "DC Bias,Capacitance\n"
+                "V,uF\n"
+                "0.0,10.00\n"
+                "4.0,5.20\n"
+            ),
+            "tdk:C1005X5R1A106M050BC",
+        ),
+        # Mixed labels (Part Name + MPN) with no vendor banner, both orders
+        (
+            "mixed_part_name_then_mpn",
+            (
+                "Part Name,C1005X5R1A106M050BC\n"
+                "MPN,GRM155R60J106ME15D\n"
+                "Voltage (V),Capacitance (uF)\n"
+                "0.0,10.0\n"
+                "3.8,5.42\n"
+            ),
+            "murata:GRM155R60J106ME15",
+        ),
+        (
+            "mixed_mpn_then_part_name",
+            (
+                "MPN,GRM155R60J106ME15D\n"
+                "Part Name,C1005X5R1A106M050BC\n"
+                "Voltage (V),Capacitance (uF)\n"
+                "0.0,10.0\n"
+                "3.8,5.42\n"
+            ),
+            "murata:GRM155R60J106ME15",
+        ),
+        # Banner + conflicting Manufacturer (both orders)
+        (
+            "banner_then_conflicting_manufacturer",
+            (
+                "TDK Corporation CCV Synthetic Export\n"
+                "Manufacturer,Murata\n"
+                "Voltage (V),Capacitance (uF)\n"
+                "0.0,10.0\n"
+                "3.8,5.42\n"
+            ),
+            "murata:GRM155R60J106ME15",
+        ),
+        (
+            "conflicting_manufacturer_then_banner",
+            (
+                "Manufacturer,Murata\n"
+                "TDK Corporation CCV Synthetic Export\n"
+                "Voltage (V),Capacitance (uF)\n"
+                "0.0,10.0\n"
+                "3.8,5.42\n"
+            ),
+            "murata:GRM155R60J106ME15",
+        ),
+    ],
+)
+def test_r2_p1_4_conflicting_identity_declarations_rejected(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    name: str,
+    csv_text: str,
+    target_key: str,
+) -> None:
+    """R2 P1-4: conflicting manufacturer or MPN declarations raise CurveError with zero writes."""
+    csv_file = tmp_path / f"{name}.csv"
+    csv_file.write_text(csv_text, encoding="utf-8")
+
+    with pytest.raises(CurveError, match=r"row \d+"):
+        import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            target_key,
+            csv_file,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        )
+
+    assert list_curves(tmp_db, target_key) == []
+    assert int(tmp_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == 0
+    assert list(tmp_blobs.root.rglob("*")) == [] or all(
+        p.is_dir() for p in tmp_blobs.root.rglob("*")
+    )
+
+
+def test_r2_p1_4_equivalent_repeated_declarations_variants_and_aliases_still_pass(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+) -> None:
+    """Equivalent repeated MPN/manufacturer declarations, packaging variants, & aliases pass."""
+    # Repeated equivalent manufacturer & MPN
+    rep_tdk = tmp_path / "rep_tdk.csv"
+    rep_tdk.write_text(
+        (
+            "TDK Corporation CCV Synthetic Export\n"
+            "Manufacturer,TDK Corporation\n"
+            "Part Name,C1005X5R1A106M050BC\n"
+            "MPN,C1005X5R1A106M050BC\n"
+            "DC Bias,Capacitance\n"
+            "V,uF\n"
+            "0.0,10.0\n"
+            "3.8,5.42\n"
+        ),
+        encoding="utf-8",
+    )
+    c_rep = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "tdk:C1005X5R1A106M050BC",
+        rep_tdk,
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+    )
+    assert c_rep.metadata_json.get("csv_manufacturer") == "tdk"
+    assert c_rep.metadata_json.get("csv_part_number") == "C1005X5R1A106M050BC"
+    assert c_rep.source_tier == SourceTier.MANUFACTURER_STRUCTURED
+
+    # Repeated packaging variants (Murata D vs J suffix)
+    rep_murata = tmp_path / "rep_murata.csv"
+    rep_murata.write_text(
+        (
+            "# Murata SimSurfing Synthetic DC Bias Export\n"
+            "Manufacturer,Murata Electronics\n"
+            "Part Number,GRM155R60J106ME15D\n"
+            "MPN,GRM155R60J106ME15J\n"
+            "DC Bias [V],Capacitance [uF]\n"
+            "0.0,10.0\n"
+            "3.8,3.41\n"
+        ),
+        encoding="utf-8",
+    )
+    c_var = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "murata:GRM155R60J106ME15",
+        rep_murata,
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+    )
+    assert c_var.metadata_json.get("csv_manufacturer") == "murata"
+    assert c_var.metadata_json.get("csv_part_number") == "GRM155R60J106ME15D"
+    assert c_var.source_tier == SourceTier.MANUFACTURER_STRUCTURED
+
+
+@pytest.mark.parametrize(
+    ("name", "csv_text", "csv_format"),
+    [
+        (
+            "trailing_comment_tdk",
+            "Voltage (V),Capacitance (uF)\n0,10\n3.8,6\n# compare against TDK later\n",
+            CurveCsvFormat.AUTO,
+        ),
+        (
+            "preamble_comment_tdk",
+            "# compare against TDK later\nVoltage (V),Capacitance (uF)\n0,10\n3.8,6\n",
+            CurveCsvFormat.AUTO,
+        ),
+        (
+            "preamble_comment_murata",
+            "# note: see Murata later\nVoltage (V),Capacitance (uF)\n0,10\n3.8,6\n",
+            CurveCsvFormat.AUTO,
+        ),
+        (
+            "preamble_comment_kemet",
+            "# compare with KEMET\nVoltage (V),Capacitance (uF)\n0,10\n3.8,6\n",
+            CurveCsvFormat.AUTO,
+        ),
+        (
+            "trailing_banner_after_samples",
+            "Voltage (V),Capacitance (uF)\n0,10\n3.8,6\n# Murata SimSurfing Synthetic Export\n",
+            CurveCsvFormat.AUTO,
+        ),
+        (
+            "explicit_format_without_banner_or_vendor",
+            "DC Bias [V],Capacitance [uF]\n0,10\n3.8,6\n",
+            CurveCsvFormat.MURATA,
+        ),
+    ],
+)
+def test_r2_p1_5_incidental_vendor_mentions_do_not_grant_manufacturer_trust(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    name: str,
+    csv_text: str,
+    csv_format: CurveCsvFormat,
+) -> None:
+    """R2 P1-5: incidental vendor mentions never promote generic CSVs to MANUFACTURER_STRUCTURED."""
+    csv_file = tmp_path / f"{name}.csv"
+    csv_file.write_text(csv_text, encoding="utf-8")
+
+    curve = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "acme:GENERIC_MLCC",
+        csv_file,
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        csv_format=csv_format,
+    )
+    assert curve.source_vendor is None
+    assert curve.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+
+
+def test_r2_p1_5_all_four_shipped_vendor_fixtures_detect_as_manufacturer_structured(
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+) -> None:
+    """All 4 shipped vendor CSV fixtures still auto-detect as MANUFACTURER_STRUCTURED."""
+    fixtures = [
+        (
+            "murata_grm155r60j106me15_dc_bias.csv",
+            "murata:GRM155R60J106ME15",
+            "murata",
+        ),
+        (
+            "murata_percent_only_dc_bias.csv",
+            "murata:GRM155R60J106ME05",
+            "murata",
+        ),
+        (
+            "tdk_c1005x5r1a106m_dc_bias.csv",
+            "tdk:C1005X5R1A106M050BC",
+            "tdk",
+        ),
+        (
+            "kemet_c0402c106m9pactu_dc_bias.csv",
+            "kemet:C0402C106M9PACTU",
+            "kemet",
+        ),
+    ]
+    for filename, key, expected_vendor in fixtures:
+        curve = import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            key,
+            FIXTURES_DIR / filename,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            csv_format=CurveCsvFormat.AUTO,
+        )
+        assert curve.source_vendor == expected_vendor, filename
+        assert curve.source_tier == SourceTier.MANUFACTURER_STRUCTURED, filename

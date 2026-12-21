@@ -11,6 +11,7 @@ import re
 import sqlite3
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -1116,18 +1117,12 @@ _NONFINITE_TOKENS: frozenset[str] = frozenset(
         "-infinity",
     }
 )
-_RECOGNIZED_VENDOR_FORMATS: frozenset[CurveCsvFormat] = frozenset(
-    {
-        CurveCsvFormat.MURATA,
-        CurveCsvFormat.TDK,
-        CurveCsvFormat.KEMET,
-    }
-)
-_AXIS_HEADER_HINTS: frozenset[str] = frozenset(
+_MULTI_LETTER_AXIS_HEADER_HINTS: frozenset[str] = frozenset(
     {
         "bias",
         "voltage",
         "vdc",
+        "v_dc",
         "cap",
         "capacitance",
         "change",
@@ -1148,10 +1143,36 @@ _AXIS_HEADER_HINTS: frozenset[str] = frozenset(
         "frequency",
         "psrr",
         "rej",
-        "x",
-        "y",
+        "rejection",
     }
 )
+_SINGLE_LETTER_AXIS_HEADER_HINTS: frozenset[str] = frozenset({"x", "y"})
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+_MURATA_EXPORT_BANNER_RE = re.compile(
+    r"^(?:murata(?:\s+manufacturing(?:\s+co\.?,?\s*ltd\.?)?)?\s+)?simsurfing\b",
+    re.IGNORECASE,
+)
+_TDK_EXPORT_BANNER_RE = re.compile(
+    r"^tdk(?:\s+corporation\b|\s+(?:.*\s)?ccv\b)",
+    re.IGNORECASE,
+)
+_KEMET_EXPORT_BANNER_RE = re.compile(
+    r"^kemet(?:\s+electronics)?\s+k-?sim\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _PreambleMetadata:
+    """Extracted preamble conditions, export banners, and all identity declarations."""
+
+    nominal_cap_f: float | None
+    conditions: dict[str, Any]
+    meta: dict[str, Any]
+    declared_part_numbers: list[tuple[int, str]]
+    declared_manufacturers: list[tuple[int, str]]
+    export_banners: list[tuple[int, CurveCsvFormat]]
 
 
 def _normalize_pct_unit(unit: str | None) -> str | None:
@@ -1241,71 +1262,68 @@ def _is_numeric_cell(cell: str) -> bool:
     return True
 
 
+def _cell_matches_axis_header_hint(cell: str) -> bool:
+    """Return True iff ``cell`` matches an axis header hint via exact whole-word matching."""
+    stripped = cell.strip("[]() ").lower()
+    if not stripped:
+        return False
+    if stripped in _SINGLE_LETTER_AXIS_HEADER_HINTS or stripped in _MULTI_LETTER_AXIS_HEADER_HINTS:
+        return True
+    tokens = _WORD_TOKEN_RE.findall(stripped)
+    return any(tok in _MULTI_LETTER_AXIS_HEADER_HINTS for tok in tokens)
+
+
 def _looks_like_partial_unit_row(cells: list[str]) -> bool:
     """Return True if a row mixes valid unit tokens with unknown bare unit-like tokens."""
-    non_empty = [c.strip() for c in cells if c.strip()]
-    if len(non_empty) < 2:
+    if len(cells) < 2:
         return False
-    unit_flags = [_is_pure_unit_token(c) for c in non_empty]
+    unit_flags = [_is_pure_unit_token(c) for c in cells]
     if not any(unit_flags) or all(unit_flags):
         return False
-    for cell, is_u in zip(non_empty, unit_flags, strict=True):
+    for cell, is_u in zip(cells, unit_flags, strict=True):
         if is_u:
             continue
         if "[" in cell or "(" in cell or " " in cell:
             return False
-        low = cell.lower()
-        if any(hint in low for hint in _AXIS_HEADER_HINTS):
+        if _cell_matches_axis_header_hint(cell):
             return False
     return True
 
 
-def _detect_csv_format(raw_text: str) -> CurveCsvFormat:
-    """Auto-detect explicit vendor signatures (Murata, TDK, KEMET) or generic SI CSV."""
-    lower_text = raw_text.lower()
-    if "simsurfing" in lower_text or "murata" in lower_text:
+def _match_vendor_export_banner(row: list[str]) -> CurveCsvFormat | None:
+    """Recognize an anchored vendor export banner line in preamble rows.
+
+    Only explicit export tool signatures anchored at the start of a preamble line (after
+    optional ``#`` comment prefix) match; incidental notes/comments mentioning vendor names
+    such as ``# compare against TDK later`` or ``# note: see Murata datasheet`` return None.
+    """
+    non_empty = [c.strip() for c in row if c.strip()]
+    if not non_empty:
+        return None
+    if _is_preamble_metadata_row(row):
+        return None
+    if len(non_empty) == 1:
+        line = non_empty[0].lstrip("#").strip()
+    elif non_empty[0].startswith("#"):
+        line = " ".join(non_empty).lstrip("#").strip()
+    else:
+        return None
+    if not line:
+        return None
+    if _MURATA_EXPORT_BANNER_RE.match(line):
         return CurveCsvFormat.MURATA
-    if "tdk" in lower_text or "ccv" in lower_text:
+    if _TDK_EXPORT_BANNER_RE.match(line):
         return CurveCsvFormat.TDK
-    if "k-sim" in lower_text or "ksim" in lower_text or "kemet" in lower_text:
+    if _KEMET_EXPORT_BANNER_RE.match(line):
         return CurveCsvFormat.KEMET
-    return CurveCsvFormat.GENERIC
-
-
-def _detect_preamble_vendor(preamble_rows: list[tuple[int, list[str]]]) -> str | None:
-    """Extract an explicit manufacturer declared in preamble title/comment/metadata lines."""
-    for _row_num, row in preamble_rows:
-        non_empty = [c.strip() for c in row if c.strip()]
-        if not non_empty:
-            continue
-        if len(non_empty) == 1 and ":" in non_empty[0]:
-            k_part, v_part = non_empty[0].lstrip("# ").split(":", 1)
-            key = k_part.strip().lower()
-            val = v_part.strip()
-            if any(tok in key for tok in ("manufacturer", "vendor", "maker", "brand")) and val:
-                return canonicalize_manufacturer(val)
-        elif len(non_empty) >= 2:
-            key = non_empty[0].lstrip("# ").strip().lower()
-            val = non_empty[1].strip()
-            if any(tok in key for tok in ("manufacturer", "vendor", "maker", "brand")) and val:
-                return canonicalize_manufacturer(val)
-
-        joined = " ".join(non_empty).lower()
-        if "simsurfing" in joined or "murata" in joined:
-            return "murata"
-        if "tdk" in joined:
-            return "tdk"
-        if "k-sim" in joined or "ksim" in joined or "kemet" in joined:
-            return "kemet"
     return None
 
 
 def _is_preamble_metadata_row(cells: list[str]) -> bool:
     """Return True if a multi-column preamble row is a key-value metadata line, not a header."""
-    non_empty = [c.strip() for c in cells if c.strip()]
-    if len(non_empty) != 2:
+    if len(cells) != 2 or not cells[0].strip() or not cells[1].strip():
         return False
-    col0, col1 = non_empty
+    col0, col1 = cells[0].strip(), cells[1].strip()
     if "[" in col0 or "(" in col0:
         return False
     key = col0.lstrip("# ").strip().lower()
@@ -1358,16 +1376,25 @@ def _is_preamble_metadata_row(cells: list[str]) -> bool:
 
 def _extract_preamble_metadata(
     preamble_rows: list[tuple[int, list[str]]],
-) -> tuple[float | None, dict[str, Any], dict[str, Any]]:
-    """Extract optional nominal capacitance, conditions, and identity metadata from preamble."""
+) -> _PreambleMetadata:
+    """Extract optional nominal cap, conditions, export banners, and ALL identity declarations."""
     nominal_cap_f: float | None = None
     conditions: dict[str, Any] = {}
     meta: dict[str, Any] = {}
+    declared_part_numbers: list[tuple[int, str]] = []
+    declared_manufacturers: list[tuple[int, str]] = []
+    export_banners: list[tuple[int, CurveCsvFormat]] = []
 
-    for _row_num, row in preamble_rows:
+    for row_num, row in preamble_rows:
         non_empty = [c.strip() for c in row if c.strip()]
         if not non_empty:
             continue
+
+        banner_fmt = _match_vendor_export_banner(row)
+        if banner_fmt is not None:
+            export_banners.append((row_num, banner_fmt))
+            declared_manufacturers.append((row_num, banner_fmt.value))
+
         if len(non_empty) == 1 and ":" in non_empty[0]:
             k_part, v_part = non_empty[0].lstrip("# ").split(":", 1)
             key = k_part.strip().lower()
@@ -1401,15 +1428,25 @@ def _extract_preamble_metadata(
                 pass
         elif any(tok in key for tok in ("part number", "part name", "mpn")):
             if val:
-                meta["csv_part_number"] = val
+                declared_part_numbers.append((row_num, val))
         elif any(tok in key for tok in ("manufacturer", "vendor", "maker", "brand")) and val:
-            meta["csv_manufacturer"] = canonicalize_manufacturer(val)
+            declared_manufacturers.append((row_num, canonicalize_manufacturer(val)))
 
-    preamble_vendor = _detect_preamble_vendor(preamble_rows)
-    if preamble_vendor and "csv_manufacturer" not in meta:
-        meta["csv_manufacturer"] = preamble_vendor
+    if declared_part_numbers:
+        meta["csv_part_number"] = declared_part_numbers[0][1]
+    for _rnum, mfr_val in declared_manufacturers:
+        if mfr_val and mfr_val != "unknown":
+            meta["csv_manufacturer"] = mfr_val
+            break
 
-    return nominal_cap_f, conditions, meta
+    return _PreambleMetadata(
+        nominal_cap_f=nominal_cap_f,
+        conditions=conditions,
+        meta=meta,
+        declared_part_numbers=declared_part_numbers,
+        declared_manufacturers=declared_manufacturers,
+        export_banners=export_banners,
+    )
 
 
 def _parse_csv_table_structure(
@@ -1438,19 +1475,23 @@ def _parse_csv_table_structure(
 
     for idx, raw_row in enumerate(rows):
         row_num = idx + 1
-        cells = [c.strip() for c in raw_row]
-        while cells and cells[-1] == "":
-            cells.pop()
-        non_empty = [c for c in cells if c]
+        raw_cells = [c.strip() for c in raw_row]
+        trimmed_cells = list(raw_cells)
+        while trimmed_cells and trimmed_cells[-1] == "":
+            trimmed_cells.pop()
+        non_empty = [c for c in trimmed_cells if c]
 
         if not non_empty:
             if state == "IN_SAMPLES":
+                if len(raw_cells) >= 2:
+                    sample_rows.append((row_num, raw_cells))
+                    continue
                 state = "AFTER_SAMPLES"
             continue
 
-        if non_empty[0].startswith("#"):
+        if raw_cells[0].startswith("#"):
             if state == "PREAMBLE":
-                preamble_rows.append((row_num, cells))
+                preamble_rows.append((row_num, trimmed_cells))
             continue
 
         if state == "AFTER_SAMPLES":
@@ -1460,50 +1501,72 @@ def _parse_csv_table_structure(
             )
 
         if state == "IN_SAMPLES":
-            sample_rows.append((row_num, cells))
+            sample_rows.append((row_num, raw_cells))
             continue
 
         if state == "PREAMBLE":
-            if len(non_empty) == 1:
-                preamble_rows.append((row_num, cells))
+            if len(raw_cells) == 1:
+                if _is_numeric_cell(raw_cells[0]) or _is_nonfinite_token(raw_cells[0]):
+                    state = "IN_SAMPLES"
+                    sample_rows.append((row_num, raw_cells))
+                elif _is_pure_unit_token(raw_cells[0]):
+                    raise CurveError(f"Incomplete CSV unit row {row_num}: {raw_cells!r}.")
+                else:
+                    preamble_rows.append((row_num, trimmed_cells))
                 continue
-            if _is_preamble_metadata_row(cells):
-                preamble_rows.append((row_num, cells))
+
+            if _is_preamble_metadata_row(trimmed_cells):
+                preamble_rows.append((row_num, trimmed_cells))
                 continue
-            # Numeric or non-finite values immediately start a headerless sample block.
-            if any(_NUMBER_PREFIX_RE.match(c) or _is_nonfinite_token(c) for c in cells[:2] if c):
+
+            # Any numeric or non-finite cell starts a headerless sample block immediately so
+            # malformed rows like "3.8," or ",10e-6" are rejected rather than hidden as preamble.
+            if any(_NUMBER_PREFIX_RE.match(c) or _is_nonfinite_token(c) for c in raw_cells if c):
                 state = "IN_SAMPLES"
-                sample_rows.append((row_num, cells))
+                sample_rows.append((row_num, raw_cells))
                 continue
+
+            if len(non_empty) == 1:
+                if _is_pure_unit_token(non_empty[0]):
+                    raise CurveError(f"Incomplete CSV unit row {row_num}: {raw_cells!r}.")
+                preamble_rows.append((row_num, trimmed_cells))
+                continue
+
             # Standalone unit row without a preceding text header (e.g. "V,uF").
-            if all(_is_pure_unit_token(c) for c in non_empty):
-                unit_row = (row_num, cells)
+            if all(_is_pure_unit_token(c) for c in trimmed_cells):
+                unit_row = (row_num, trimmed_cells)
                 state = "AFTER_UNIT_ROW"
                 continue
-            if _looks_like_partial_unit_row(cells):
-                raise CurveError(f"Unknown unit token in CSV unit row {row_num}: {non_empty!r}.")
-            header_row = (row_num, cells)
+            if _looks_like_partial_unit_row(trimmed_cells):
+                raise CurveError(
+                    f"Unknown unit token in CSV unit row {row_num}: {trimmed_cells!r}."
+                )
+            header_row = (row_num, trimmed_cells)
             state = "AFTER_HEADER"
             continue
 
         if state == "AFTER_HEADER":
-            if (
-                len(non_empty) >= 2
-                and not any(_is_numeric_cell(c) or _is_nonfinite_token(c) for c in non_empty)
-                and all(_is_pure_unit_token(c) for c in non_empty)
-            ):
-                unit_row = (row_num, cells)
-                state = "AFTER_UNIT_ROW"
+            if any(_NUMBER_PREFIX_RE.match(c) or _is_nonfinite_token(c) for c in raw_cells if c):
+                state = "IN_SAMPLES"
+                sample_rows.append((row_num, raw_cells))
                 continue
-            if _looks_like_partial_unit_row(cells):
-                raise CurveError(f"Unknown unit token in CSV unit row {row_num}: {non_empty!r}.")
-            state = "IN_SAMPLES"
-            sample_rows.append((row_num, cells))
+
+            assert header_row is not None
+            if len(trimmed_cells) != len(header_row[1]):
+                raise CurveError(
+                    f"CSV unit row {row_num} width ({len(trimmed_cells)}) does not match "
+                    f"header width ({len(header_row[1])})."
+                )
+            for cell in trimmed_cells:
+                if cell:
+                    _validate_unit_token(cell, context=f"CSV unit row {row_num}")
+            unit_row = (row_num, trimmed_cells)
+            state = "AFTER_UNIT_ROW"
             continue
 
         if state == "AFTER_UNIT_ROW":
             state = "IN_SAMPLES"
-            sample_rows.append((row_num, cells))
+            sample_rows.append((row_num, raw_cells))
             continue
 
     if not sample_rows:
@@ -1531,6 +1594,18 @@ def _pick_columns(
     y_is_pct_change = False
     x_unit: str | None = None
     y_unit: str | None = None
+    x_matched = False
+    y_matched = False
+
+    if (
+        header_info is not None
+        and unit_info is not None
+        and len(header_info[1]) != len(unit_info[1])
+    ):
+        raise CurveError(
+            f"CSV unit row {unit_info[0]} width ({len(unit_info[1])}) does not match "
+            f"header width ({len(header_info[1])})."
+        )
 
     if header_info is not None:
         header_row_num, header = header_info
@@ -1540,6 +1615,7 @@ def _pick_columns(
             for i, h in enumerate(norm_headers):
                 if any(tok in h for tok in ("dc bias", "bias", "voltage", "vdc", "v_dc")):
                     x_col = i
+                    x_matched = True
                     break
             cap_col: int | None = None
             pct_col: int | None = None
@@ -1553,44 +1629,67 @@ def _pick_columns(
             if cap_col is not None:
                 y_col = cap_col
                 y_is_pct_change = False
+                y_matched = True
             elif pct_col is not None:
                 y_col = pct_col
                 y_is_pct_change = True
+                y_matched = True
             elif fmt == CurveCsvFormat.MURATA and len(norm_headers) >= 2:
                 y_col = 1 if x_col == 0 else 0
                 y_is_pct_change = "%" in norm_headers[y_col]
+                y_matched = y_is_pct_change
         elif curve_type == CurveType.INDUCTOR_L_VS_I:
             for i, h in enumerate(norm_headers):
                 if any(tok in h for tok in ("current", "i_dc", "idc", "dc bias", "i (")):
                     x_col = i
+                    x_matched = True
                     break
             for i, h in enumerate(norm_headers):
                 if i != x_col and any(tok in h for tok in ("induct", "l (", "l [", "l_")):
                     y_col = i
+                    y_matched = True
                     break
         elif curve_type == CurveType.EFFICIENCY_VS_IOUT:
             for i, h in enumerate(norm_headers):
                 if any(tok in h for tok in ("iout", "i_out", "load", "current")):
                     x_col = i
+                    x_matched = True
                     break
             for i, h in enumerate(norm_headers):
                 if i != x_col and any(tok in h for tok in ("eff", "eta")):
                     y_col = i
+                    y_matched = True
                     break
         elif curve_type == CurveType.PSRR_VS_FREQ:
             for i, h in enumerate(norm_headers):
                 if any(tok in h for tok in ("freq", "hz")):
                     x_col = i
+                    x_matched = True
                     break
             for i, h in enumerate(norm_headers):
                 if i != x_col and any(tok in h for tok in ("psrr", "db", "rej")):
                     y_col = i
+                    y_matched = True
                     break
 
         if x_col < len(header):
             x_unit = _extract_header_unit(header[x_col], row_num=header_row_num)
         if y_col < len(header):
             y_unit = _extract_header_unit(header[y_col], row_num=header_row_num)
+
+        if curve_type != CurveType.CUSTOM and unit_info is None:
+            x_hdr_norm = norm_headers[x_col] if x_col < len(norm_headers) else ""
+            y_hdr_norm = norm_headers[y_col] if y_col < len(norm_headers) else ""
+            if not x_matched and x_unit is None and x_hdr_norm != "x":
+                raise CurveError(
+                    f"Unrecognized CSV x-axis header {header[x_col]!r} at row {header_row_num} "
+                    f"for {curve_type.value}; provide a recognized axis name or explicit unit."
+                )
+            if not y_matched and y_unit is None and y_hdr_norm != "y":
+                raise CurveError(
+                    f"Unrecognized CSV y-axis header {header[y_col]!r} at row {header_row_num} "
+                    f"for {curve_type.value}; provide a recognized axis name or explicit unit."
+                )
 
     if unit_info is not None:
         unit_row_num, unit_row = unit_info
@@ -1659,12 +1758,12 @@ def _pick_columns(
 def _validate_csv_preamble_identity(
     *,
     base_electrical_key: str,
-    csv_part_number: str | None,
-    csv_manufacturer: str | None,
+    declared_part_numbers: Sequence[tuple[int, str]],
+    declared_manufacturers: Sequence[tuple[int, str]],
     known_aliases: Iterable[tuple[str | None, str]] = (),
 ) -> None:
-    """Validate explicit CSV preamble part number & manufacturer against target identity."""
-    if not csv_part_number and not csv_manufacturer:
+    """Validate EVERY declared manufacturer & MPN against target and reject conflicts."""
+    if not declared_part_numbers and not declared_manufacturers:
         return
 
     raw_target = base_electrical_key.strip()
@@ -1678,13 +1777,18 @@ def _validate_csv_preamble_identity(
         target_mfr = None
         target_mpn = normalize_mpn(raw_target)
 
-    decl_mfr = (
-        canonicalize_manufacturer(csv_manufacturer)
-        if csv_manufacturer and csv_manufacturer.strip()
-        else None
-    )
-    if decl_mfr == "unknown":
-        decl_mfr = None
+    norm_mfrs: list[tuple[int, str]] = []
+    for row_num, raw_mfr in declared_manufacturers:
+        if not raw_mfr or not raw_mfr.strip():
+            continue
+        cm = canonicalize_manufacturer(raw_mfr)
+        if cm != "unknown":
+            norm_mfrs.append((row_num, cm))
+
+    norm_parts: list[tuple[int, str, str]] = []
+    for row_num, raw_part in declared_part_numbers:
+        if raw_part and raw_part.strip():
+            norm_parts.append((row_num, raw_part.strip(), normalize_mpn(raw_part)))
 
     norm_aliases: list[tuple[str | None, str]] = []
     for a_mfr, a_mpn in known_aliases:
@@ -1693,51 +1797,89 @@ def _validate_csv_preamble_identity(
             am = None
         norm_aliases.append((am, normalize_mpn(a_mpn)))
 
-    # 1. Check declared manufacturer against target manufacturer (allowing known alias match).
-    if decl_mfr and target_mfr and decl_mfr != target_mfr:
-        alias_mfr_match = False
-        if csv_part_number:
-            csv_mpn_norm = normalize_mpn(csv_part_number)
-            for a_mfr, a_mpn in norm_aliases:
-                if a_mpn == csv_mpn_norm and (a_mfr is None or a_mfr == decl_mfr):
-                    alias_mfr_match = True
-                    break
-        if not alias_mfr_match:
+    # 1. Reject conflicting manufacturer declarations within the same CSV (in any order).
+    resolved_decl_mfr: str | None = None
+    if norm_mfrs:
+        first_mfr_row, first_mfr = norm_mfrs[0]
+        for row_num, decl_mfr in norm_mfrs[1:]:
+            if decl_mfr != first_mfr:
+                raise CurveError(
+                    f"Conflicting CSV preamble manufacturer declarations: "
+                    f"{first_mfr!r} (row {first_mfr_row}) vs {decl_mfr!r} (row {row_num})."
+                )
+        resolved_decl_mfr = first_mfr
+
+    # 2. Validate EVERY declared manufacturer against target (allowing known DB alias match).
+    for row_num, decl_mfr in norm_mfrs:
+        if target_mfr and decl_mfr != target_mfr:
+            alias_mfr_match = False
+            if norm_parts:
+                alias_mfr_match = all(
+                    any(
+                        (a_mfr is None or a_mfr == decl_mfr)
+                        and (
+                            part_mpn == a_mpn
+                            or derive_base_electrical_key(a_mfr or decl_mfr, part_mpn).split(
+                                ":", 1
+                            )[1]
+                            == derive_base_electrical_key(a_mfr or decl_mfr, a_mpn).split(":", 1)[1]
+                        )
+                        for a_mfr, a_mpn in norm_aliases
+                    )
+                    for _p_row, _p_raw, part_mpn in norm_parts
+                )
+            if not alias_mfr_match:
+                raise CurveError(
+                    f"CSV preamble manufacturer {decl_mfr!r} (row {row_num}) does not match "
+                    f"target {base_electrical_key!r} (expected {target_mfr!r})."
+                )
+
+    # 3. Reject conflicting part-number declarations within the same CSV (in any order).
+    eff_mfr = resolved_decl_mfr or target_mfr or "unknown"
+    if len(norm_parts) >= 2:
+        first_part_row, first_part_raw, first_part_mpn = norm_parts[0]
+        first_derived = derive_base_electrical_key(eff_mfr, first_part_mpn).split(":", 1)[1]
+        for row_num, part_raw, part_mpn in norm_parts[1:]:
+            if part_mpn == first_part_mpn:
+                continue
+            part_derived = derive_base_electrical_key(eff_mfr, part_mpn).split(":", 1)[1]
+            if part_derived == first_derived:
+                continue
             raise CurveError(
-                f"CSV preamble manufacturer {decl_mfr!r} does not match target "
-                f"{base_electrical_key!r} (expected {target_mfr!r})."
+                f"Conflicting CSV preamble part declarations: "
+                f"{first_part_raw!r} (row {first_part_row}) vs {part_raw!r} (row {row_num})."
             )
 
-    # 2. Check declared part number / MPN against target canonical key / packaging variant / alias.
-    if csv_part_number and csv_part_number.strip():
-        csv_mpn = normalize_mpn(csv_part_number)
-        if csv_mpn == target_mpn:
-            return
-
-        eff_mfr = decl_mfr or target_mfr or "unknown"
-        csv_derived = derive_base_electrical_key(eff_mfr, csv_mpn).split(":", 1)[1]
-        target_derived = derive_base_electrical_key(target_mfr or eff_mfr, target_mpn).split(
-            ":", 1
-        )[1]
+    # 4. Validate EVERY declared part number against target canonical key, packaging variant,
+    #    or known DB alias.
+    target_derived = derive_base_electrical_key(target_mfr or eff_mfr, target_mpn).split(":", 1)[1]
+    for row_num, part_raw, part_mpn in norm_parts:
+        if part_mpn == target_mpn:
+            continue
+        csv_derived = derive_base_electrical_key(eff_mfr, part_mpn).split(":", 1)[1]
         if csv_derived == target_derived:
-            return
+            continue
 
+        matched_alias = False
         for a_mfr, a_mpn in norm_aliases:
-            if decl_mfr and a_mfr and decl_mfr != a_mfr:
+            if resolved_decl_mfr and a_mfr and resolved_decl_mfr != a_mfr:
                 continue
-            if csv_mpn == a_mpn:
-                return
+            if part_mpn == a_mpn:
+                matched_alias = True
+                break
             alias_mfr = a_mfr or eff_mfr
             if (
-                derive_base_electrical_key(alias_mfr, csv_mpn).split(":", 1)[1]
+                derive_base_electrical_key(alias_mfr, part_mpn).split(":", 1)[1]
                 == derive_base_electrical_key(alias_mfr, a_mpn).split(":", 1)[1]
             ):
-                return
+                matched_alias = True
+                break
 
-        raise CurveError(
-            f"CSV preamble declares part {csv_part_number!r} which does not match target "
-            f"{base_electrical_key!r}."
-        )
+        if not matched_alias:
+            raise CurveError(
+                f"CSV preamble declares part {part_raw!r} (row {row_num}) which does not match "
+                f"target {base_electrical_key!r}."
+            )
 
 
 def _collect_known_aliases_for_key(
@@ -1806,19 +1948,24 @@ def parse_curve_csv_text(
         raise CurveError("CSV content is empty.")
 
     rows = list(csv.reader(io.StringIO(cleaned)))
-    detected_fmt = _detect_csv_format(cleaned) if req_fmt == CurveCsvFormat.AUTO else req_fmt
-
     preamble_rows, header_info, unit_info, sample_rows = _parse_csv_table_structure(rows)
-    preamble_nom_cap, preamble_conds, preamble_meta = _extract_preamble_metadata(preamble_rows)
+    preamble_data = _extract_preamble_metadata(preamble_rows)
 
     _validate_csv_preamble_identity(
         base_electrical_key=base_electrical_key,
-        csv_part_number=preamble_meta.get("csv_part_number"),
-        csv_manufacturer=preamble_meta.get("csv_manufacturer"),
+        declared_part_numbers=preamble_data.declared_part_numbers,
+        declared_manufacturers=preamble_data.declared_manufacturers,
         known_aliases=known_aliases,
     )
 
-    eff_nom_cap = nominal_cap_f if nominal_cap_f is not None else preamble_nom_cap
+    export_banner_fmt: CurveCsvFormat | None = (
+        preamble_data.export_banners[0][1] if preamble_data.export_banners else None
+    )
+    detected_fmt = (
+        (export_banner_fmt or CurveCsvFormat.GENERIC) if req_fmt == CurveCsvFormat.AUTO else req_fmt
+    )
+
+    eff_nom_cap = nominal_cap_f if nominal_cap_f is not None else preamble_data.nominal_cap_f
 
     x_col, y_col, y_is_pct_change, x_unit_hint, y_unit_hint = _pick_columns(
         header_info,
@@ -1835,15 +1982,21 @@ def parse_curve_csv_text(
 
     x_key, default_x_si, exp_x_dim, y_key, default_y_si, exp_y_dim, _mode = CURVE_TYPE_DEFAULTS[ct]
 
+    expected_cols = (
+        len(header_info[1])
+        if header_info is not None
+        else (len(unit_info[1]) if unit_info is not None else 2)
+    )
+
     points: list[CurvePoint] = []
     resolved_x_unit = default_x_si
     resolved_y_unit = default_y_si
 
     for row_num, cells in sample_rows:
-        if header_info is not None and len(cells) > len(header_info[1]):
+        if len(cells) != expected_cols:
             raise CurveError(
-                f"Malformed CSV sample row {row_num}: expected at most "
-                f"{len(header_info[1])} columns, got {len(cells)}."
+                f"Malformed CSV sample row {row_num}: expected {expected_cols} columns, "
+                f"got {len(cells)}."
             )
         if any(_is_nonfinite_token(c) for c in cells):
             raise CurveError(f"Non-finite value in CSV sample row {row_num}: {cells!r}.")
@@ -1915,9 +2068,9 @@ def parse_curve_csv_text(
     if len(points) < 2:
         raise CurveError(f"Parsed fewer than 2 valid data points from CSV ({len(points)} found).")
 
-    merged_conds = {**preamble_conds, **(conditions_json or {})}
+    merged_conds = {**preamble_data.conditions, **(conditions_json or {})}
     meta = {
-        **preamble_meta,
+        **preamble_data.meta,
         "csv_format": detected_fmt.value,
         "point_count": len(points),
     }
@@ -1934,9 +2087,11 @@ def parse_curve_csv_text(
     ):
         explicit_vendor = None
 
-    if detected_fmt in _RECOGNIZED_VENDOR_FORMATS:
+    # Separate parser format selection from provenance trust: only a recognized vendor export
+    # banner in preamble rows or an explicit caller source_vendor grants MANUFACTURER_STRUCTURED.
+    if export_banner_fmt is not None:
         resolved_tier = SourceTier.MANUFACTURER_STRUCTURED
-        resolved_vendor: str | None = explicit_vendor or detected_fmt.value
+        resolved_vendor: str | None = explicit_vendor or export_banner_fmt.value
     elif explicit_vendor is not None:
         resolved_tier = SourceTier.MANUFACTURER_STRUCTURED
         resolved_vendor = explicit_vendor

@@ -785,3 +785,67 @@ def test_p1_5_stored_analytical_curve_and_generic_csv_trust_gates(
     )
     assert len(res_pass_trust.candidates) == 1
     assert res_pass_trust.candidates[0].verdict == ConstraintVerdict.PASS
+
+
+def test_r2_p1_5_incidental_vendor_comments_fail_strict_datasheet_verified_search(
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    tmp_path: Path,
+) -> None:
+    """R2 P1-5 integration: trailing/preamble incidental vendor comments fail strict trust gate."""
+    cases = [
+        (
+            "INC_TRAILING_TDK",
+            "Voltage (V),Capacitance (uF)\n0,10\n3.8,6\n# compare against TDK later\n",
+        ),
+        (
+            "INC_PREAMBLE_TDK",
+            "# compare against TDK later\nVoltage (V),Capacitance (uF)\n0,10\n3.8,6\n",
+        ),
+        (
+            "INC_PREAMBLE_MURATA",
+            "# note: see Murata later\nVoltage (V),Capacitance (uF)\n0,10\n3.8,6\n",
+        ),
+        (
+            "INC_PREAMBLE_KEMET",
+            "# compare with KEMET\nVoltage (V),Capacitance (uF)\n0,10\n3.8,6\n",
+        ),
+    ]
+
+    for mpn, csv_text in cases:
+        part = _seed_mlcc(
+            tmp_db,
+            manufacturer_norm="acme",
+            manufacturer_display="Acme",
+            mpn=mpn,
+            base_key=f"acme:{mpn}",
+            package_code="0402",
+            max_height_m=0.00055,
+            nominal_cap_f=10e-6,
+            voltage_rated_v=10.0,
+            dielectric="X5R",
+        )
+        csv_file = tmp_path / f"{mpn}.csv"
+        csv_file.write_text(csv_text, encoding="utf-8")
+
+        curve = import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            part.base_electrical_key,
+            csv_file,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            csv_format=CurveCsvFormat.AUTO,
+            package_code="0402",
+        )
+        assert curve.source_vendor is None, mpn
+        assert curve.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED, mpn
+
+        res_strict = search_parts(
+            tmp_db,
+            query=mpn,
+            where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF", "max_height_m <= 0.65mm"],
+            strict=True,
+            min_trust=SourceTier.DATASHEET_VERIFIED,
+            source="local",
+        )
+        assert res_strict.candidates == [], f"{mpn} should fail strict min_trust=datasheet_verified"
