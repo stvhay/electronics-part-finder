@@ -71,32 +71,58 @@ _BENIGN_SHORT_SLASH_PAIRS: frozenset[tuple[str, str]] = frozenset(
         ("0", "1"),
     }
 )
+_BENIGN_SIGNAL_SLASH_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("scl", "sda"),
+        ("sda", "scl"),
+        ("tx", "rx"),
+        ("rx", "tx"),
+        ("txd", "rxd"),
+        ("rxd", "txd"),
+        ("mosi", "miso"),
+        ("miso", "mosi"),
+        ("copi", "cipo"),
+        ("cipo", "copi"),
+        ("sdi", "sdo"),
+        ("sdo", "sdi"),
+        ("rts", "cts"),
+        ("cts", "rts"),
+        ("swdio", "swclk"),
+        ("swclk", "swdio"),
+        ("jtag", "swd"),
+        ("swd", "jtag"),
+        ("i2c", "spi"),
+        ("spi", "i2c"),
+        ("adc", "dac"),
+        ("dac", "adc"),
+        ("vdd", "vss"),
+        ("vcc", "gnd"),
+        ("vdd", "gnd"),
+        ("in", "out"),
+        ("out", "in"),
+        ("rd", "wr"),
+        ("wr", "rd"),
+        ("oe", "we"),
+        ("we", "oe"),
+        ("hi", "lo"),
+        ("on", "off"),
+        ("ac", "dc"),
+        ("dc", "ac"),
+        ("csi", "dsi"),
+        ("dp", "dm"),
+        ("dm", "dp"),
+        ("tms", "tck"),
+        ("tdi", "tdo"),
+    }
+)
+_PROSE_CONJUNCTIONS: frozenset[str] = frozenset({"and", "or", "with", "via", "plus", "vs"})
 _ABBREV_END_PUNCT = frozenset(",;:)]}>!?")
 _SENTENCE_PERIOD_FOLLOW = frozenset(",;:)]}>'\"!?")
+_OPEN_QUOTE_PREV = frozenset(",;:([{<=")
 
 
-def _is_inline_short_abbrev(text: str, seg_start: int, slash_idx: int, after_slash: int) -> bool:
-    """Detect benign 1-char/1-char abbreviations (I/O, R/W, N/A) after spaces in prose."""
-    seg1 = text[seg_start:slash_idx]
-    if " " not in seg1 and "\t" not in seg1:
-        return False
-    left_len = 0
-    p = slash_idx - 1
-    while p >= seg_start and text[p].isalnum():
-        left_len += 1
-        p -= 1
-    if left_len != 1 or (p >= seg_start and not text[p].isspace()):
-        return False
+def _token_ends_cleanly(text: str, q: int) -> bool:
     n = len(text)
-    right_len = 0
-    q = after_slash
-    while q < n and text[q].isalnum():
-        right_len += 1
-        q += 1
-    if right_len != 1:
-        return False
-    if (text[slash_idx - 1].lower(), text[after_slash].lower()) not in _BENIGN_SHORT_SLASH_PAIRS:
-        return False
     if q >= n or text[q].isspace() or text[q] in _ABBREV_END_PUNCT:
         return True
     return text[q] == "." and (
@@ -104,13 +130,95 @@ def _is_inline_short_abbrev(text: str, seg_start: int, slash_idx: int, after_sla
     )
 
 
+def _is_opening_single_quote(text: str, q: int, line_end: int) -> bool:
+    return (
+        q + 1 < line_end
+        and not text[q + 1].isspace()
+        and (q == 0 or text[q - 1].isspace() or text[q - 1] in _OPEN_QUOTE_PREV)
+    )
+
+
+def _is_closing_single_quote(text: str, q: int, line_end: int) -> bool:
+    if q == 0 or text[q - 1].isspace() or text[q - 1] in _OPEN_QUOTE_PREV:
+        return False
+    return (
+        q + 1 >= line_end
+        or text[q + 1].isspace()
+        or text[q + 1] in _ABBREV_END_PUNCT
+        or text[q + 1] == "."
+    )
+
+
+def _is_inline_prose_slash_pair(
+    text: str, seg_start: int, slash_idx: int, after_slash: int
+) -> bool:
+    """Detect benign EE slash notations (I/O, I/O-enabled, SCL/SDA, TX/RX) in prose."""
+    if after_slash != slash_idx + 1:
+        return False
+    seg1 = text[seg_start:slash_idx]
+    if " " not in seg1 and "\t" not in seg1:
+        return False
+    p = slash_idx - 1
+    while p >= seg_start and text[p].isalnum():
+        p -= 1
+    left_tok = text[p + 1 : slash_idx]
+    if not left_tok or p < seg_start or not text[p].isspace():
+        return False
+
+    n = len(text)
+    q = after_slash
+    while q < n and text[q].isalnum():
+        q += 1
+    right_tok = text[after_slash:q]
+    if not right_tok:
+        return False
+
+    pair_lower = (left_tok.lower(), right_tok.lower())
+    is_known_short = (
+        len(left_tok) == 1 and len(right_tok) == 1 and pair_lower in _BENIGN_SHORT_SLASH_PAIRS
+    )
+    is_known_signal = (
+        left_tok.isupper() and right_tok.isupper() and pair_lower in _BENIGN_SIGNAL_SLASH_PAIRS
+    )
+
+    if is_known_short or is_known_signal:
+        if _token_ends_cleanly(text, q):
+            return True
+        if q < n and text[q] == "-":
+            r = q + 1
+            while r < n and (text[r].isalnum() or text[r] == "-"):
+                r += 1
+            return r > q + 1 and _token_ends_cleanly(text, r)
+        return False
+
+    if (
+        2 <= len(left_tok) <= 5
+        and 2 <= len(right_tok) <= 5
+        and left_tok.isupper()
+        and right_tok.isupper()
+        and _token_ends_cleanly(text, q)
+    ):
+        w_end = p
+        while w_end >= seg_start and text[w_end].isspace():
+            w_end -= 1
+        w_start = w_end
+        while w_start >= seg_start and text[w_start].isalpha():
+            w_start -= 1
+        prev_word = text[w_start + 1 : w_end + 1].lower()
+        return prev_word in _PROSE_CONJUNCTIONS
+
+    return False
+
+
 def _has_embedded_posix_path(text: str) -> bool:
     """Linear-time O(N) detector for embedded POSIX absolute paths."""
     n = len(text)
     i = 0
     cached_line_end = -1
-    cached_pos = 0
-    cached_rem_quotes = 0
+    cached_next_slash = -2
+    cached_next_quote = -2
+    cached_close_end = -1
+    cached_close_result = -1
     while i < n:
         i = text.find("/", i)
         if i == -1:
@@ -137,17 +245,6 @@ def _has_embedded_posix_path(text: str) -> bool:
         opening_quote = (
             text[run_start - 1] if (run_start > 0 and text[run_start - 1] in "'\"`") else None
         )
-        rem_single_quotes = -1
-        if opening_quote == "'":
-            if i + 1 > cached_line_end:
-                nl = text.find("\n", i + 1)
-                cached_line_end = n if nl == -1 else nl
-                cached_rem_quotes = text.count("'", i + 1, cached_line_end)
-                cached_pos = i + 1
-            else:
-                cached_rem_quotes -= text.count("'", cached_pos, i + 1)
-                cached_pos = i + 1
-            rem_single_quotes = cached_rem_quotes
 
         j = i + 1
         paren_depth = 0
@@ -161,12 +258,44 @@ def _has_embedded_posix_path(text: str) -> bool:
                 if ch == opening_quote:
                     # Allow embedded/possessive apostrophes inside single-quoted paths.
                     if opening_quote == "'":
-                        rem_single_quotes -= 1
-                        if (j + 1 < n and text[j + 1].isalnum()) or (
-                            rem_single_quotes > 0 and rem_single_quotes % 2 == 1
-                        ):
+                        if j + 1 < n and text[j + 1].isalnum():
                             j += 1
                             continue
+                        if j > i + 1 and text[j - 1] in "sS" and j + 1 < n and text[j + 1] == " ":
+                            if j + 1 > cached_line_end:
+                                nl = text.find("\n", j + 1)
+                                cached_line_end = n if nl == -1 else nl
+                                cached_next_slash = -2
+                                cached_next_quote = -2
+                                cached_close_end = -1
+                                cached_close_result = -1
+                            if cached_next_slash == -2 or (
+                                cached_next_slash != -1 and cached_next_slash <= j
+                            ):
+                                cached_next_slash = text.find("/", j + 1, cached_line_end)
+                            if cached_next_quote == -2 or (
+                                cached_next_quote != -1 and cached_next_quote <= j
+                            ):
+                                cached_next_quote = text.find("'", j + 1, cached_line_end)
+                            if cached_next_slash > j and cached_next_quote > cached_next_slash:
+                                if cached_next_quote > cached_close_end:
+                                    q_scan = cached_next_quote
+                                    res = -1
+                                    while q_scan != -1:
+                                        if _is_opening_single_quote(text, q_scan, cached_line_end):
+                                            cached_close_end = q_scan
+                                            break
+                                        if _is_closing_single_quote(text, q_scan, cached_line_end):
+                                            res = q_scan
+                                            cached_close_end = q_scan
+                                            break
+                                        q_scan = text.find("'", q_scan + 1, cached_line_end)
+                                    else:
+                                        cached_close_end = cached_line_end
+                                    cached_close_result = res
+                                if cached_close_result > cached_next_slash:
+                                    j += 1
+                                    continue
                     next_i = j + 1
                     break
                 if ch == "/":
@@ -196,22 +325,27 @@ def _has_embedded_posix_path(text: str) -> bool:
                         break
                     paren_depth -= 1
                 elif ch == "/":
-                    if paren_depth > 0 and not text[j - 1].isspace():
-                        j += 1
-                        continue
+                    if paren_depth > 0:
+                        if text[j - 1].isalnum() or (j + 1 < n and text[j + 1].isspace()):
+                            j += 1
+                            continue
+                        next_i = j
+                        break
                     k = j
                     while k + 1 < n and text[k + 1] == "/":
                         k += 1
                     if (
                         j > i + 1
-                        and paren_depth == 0
                         and not text[j - 1].isspace()
                         and text[j - 1] not in ",;"
+                        and not (text[j - 1] == "'" and _is_opening_single_quote(text, j - 1, n))
                         and k + 1 < n
                         and not text[k + 1].isspace()
                         and text[k + 1] not in _POSIX_BAD_NEXT
-                        and not _is_inline_short_abbrev(text, i + 1, j, k + 1)
                     ):
+                        if _is_inline_prose_slash_pair(text, i + 1, j, k + 1):
+                            j = k + 1
+                            continue
                         return True
                     next_i = j
                     break

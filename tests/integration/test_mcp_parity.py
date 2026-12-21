@@ -3190,6 +3190,27 @@ def test_r9_embedded_space_absolute_paths_rejected_globally(
             '<!DOCTYPE Mcu SYSTEM "file:///Users/alice/private.dtd">\n'
             '<Mcu Package="QFN"><Pin Name="PA0" Position="1" Type="I/O"/></Mcu>\n',
         ),
+        (
+            "pinmux_csv",
+            "r14_paren_abs.csv",
+            "pin_number,pin_name,notes\n1,VDD,Active low /CS (/Users/alice/private.pdf)\n",
+        ),
+        (
+            "pinmux_xml",
+            "r14_xml_paren_abs.xml",
+            "<!-- Active low /CS (/Users/alice/private.pdf) -->\n"
+            '<Mcu Package="QFN"><Pin Name="PA0" Position="1" Type="I/O"/></Mcu>\n',
+        ),
+        (
+            "pinmux_csv",
+            "r14_mid_abbrev.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /Project I/O Files/private.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r14_quoted_possessive_trailing.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: '/Clients' Files/private.pdf' (Bob's copy)\n",
+        ),
     ]
     for fmt, fname, content in cases:
         fpath = tmp_path / fname
@@ -3258,6 +3279,16 @@ def test_r9_embedded_space_absolute_paths_rejected_globally(
             "QFN-CS-RW",
             "r13_cs_rw_dot.csv",
             "pin_number,pin_name,notes\n1,VDD,Active low /CS and R/W.\n",
+        ),
+        (
+            "QFN-CS-IO-HYPHEN",
+            "r14_cs_io_enabled.csv",
+            "pin_number,pin_name,notes\n1,VDD,Active low /CS and I/O-enabled\n",
+        ),
+        (
+            "QFN-CS-SCL-SDA",
+            "r14_cs_scl_sda.csv",
+            "pin_number,pin_name,notes\n1,VDD,Active low /CS and SCL/SDA\n",
         ),
     ):
         fpath = tmp_path / fname
