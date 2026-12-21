@@ -202,6 +202,10 @@ def test_private_path_regex_avoids_https_and_embedded_substring_false_positives(
         "use /reset or /enable pin",
         "Active low /CS and /RST signals",
         "Active low /CS (I/O)",
+        "Active low /CS, /RST",
+        "Active low /CS,/RST",
+        "'/CS' and I/O",
+        "(see /CS) and foo/bar",
     ):
         assert contains_private_path(allowed) is False, allowed
     assert contains_private_path("see https://example.com and /Users/alice/secret") is True
@@ -229,5 +233,22 @@ def test_private_path_regex_avoids_https_and_embedded_substring_false_positives(
         "Source: /NDA Files/private/secret",
         'Source: "/NDA, Inc/private.pdf"',
         "https://example.org/pinout.pdf,Source:/Users/Alice Smith/private.pdf",
+        "Source: /NDA, Inc/private.pdf",
+        "Source: /O'Brien/private.pdf",
+        "Source: /NDA Files (Rev A (draft))/private.pdf",
+        "Active low /CS (I/O) and /Users/alice/secret",
     ):
         assert contains_private_path(leaked) is True, leaked
+
+
+def test_contains_private_path_linear_time_no_backtracking() -> None:
+    import time
+
+    for sample in (
+        "Active low /" + "A" * 32,
+        "Active low /" + "A" * 50_000,
+        "Active low /" + "(" * 5_000 + "a" + ")" * 5_000,
+    ):
+        t0 = time.monotonic()
+        assert contains_private_path(sample) is False
+        assert time.monotonic() - t0 < 0.5

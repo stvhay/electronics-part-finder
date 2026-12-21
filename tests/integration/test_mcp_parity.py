@@ -3123,6 +3123,21 @@ def test_r9_embedded_space_absolute_paths_rejected_globally(
             "r10_nested.csv",
             "pin_number,pin_name,notes\n1,VDD,Source: /NDA Files/private/secret\n",
         ),
+        (
+            "pinmux_csv",
+            "r11_comma.csv",
+            'pin_number,pin_name,notes\n1,VDD,"Source: /NDA, Inc/private.pdf"\n',
+        ),
+        (
+            "pinmux_csv",
+            "r11_apostrophe.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /O'Brien/private.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r11_nested_parens.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /NDA Files (Rev A (draft))/private.pdf\n",
+        ),
     ]
     for fmt, fname, content in cases:
         fpath = tmp_path / fname
@@ -3162,3 +3177,36 @@ def test_r9_embedded_space_absolute_paths_rejected_globally(
         assert int(gdb.connection.execute("SELECT COUNT(*) FROM pin_records").fetchone()[0]) == (
             before_pins
         )
+
+    # Benign long token after single slash completes immediately without backtracking stall.
+    import time
+
+    benign_long = tmp_path / "r11_benign_long.csv"
+    benign_long.write_text(
+        f"pin_number,pin_name,notes\n1,VDD,Active low /{'A' * 64}\n",
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    ok_long = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "pinmap",
+                "import",
+                "BSS138W",
+                "--scope",
+                "global",
+                "--package",
+                "QFN-LONG",
+                "--format",
+                "pinmux_csv",
+                "--file",
+                str(benign_long),
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    assert time.monotonic() - t0 < 2.0
+    assert ok_long["ok"] is True

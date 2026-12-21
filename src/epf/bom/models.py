@@ -45,22 +45,91 @@ _HTTP_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Deterministic O(N) building blocks for embedded POSIX absolute paths (spaces, Unicode, parens).
-_POSIX_SEG_TOKEN = r"(?:[^\s/\\'\"`<>|;,()]+|\([^)\r\n/\\'\"`<>|;,]+\))+"
-_POSIX_DIR = rf"{_POSIX_SEG_TOKEN}(?: +{_POSIX_SEG_TOKEN})*"
-
-# Pattern matching private local paths (POSIX/Windows absolute, ~/, ../, UNC, file:/, .epf/).
+# Pattern matching non-POSIX/explicit-scheme private paths (file:/, ~/, ../, UNC, drive, .epf/).
 _PRIVATE_PATH_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_])file:/+[^\s'\"`<>]+|"
     r"(?<![A-Za-z0-9_])~[/\\][^\s'\"`<>]+|"
     r"(?<![A-Za-z0-9._-])\.\.[/\\][^\s'\"`<>]+|"
     r"\\\\[^\s'\"`<>\\]+\\[^\s'\"`<>]+|"
-    rf"(?<![\w./\\-])/{_POSIX_DIR}/{_POSIX_SEG_TOKEN}|"
-    r"(?<=['\"`])/[^\r\n/\\'\"`<>]+/[^\r\n'\"`<>]+(?=['\"`])|"
     r"(?<![A-Za-z0-9_])[A-Za-z]:[/\\][^\s'\"`<>]+|"
     r"(?<![A-Za-z0-9_])\.epf[/\\][^\s'\"`<>]+)",
     re.IGNORECASE,
 )
+
+_POSIX_START_FORBIDDEN_PREV = frozenset("._/\\-")
+_POSIX_UNQUOTED_STOP = frozenset('\r\n\\<>|;"`')
+_POSIX_BAD_NEXT = frozenset("/\\<>|;\"'`\r\n")
+
+
+def _has_embedded_posix_path(text: str) -> bool:
+    """Linear-time O(N) detector for embedded POSIX absolute paths."""
+    n = len(text)
+    i = 0
+    while i < n:
+        i = text.find("/", i)
+        if i == -1:
+            return False
+        if i + 1 >= n or text[i + 1].isspace() or text[i + 1] in _POSIX_BAD_NEXT:
+            i += 1
+            continue
+        if i > 0 and (text[i - 1].isalnum() or text[i - 1] in _POSIX_START_FORBIDDEN_PREV):
+            i += 1
+            continue
+
+        opening_quote = text[i - 1] if (i > 0 and text[i - 1] in "'\"`") else None
+        j = i + 1
+        paren_depth = 0
+        next_i = n
+        while j < n:
+            ch = text[j]
+            if opening_quote is not None:
+                if ch == opening_quote or ch in "\r\n":
+                    next_i = j + 1
+                    break
+                if ch == "/":
+                    if (
+                        j > i + 1
+                        and not text[j - 1].isspace()
+                        and j + 1 < n
+                        and text[j + 1] != opening_quote
+                        and not text[j + 1].isspace()
+                        and text[j + 1] not in "/\\\r\n"
+                    ):
+                        return True
+                    next_i = j
+                    break
+            else:
+                if ch in _POSIX_UNQUOTED_STOP:
+                    next_i = j + 1
+                    break
+                if ch == "'" and (j + 1 >= n or text[j + 1].isspace() or text[j + 1] in ",;)]}>"):
+                    next_i = j + 1
+                    break
+                if ch == "(":
+                    paren_depth += 1
+                elif ch == ")":
+                    if paren_depth == 0:
+                        next_i = j + 1
+                        break
+                    paren_depth -= 1
+                elif ch == "/":
+                    if (
+                        j > i + 1
+                        and paren_depth == 0
+                        and not text[j - 1].isspace()
+                        and text[j - 1] not in ",;"
+                        and j + 1 < n
+                        and not text[j + 1].isspace()
+                        and text[j + 1] not in _POSIX_BAD_NEXT
+                    ):
+                        return True
+                    next_i = j
+                    break
+            j += 1
+        else:
+            return False
+        i = next_i
+    return False
 
 
 def contains_private_path(value: str) -> bool:
@@ -70,7 +139,7 @@ def contains_private_path(value: str) -> bool:
     if Path(value.strip()).is_absolute():
         return True
     cleaned = _HTTP_URL_RE.sub(" ", value)
-    return bool(_PRIVATE_PATH_RE.search(cleaned))
+    return bool(_PRIVATE_PATH_RE.search(cleaned)) or _has_embedded_posix_path(cleaned)
 
 
 def sanitize_private_text(
