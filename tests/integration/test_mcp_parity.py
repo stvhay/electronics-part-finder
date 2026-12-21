@@ -3049,3 +3049,86 @@ def test_r7_pinmap_import_adjacent_url_csv_cell_isolation(
         assert res["ok"] is True, tag
         assert res["data"]["blob_sha256"] == good_sha
         assert global_blobs.exists(good_sha)
+
+
+def test_r9_embedded_space_absolute_paths_rejected_globally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    proj_root: Path = ctx["proj_root"]
+    global_blobs = BlobStore(ctx["home"] / "blobs")
+
+    with Database(ctx["global_db_path"], read_only=True) as gdb:
+        before_blobs = int(gdb.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+        before_pinmaps = int(gdb.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0])
+        before_pins = int(gdb.connection.execute("SELECT COUNT(*) FROM pin_records").fetchone()[0])
+
+    cases = [
+        (
+            "pinmux_csv",
+            "r9_notes.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /NDA Files/private.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r9_comment.csv",
+            "# Source: /NDA Files/private.pdf\npin_number,pin_name\n1,VDD\n",
+        ),
+        (
+            "pinmux_csv",
+            "r9_quoted.csv",
+            'pin_number,pin_name,notes\n1,VDD, "/NDA Files/private.pdf"\n',
+        ),
+        (
+            "pinmux_xml",
+            "r9_xml_comment.xml",
+            '<!-- Source: /NDA Files/private.pdf -->\n<Mcu Package="QFN">'
+            '<Pin Name="PA0" Position="1" Type="I/O"/></Mcu>\n',
+        ),
+        (
+            "pinmux_xml",
+            "r9_xml_attr.xml",
+            '<Mcu Package="QFN"><Pin Name="PA0" Position="1" Type="I/O" '
+            'vendor_link="Source: /NDA Files/private.pdf"/></Mcu>\n',
+        ),
+    ]
+    for fmt, fname, content in cases:
+        fpath = tmp_path / fname
+        fpath.write_text(content, encoding="utf-8")
+        fsha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        res = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "pinmap",
+                    "import",
+                    "BSS138W",
+                    "--scope",
+                    "global",
+                    "--package",
+                    "QFN",
+                    "--format",
+                    fmt,
+                    "--file",
+                    str(fpath),
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            ).output
+        )
+        assert res["ok"] is False, fname
+        assert not global_blobs.exists(fsha), fname
+
+    with Database(ctx["global_db_path"], read_only=True) as gdb:
+        assert int(gdb.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == (
+            before_blobs
+        )
+        assert int(gdb.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0]) == (
+            before_pinmaps
+        )
+        assert int(gdb.connection.execute("SELECT COUNT(*) FROM pin_records").fetchone()[0]) == (
+            before_pins
+        )
