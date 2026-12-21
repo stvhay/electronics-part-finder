@@ -612,3 +612,65 @@ def test_merge_overlay_downgrades_weakest_contributing_tier_and_verification(
     merged_seq = merge_pinmap_overlay(base, seq_overlay)
     assert merged_seq.primary_source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
     assert merged_seq.verification_status == VerificationStatus.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "target_status",
+    [VerificationStatus.HUMAN_VERIFIED, VerificationStatus.CROSS_CHECKED],
+)
+def test_fu011_verify_pinmap_promotes_llm_unverified_and_analytical_estimate_consistently(
+    tmp_db: Database,
+    target_status: VerificationStatus,
+) -> None:
+    """FU-011: HUMAN_VERIFIED and CROSS_CHECKED promote both LLM-unverified and analytical tiers."""
+    pm = PinMap(
+        base_electrical_key=f"demo:EST_{target_status.value}",
+        package_code="QFN-4",
+        primary_source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+        verification_status=VerificationStatus.UNVERIFIED,
+        pins=[
+            PinRecord(
+                pin_number="1",
+                pin_name="VIN",
+                direction=PinDirection.POWER_IN,
+                source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+            ),
+            PinRecord(
+                pin_number="2",
+                pin_name="EN",
+                direction=PinDirection.IN,
+                source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+            ),
+            PinRecord(
+                pin_number="3",
+                pin_name="SW",
+                direction=PinDirection.POWER_OUT,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            ),
+            PinRecord(
+                pin_number="4",
+                pin_name="GND",
+                direction=PinDirection.POWER_IN,
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+            ),
+        ],
+    )
+    saved = upsert_pinmap(tmp_db, pm)
+
+    # Keeping status UNVERIFIED does not promote any tiers.
+    still_unv = verify_pinmap(tmp_db, saved.pinmap_id, status=VerificationStatus.UNVERIFIED)
+    assert still_unv.primary_source_tier == SourceTier.ANALYTICAL_ESTIMATE
+    assert {p.pin_number: p.source_tier for p in still_unv.pins}["1"] == (
+        SourceTier.ANALYTICAL_ESTIMATE
+    )
+
+    # Promoting via HUMAN_VERIFIED or CROSS_CHECKED promotes both weak tiers to DATASHEET_VERIFIED
+    # while preserving higher tiers.
+    verified = verify_pinmap(tmp_db, saved.pinmap_id, status=target_status)
+    assert verified.verification_status == target_status
+    assert verified.primary_source_tier == SourceTier.DATASHEET_VERIFIED
+    by_pin = {p.pin_number: p.source_tier for p in verified.pins}
+    assert by_pin["1"] == SourceTier.DATASHEET_VERIFIED
+    assert by_pin["2"] == SourceTier.DATASHEET_VERIFIED
+    assert by_pin["3"] == SourceTier.MANUFACTURER_STRUCTURED
+    assert by_pin["4"] == SourceTier.DATASHEET_VERIFIED

@@ -187,11 +187,13 @@ def _open_read_dbs(
     global_db_path: Path,
     project_db_path: Path,
     scope: Scope | None,
+    *,
+    include_global_for_identity: bool = False,
 ) -> tuple[Database | None, Database | None]:
     """Open existing global/project SQLite DBs strictly read-only without creating files."""
     global_db: Database | None = None
     project_db: Database | None = None
-    if scope != Scope.PROJECT and global_db_path.is_file():
+    if (scope != Scope.PROJECT or include_global_for_identity) and global_db_path.is_file():
         global_db = Database(global_db_path, read_only=True)
     if scope != Scope.GLOBAL and project_db_path.is_file():
         project_db = Database(project_db_path, read_only=True)
@@ -541,15 +543,21 @@ def curve_list(
     global_db: Database | None = None
     project_db: Database | None = None
     try:
-        global_db, project_db = _open_read_dbs(global_db_path, project_db_path, resolved_scope)
+        global_db, project_db = _open_read_dbs(
+            global_db_path,
+            project_db_path,
+            resolved_scope,
+            include_global_for_identity=True,
+        )
         key, eff_pkg = _resolve_target_for_read(
             mpn,
             package=package,
             global_db=global_db,
             project_db=project_db,
         )
+        artifact_global_db = None if resolved_scope == Scope.PROJECT else global_db
         curves = list_curves(
-            global_db,
+            artifact_global_db,
             key,
             project_db=project_db,
             curve_type=ct,
@@ -652,6 +660,17 @@ def curve_get(
     try:
         global_db, project_db = _open_read_dbs(global_db_path, project_db_path, resolved_scope)
         curve = get_curve(global_db, curve_id, project_db=project_db, scope=resolved_scope)
+    except CurveError as exc:
+        emit_envelope(
+            {"error": str(exc), "curve_id": curve_id},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
     except sqlite3.DatabaseError as exc:
         emit_envelope(
             {"error": str(exc)},
@@ -763,15 +782,21 @@ def curve_eval(
     global_db: Database | None = None
     project_db: Database | None = None
     try:
-        global_db, project_db = _open_read_dbs(global_db_path, project_db_path, resolved_scope)
+        global_db, project_db = _open_read_dbs(
+            global_db_path,
+            project_db_path,
+            resolved_scope,
+            include_global_for_identity=True,
+        )
         key, eff_pkg = _resolve_target_for_read(
             mpn,
             package=package,
             global_db=global_db,
             project_db=project_db,
         )
+        artifact_global_db = None if resolved_scope == Scope.PROJECT else global_db
         curves = list_curves(
-            global_db,
+            artifact_global_db,
             key,
             project_db=project_db,
             curve_type=ct,
@@ -1079,15 +1104,21 @@ def model_list(
     global_db: Database | None = None
     project_db: Database | None = None
     try:
-        global_db, project_db = _open_read_dbs(global_db_path, project_db_path, resolved_scope)
+        global_db, project_db = _open_read_dbs(
+            global_db_path,
+            project_db_path,
+            resolved_scope,
+            include_global_for_identity=True,
+        )
         key, eff_pkg = _resolve_target_for_read(
             mpn,
             package=package,
             global_db=global_db,
             project_db=project_db,
         )
+        artifact_global_db = None if resolved_scope == Scope.PROJECT else global_db
         models = list_simulation_models(
-            global_db,
+            artifact_global_db,
             key,
             project_db=project_db,
             model_type=mtype,
