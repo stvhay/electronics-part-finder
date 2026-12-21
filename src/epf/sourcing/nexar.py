@@ -39,7 +39,12 @@ from epf.core.units import (
     derive_base_electrical_key,
     normalize_mpn,
 )
-from epf.sourcing.arrow import redact_http_logs, scrub_provider_payload, scrub_provider_text
+from epf.sourcing.arrow import (
+    redact_http_logs,
+    scrub_provider_payload,
+    scrub_provider_text,
+    suppress_http_logs,
+)
 from epf.sourcing.base import (
     MissingCredentialsError,
     PartCandidate,
@@ -144,7 +149,26 @@ class _CachedToken:
 
 
 def _sanitize_text(text: str, secrets: Sequence[str]) -> str:
-    return scrub_provider_text(text, secrets)
+    return scrub_provider_text(text, secrets, min_secret_len=1)
+
+
+def _sanitize_payload(payload: Any, secrets: Sequence[str]) -> Any:
+    return scrub_provider_payload(payload, secrets, drop_sensitive_keys=True, min_secret_len=1)
+
+
+def _scrub_free_text(raw: Any, secrets: Sequence[str]) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    cleaned = scrub_provider_text(text, secrets, min_secret_len=1).strip()
+    return cleaned or None
+
+
+def _scrub_identity_text(raw: Any, secrets: Sequence[str]) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    return scrub_provider_text(text, secrets, min_secret_len=4).strip()
 
 
 def _parse_nexar_identifier(ident: str) -> tuple[str | None, str]:
@@ -455,16 +479,18 @@ class NexarAdapter:
         if not force_refresh:
             if self._is_token_fresh(self._cached_token):
                 assert self._cached_token is not None
+                self._seen_tokens.add(self._cached_token.access_token.reveal())
                 return self._cached_token.access_token
             file_tok = self._load_token_from_file()
             if self._is_token_fresh(file_tok):
                 self._cached_token = file_tok
                 assert file_tok is not None
+                self._seen_tokens.add(file_tok.access_token.reveal())
                 return file_tok.access_token
 
         oauth_secrets = [client_id.reveal(), client_secret.reveal(), *self._seen_tokens]
         try:
-            with redact_http_logs(oauth_secrets):
+            with suppress_http_logs(), redact_http_logs(oauth_secrets):
                 resp = self._http.post(
                     self.token_url,
                     data={
@@ -563,6 +589,7 @@ class NexarAdapter:
             expires_at=expires_at,
         )
         self._cached_token = cached
+        self._seen_tokens.add(access_token)
         self._save_token_to_file(cached)
         return cached.access_token
 
@@ -574,7 +601,7 @@ class NexarAdapter:
         self,
         query: str,
         variables: dict[str, Any],
-    ) -> tuple[dict[str, Any], QuotaEntry, list[str]]:
+    ) -> tuple[dict[str, Any], QuotaEntry, list[str], list[str]]:
         pre_warnings = self.budgeter.check_before_request(NEXAR_PROVIDER)
         client_id, client_secret = self._resolve_credentials()
         token = self._get_access_token(client_id, client_secret)
@@ -618,7 +645,10 @@ class NexarAdapter:
         quota, post_warnings, retry_after_s = self.budgeter.record_response(
             NEXAR_PROVIDER, resp.status_code, resp.headers
         )
-        warnings = list(dict.fromkeys([WARN_NEXAR_EVAL_LIMIT, *pre_warnings, *post_warnings]))
+        warnings = [
+            _sanitize_text(w, secrets)
+            for w in dict.fromkeys([WARN_NEXAR_EVAL_LIMIT, *pre_warnings, *post_warnings])
+        ]
 
         if resp.status_code == 429:
             raise QuotaExhaustedError(
@@ -686,32 +716,36 @@ class NexarAdapter:
                 "Nexar GraphQL response omitted 'data' object.",
                 status_code=resp.status_code,
             )
-        sanitized_data = scrub_provider_payload(data, secrets)
-        assert isinstance(sanitized_data, dict)
-        return sanitized_data, quota, warnings
+        return data, quota, warnings, secrets
 
     def _parse_part(
         self,
         raw_part: Mapping[str, Any],
         *,
         include_raw: bool = False,
+        secrets: Sequence[str] = (),
     ) -> PartCandidate:
         now = self._now()
-        mpn_display = str(raw_part.get("mpn") or "").strip()
+        mpn_display = _scrub_identity_text(raw_part.get("mpn"), secrets)
         mpn_norm = normalize_mpn(mpn_display)
         mfr_obj = raw_part.get("manufacturer")
         mfr_display = (
-            str(mfr_obj.get("name") or "").strip() if isinstance(mfr_obj, Mapping) else ""
+            _scrub_identity_text(mfr_obj.get("name"), secrets)
+            if isinstance(mfr_obj, Mapping)
+            else ""
         ) or "unknown"
         mfr_norm = canonicalize_manufacturer(mfr_display)
-        desc = str(raw_part.get("shortDescription") or "").strip() or None
+        desc = _scrub_free_text(raw_part.get("shortDescription"), secrets)
         ds_obj = raw_part.get("bestDatasheet")
-        ds_url = str(ds_obj.get("url") or "").strip() if isinstance(ds_obj, Mapping) else None
+        ds_url = (
+            _scrub_free_text(ds_obj.get("url"), secrets) if isinstance(ds_obj, Mapping) else None
+        )
         specs_raw = raw_part.get("specs")
         specs = (
             [s for s in specs_raw if isinstance(s, Mapping)] if isinstance(specs_raw, list) else []
         )
-        package_code = _extract_package_code(specs)
+        pkg_raw = _extract_package_code(specs)
+        package_code = _scrub_identity_text(pkg_raw, secrets) or None if pkg_raw else None
         lifecycle = _infer_lifecycle(specs)
 
         base_key = derive_base_electrical_key(mfr_norm, mpn_norm, None)
@@ -724,7 +758,7 @@ class NexarAdapter:
             scope=Scope.GLOBAL,
             lifecycle_status=lifecycle,
             package_code=package_code,
-            primary_datasheet_url=ds_url or None,
+            primary_datasheet_url=ds_url,
             description=desc,
             created_at=now,
             updated_at=now,
@@ -738,7 +772,9 @@ class NexarAdapter:
                     continue
                 comp = seller.get("company")
                 seller_name = (
-                    str(comp.get("name") or "").strip() if isinstance(comp, Mapping) else ""
+                    _scrub_identity_text(comp.get("name"), secrets)
+                    if isinstance(comp, Mapping)
+                    else ""
                 )
                 seller_offers = seller.get("offers")
                 if not isinstance(seller_offers, list):
@@ -746,7 +782,7 @@ class NexarAdapter:
                 for off in seller_offers:
                     if not isinstance(off, Mapping):
                         continue
-                    sku_raw = str(off.get("sku") or mpn_display).strip()
+                    sku_raw = _scrub_identity_text(off.get("sku"), secrets) or mpn_display
                     sku = f"{seller_name}:{sku_raw}" if seller_name else sku_raw
                     if not sku:
                         continue
@@ -763,7 +799,9 @@ class NexarAdapter:
                                 PriceBreak(
                                     qty=_parse_positive_int(pb.get("quantity"), default=1),
                                     unit_price=dec,
-                                    currency=str(pb.get("currency") or "USD").strip().upper(),
+                                    currency=(
+                                        _scrub_identity_text(pb.get("currency"), secrets) or "USD"
+                                    ).upper(),
                                 )
                             )
                     price_breaks.sort(key=lambda b: b.qty)
@@ -785,7 +823,7 @@ class NexarAdapter:
                             lead_time_weeks=lead_weeks,
                             price_breaks=price_breaks,
                             pcba_tier=PcbaTier.NONE,
-                            product_url=str(off.get("clickUrl") or "").strip() or None,
+                            product_url=_scrub_free_text(off.get("clickUrl"), secrets),
                             fetched_at=now,
                             ttl_seconds=self.offer_ttl_seconds,
                         )
@@ -810,12 +848,13 @@ class NexarAdapter:
                 )
             )
 
+        sanitized_raw = _sanitize_payload(dict(raw_part), secrets) if include_raw else None
         return PartCandidate(
             part=part,
             offers=offers,
             claims=claims,
             warnings=[WARN_NEXAR_EVAL_LIMIT],
-            raw_payload=dict(raw_part) if include_raw else None,
+            raw_payload=sanitized_raw if isinstance(sanitized_raw, dict) else None,
         )
 
     def search(self, request: SearchRequest) -> SearchResult:
@@ -828,17 +867,18 @@ class NexarAdapter:
                 warnings=[WARN_NEXAR_EVAL_LIMIT],
             )
 
-        data, quota, warnings = self._graphql_request(
+        data, quota, warnings, secrets = self._graphql_request(
             _SUP_SEARCH_QUERY,
             {"q": query, "limit": min(request.limit, 100), "start": request.offset},
         )
+        sanitized_data = _sanitize_payload(data, secrets) if request.raw else None
         search_node = data.get("supSearchMpn")
         if not isinstance(search_node, Mapping):
             return SearchResult(
                 provider=NEXAR_PROVIDER,
                 quota=quota,
                 warnings=warnings,
-                raw_payload=data if request.raw else None,
+                raw_payload=sanitized_data if isinstance(sanitized_data, dict) else None,
             )
 
         results = search_node.get("results")
@@ -849,7 +889,9 @@ class NexarAdapter:
                     continue
                 part_obj = entry.get("part")
                 if isinstance(part_obj, Mapping):
-                    candidates.append(self._parse_part(part_obj, include_raw=request.raw))
+                    candidates.append(
+                        self._parse_part(part_obj, include_raw=request.raw, secrets=secrets)
+                    )
 
         if request.in_stock_only:
             candidates = [c for c in candidates if any(o.stock_qty > 0 for o in c.offers)]
@@ -861,7 +903,7 @@ class NexarAdapter:
             total_count=max(0, hits),
             quota=quota,
             warnings=warnings,
-            raw_payload=data if request.raw else None,
+            raw_payload=sanitized_data if isinstance(sanitized_data, dict) else None,
         )
 
     def _match_parts_exact(
@@ -870,45 +912,52 @@ class NexarAdapter:
         raw_parts: Sequence[Mapping[str, Any]],
         *,
         include_raw: bool = False,
-    ) -> tuple[PartCandidate | None, list[DistributorOffer], str | None, bool]:
+        secrets: Sequence[str] = (),
+    ) -> tuple[
+        PartCandidate | None, list[DistributorOffer], Mapping[str, Any] | None, str | None, bool
+    ]:
         """Match ``ident`` strictly by seller-qualified SKU, exact SKU, or normalized MPN.
 
-        Returns ``(candidate, matching_offers, error_detail, is_ambiguous)``.
+        Returns ``(candidate, matching_offers, matched_raw_part, error_detail, is_ambiguous)``.
         """
         req_seller, req_val = _parse_nexar_identifier(ident)
         req_val_upper = req_val.upper()
         req_mpn_norm = normalize_mpn(req_val)
 
-        parsed = [self._parse_part(p, include_raw=include_raw) for p in raw_parts]
+        parsed = [
+            (self._parse_part(p, include_raw=include_raw, secrets=secrets), p) for p in raw_parts
+        ]
         if req_seller is not None:
             expected_qual = f"{req_seller}:{req_val}".upper()
-            qual_matches: list[tuple[PartCandidate, list[DistributorOffer]]] = []
-            for cand in parsed:
+            qual_matches: list[tuple[PartCandidate, list[DistributorOffer], Mapping[str, Any]]] = []
+            for cand, raw_p in parsed:
                 hits = [
                     o for o in cand.offers if o.distributor_sku.strip().upper() == expected_qual
                 ]
                 if hits:
-                    qual_matches.append((cand, hits))
+                    qual_matches.append((cand, hits, raw_p))
             if not qual_matches:
                 return (
                     None,
                     [],
+                    None,
                     f"No exact seller-qualified SKU match on Nexar for {ident!r}.",
                     False,
                 )
-            if len({c.part.manufacturer_norm for c, _ in qual_matches}) > 1:
+            if len({c.part.manufacturer_norm for c, _, _ in qual_matches}) > 1:
                 return (
                     None,
                     [],
+                    None,
                     f"Ambiguous multi-manufacturer SKU match on Nexar for {ident!r}.",
                     True,
                 )
-            cand0, offers0 = qual_matches[0]
-            return cand0, offers0, None, False
+            cand0, offers0, raw0 = qual_matches[0]
+            return cand0, offers0, raw0, None, False
 
-        sku_matches: list[tuple[PartCandidate, list[DistributorOffer]]] = []
-        mpn_matches: list[PartCandidate] = []
-        for cand in parsed:
+        sku_matches: list[tuple[PartCandidate, list[DistributorOffer], Mapping[str, Any]]] = []
+        mpn_matches: list[tuple[PartCandidate, Mapping[str, Any]]] = []
+        for cand, raw_p in parsed:
             sku_hits = [
                 o
                 for o in cand.offers
@@ -919,17 +968,18 @@ class NexarAdapter:
                 )
             ]
             if sku_hits:
-                sku_matches.append((cand, sku_hits))
+                sku_matches.append((cand, sku_hits, raw_p))
             elif cand.part.mpn_norm == req_mpn_norm:
-                mpn_matches.append(cand)
+                mpn_matches.append((cand, raw_p))
 
-        all_mfrs = {c.part.manufacturer_norm for c, _ in sku_matches} | {
-            c.part.manufacturer_norm for c in mpn_matches
+        all_mfrs = {c.part.manufacturer_norm for c, _, _ in sku_matches} | {
+            c.part.manufacturer_norm for c, _ in mpn_matches
         }
         if len(all_mfrs) > 1:
             return (
                 None,
                 [],
+                None,
                 (
                     f"Ambiguous multi-manufacturer match on Nexar for {ident!r} "
                     f"({', '.join(sorted(all_mfrs))})."
@@ -938,16 +988,21 @@ class NexarAdapter:
             )
 
         if sku_matches:
-            cand0, offers0 = sku_matches[0]
-            return cand0, offers0, None, False
+            cand0, offers0, raw0 = sku_matches[0]
+            return cand0, offers0, raw0, None, False
 
         if mpn_matches:
-            return mpn_matches[0], list(mpn_matches[0].offers), None, False
+            cand0, raw0 = mpn_matches[0]
+            return cand0, list(cand0.offers), raw0, None, False
 
-        return None, [], f"No exact MPN or SKU match on Nexar for {ident!r}.", False
+        return None, [], None, f"No exact MPN or SKU match on Nexar for {ident!r}.", False
 
-    def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
-        """Fetch part details via GraphQL ``supMultiMatch`` with exact identity matching."""
+    def _get_part_with_raw(
+        self,
+        mpn_or_sku: str,
+        *,
+        raw: bool = False,
+    ) -> tuple[PartDetailsResult, Mapping[str, Any], list[str]]:
         ident = mpn_or_sku.strip()
         if not ident:
             raise PartNotFoundError(NEXAR_PROVIDER, mpn_or_sku, detail="Empty identifier.")
@@ -961,7 +1016,7 @@ class NexarAdapter:
                 from_negative_cache=True,
             )
 
-        data, quota, warnings = self._graphql_request(
+        data, quota, warnings, secrets = self._graphql_request(
             _SUP_MULTI_MATCH_QUERY,
             {"queries": [_build_nexar_match_query(ident, limit=5)]},
         )
@@ -978,10 +1033,10 @@ class NexarAdapter:
             )
             raise PartNotFoundError(NEXAR_PROVIDER, ident, detail="No matching part on Nexar.")
 
-        cand, matched_offers, err_detail, is_ambiguous = self._match_parts_exact(
-            ident, parts, include_raw=raw
+        cand, matched_offers, matched_raw, err_detail, is_ambiguous = self._match_parts_exact(
+            ident, parts, include_raw=raw, secrets=secrets
         )
-        if cand is None:
+        if cand is None or matched_raw is None:
             if not is_ambiguous:
                 self.budgeter.record_negative_cache(
                     NEXAR_PROVIDER, f"part:{ident.upper()}", "no_nexar_exact_match"
@@ -991,15 +1046,24 @@ class NexarAdapter:
             )
 
         req_seller, _ = _parse_nexar_identifier(ident)
-        return PartDetailsResult(
-            provider=NEXAR_PROVIDER,
-            part=cand.part,
-            offers=matched_offers if req_seller is not None else cand.offers,
-            claims=cand.claims,
-            quota=quota,
-            warnings=warnings,
-            raw_payload=cand.raw_payload,
+        return (
+            PartDetailsResult(
+                provider=NEXAR_PROVIDER,
+                part=cand.part,
+                offers=matched_offers if req_seller is not None else cand.offers,
+                claims=cand.claims,
+                quota=quota,
+                warnings=warnings,
+                raw_payload=cand.raw_payload,
+            ),
+            matched_raw,
+            secrets,
         )
+
+    def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
+        """Fetch part details via GraphQL ``supMultiMatch`` with exact identity matching."""
+        details, _matched_raw, _secrets = self._get_part_with_raw(mpn_or_sku, raw=raw)
+        return details
 
     def get_pricing_stock(self, skus: Sequence[str]) -> PricingStockResult:
         """Refresh commercial offers for one or more MPNs/SKUs via ``supMultiMatch``."""
@@ -1011,7 +1075,7 @@ class NexarAdapter:
                 warnings=[WARN_NEXAR_EVAL_LIMIT],
             )
 
-        data, quota, warnings = self._graphql_request(
+        data, quota, warnings, secrets = self._graphql_request(
             _SUP_MULTI_MATCH_QUERY,
             {"queries": [_build_nexar_match_query(sku, limit=5) for sku in cleaned]},
         )
@@ -1029,8 +1093,8 @@ class NexarAdapter:
                     missing.append(sku)
                     continue
                 valid_parts = [p for p in node_parts if isinstance(p, Mapping)]
-                cand, matched_offers, _err, _amb = self._match_parts_exact(
-                    sku, valid_parts, include_raw=False
+                cand, matched_offers, _matched_raw, _err, _amb = self._match_parts_exact(
+                    sku, valid_parts, include_raw=False, secrets=secrets
                 )
                 if cand is None or not matched_offers:
                     missing.append(sku)
@@ -1053,8 +1117,7 @@ class NexarAdapter:
         if not ident:
             raise PartNotFoundError(NEXAR_PROVIDER, mpn_or_sku, detail="Empty identifier.")
 
-        details = self.get_part(ident, raw=True)
-        raw = details.raw_payload or {}
+        details, raw, secrets = self._get_part_with_raw(ident, raw=False)
         similar_raw = raw.get("similarParts")
         items = (
             [s for s in similar_raw if isinstance(s, Mapping)]
@@ -1064,12 +1127,14 @@ class NexarAdapter:
 
         dedup: dict[tuple[str, str], SubstituteCandidate] = {}
         for item in items:
-            sub_mpn = str(item.get("mpn") or "").strip()
+            sub_mpn = _scrub_identity_text(item.get("mpn"), secrets)
             if not sub_mpn:
                 continue
             mfr_obj = item.get("manufacturer")
             sub_mfr = (
-                str(mfr_obj.get("name") or "").strip() if isinstance(mfr_obj, Mapping) else ""
+                _scrub_identity_text(mfr_obj.get("name"), secrets)
+                if isinstance(mfr_obj, Mapping)
+                else ""
             ) or "unknown"
             mfr_norm = canonicalize_manufacturer(sub_mfr)
             mpn_norm = normalize_mpn(sub_mpn)
@@ -1082,7 +1147,7 @@ class NexarAdapter:
                 mpn_norm=mpn_norm,
                 mpn_display=sub_mpn,
                 substitute_type="similar_part",
-                description=str(item.get("shortDescription") or "").strip() or None,
+                description=_scrub_free_text(item.get("shortDescription"), secrets),
             )
 
         return SubstitutionResult(

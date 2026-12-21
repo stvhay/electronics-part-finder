@@ -79,7 +79,25 @@ def sanitize_farnell_text(text: str, secret: str | None = None) -> str:
 
 
 def _sanitize_payload(payload: Any, secret: str | None = None) -> Any:
-    return scrub_provider_payload(payload, [secret] if secret else ())
+    return scrub_provider_payload(
+        payload, [secret] if secret else (), drop_sensitive_keys=True, min_secret_len=1
+    )
+
+
+def _scrub_free_text(raw: Any, secret: str | None) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    cleaned = sanitize_farnell_text(text, secret).strip()
+    return cleaned or None
+
+
+def _scrub_identity_text(raw: Any, secret: str | None) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    cleaned = _API_KEY_QUERY_RE.sub(r"\1[REDACTED]", text)
+    return scrub_provider_text(cleaned, [secret] if secret else (), min_secret_len=4).strip()
 
 
 def _parse_decimal(raw: Any) -> Decimal | None:
@@ -292,7 +310,10 @@ class FarnellAdapter:
         quota, post_warnings, retry_after_s = self.budgeter.record_response(
             FARNELL_PROVIDER, resp.status_code, resp.headers
         )
-        warnings = list(dict.fromkeys([*pre_warnings, *post_warnings]))
+        warnings = [
+            sanitize_farnell_text(w, secret_raw)
+            for w in dict.fromkeys([*pre_warnings, *post_warnings])
+        ]
 
         if resp.status_code == 429:
             raise QuotaExhaustedError(
@@ -328,9 +349,7 @@ class FarnellAdapter:
                 "Farnell API returned unexpected non-object response.",
                 status_code=resp.status_code,
             )
-        sanitized_body = scrub_provider_payload(body, [secret_raw])
-        assert isinstance(sanitized_body, dict)
-        return sanitized_body, quota, warnings, secret_raw
+        return body, quota, warnings, secret_raw
 
     @staticmethod
     def _extract_products(body: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int]:
@@ -356,15 +375,21 @@ class FarnellAdapter:
         secret: str | None = None,
     ) -> PartCandidate:
         now = self._now()
-        sku = str(raw.get("sku") or "").strip()
-        mpn_display = str(
-            raw.get("translatedManufacturerPartNumber") or raw.get("manufacturerPartNumber") or sku
-        ).strip()
+        sku = _scrub_identity_text(raw.get("sku"), secret)
+        mpn_display = (
+            _scrub_identity_text(
+                raw.get("translatedManufacturerPartNumber") or raw.get("manufacturerPartNumber"),
+                secret,
+            )
+            or sku
+        )
         mpn_norm = normalize_mpn(mpn_display)
-        mfr_display = str(raw.get("vendorName") or raw.get("brandName") or "unknown").strip()
+        mfr_display = (
+            _scrub_identity_text(raw.get("vendorName") or raw.get("brandName"), secret) or "unknown"
+        )
         mfr_norm = canonicalize_manufacturer(mfr_display)
-        desc = str(raw.get("displayName") or "").strip() or None
-        rohs_status = str(raw.get("rohsStatusCode") or "").strip() or None
+        desc = _scrub_free_text(raw.get("displayName"), secret)
+        rohs_status = _scrub_identity_text(raw.get("rohsStatusCode"), secret) or None
         lifecycle = normalize_farnell_lifecycle(raw.get("productStatus"))
 
         package_code: str | None = None
@@ -375,7 +400,7 @@ class FarnellAdapter:
                     continue
                 label = str(attr.get("attributeLabel") or "").strip().lower()
                 if "case style" in label or "package" in label:
-                    val = str(attr.get("attributeValue") or "").strip()
+                    val = _scrub_identity_text(attr.get("attributeValue"), secret)
                     if val:
                         package_code = val
                         break
@@ -385,8 +410,9 @@ class FarnellAdapter:
         if isinstance(datasheets, list):
             for ds in datasheets:
                 if isinstance(ds, Mapping) and ds.get("url"):
-                    ds_url = str(ds["url"]).strip()
-                    break
+                    ds_url = _scrub_free_text(ds["url"], secret)
+                    if ds_url:
+                        break
 
         base_key = derive_base_electrical_key(mfr_norm, mpn_norm, None)
         part = CanonicalPart(
@@ -423,7 +449,9 @@ class FarnellAdapter:
                 dec = _parse_decimal(pb.get("cost"))
                 if dec is None:
                     continue
-                cur = str(pb.get("currency") or self.default_currency).strip().upper()
+                cur = (
+                    _scrub_identity_text(pb.get("currency"), secret) or self.default_currency
+                ).upper()
                 price_breaks.append(
                     PriceBreak(
                         qty=_parse_positive_int(pb.get("from"), default=1),
@@ -438,7 +466,7 @@ class FarnellAdapter:
         pack_type = normalize_farnell_packaging(
             raw.get("packType") or raw.get("unitOfMeasure") or raw.get("packSize")
         )
-        prod_url = str(raw.get("productUrl") or "").strip() or None
+        prod_url = _scrub_free_text(raw.get("productUrl"), secret)
 
         offers: list[DistributorOffer] = []
         if sku:
@@ -537,11 +565,11 @@ class FarnellAdapter:
         *,
         include_raw: bool,
         secret: str | None,
-    ) -> PartCandidate:
+    ) -> tuple[PartCandidate, dict[str, Any]]:
         ident_norm = normalize_mpn(ident)
         ident_upper = ident.strip().upper()
-        sku_matches: list[PartCandidate] = []
-        mpn_matches: list[PartCandidate] = []
+        sku_matches: list[tuple[PartCandidate, dict[str, Any]]] = []
+        mpn_matches: list[tuple[PartCandidate, dict[str, Any]]] = []
 
         for rec in products:
             cand = self._parse_product(rec, include_raw=include_raw, secret=secret)
@@ -550,12 +578,12 @@ class FarnellAdapter:
                 o.distributor_sku.strip().upper() == ident_upper for o in cand.offers
             )
             if has_sku:
-                sku_matches.append(cand)
+                sku_matches.append((cand, rec))
             elif cand.part.mpn_norm == ident_norm:
-                mpn_matches.append(cand)
+                mpn_matches.append((cand, rec))
 
-        all_mfrs = {c.part.manufacturer_norm for c in sku_matches} | {
-            c.part.manufacturer_norm for c in mpn_matches
+        all_mfrs = {c.part.manufacturer_norm for c, _ in sku_matches} | {
+            c.part.manufacturer_norm for c, _ in mpn_matches
         }
         if len(all_mfrs) > 1:
             raise PartNotFoundError(
@@ -582,8 +610,12 @@ class FarnellAdapter:
             detail=f"No exact MPN or SKU match on Farnell for {ident!r}.",
         )
 
-    def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
-        """Fetch canonical part details for an exact MPN or Farnell/Newark SKU."""
+    def _get_part_with_raw(
+        self,
+        mpn_or_sku: str,
+        *,
+        raw: bool = False,
+    ) -> tuple[PartDetailsResult, dict[str, Any], str]:
         ident = mpn_or_sku.strip()
         if not ident:
             raise PartNotFoundError(FARNELL_PROVIDER, mpn_or_sku, detail="Empty identifier.")
@@ -606,16 +638,27 @@ class FarnellAdapter:
             )
             raise PartNotFoundError(FARNELL_PROVIDER, ident, detail="No matching part on Farnell.")
 
-        cand = self._select_exact_product(ident, products, include_raw=raw, secret=secret)
-        return PartDetailsResult(
-            provider=FARNELL_PROVIDER,
-            part=cand.part,
-            offers=cand.offers,
-            claims=cand.claims,
-            quota=quota,
-            warnings=warnings,
-            raw_payload=cand.raw_payload,
+        cand, matched_rec = self._select_exact_product(
+            ident, products, include_raw=raw, secret=secret
         )
+        return (
+            PartDetailsResult(
+                provider=FARNELL_PROVIDER,
+                part=cand.part,
+                offers=cand.offers,
+                claims=cand.claims,
+                quota=quota,
+                warnings=warnings,
+                raw_payload=cand.raw_payload,
+            ),
+            matched_rec,
+            secret,
+        )
+
+    def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
+        """Fetch canonical part details for an exact MPN or Farnell/Newark SKU."""
+        details, _matched_rec, _secret = self._get_part_with_raw(mpn_or_sku, raw=raw)
+        return details
 
     def get_pricing_stock(self, skus: Sequence[str]) -> PricingStockResult:
         """Refresh pricing & stock for one or more Farnell/Newark SKUs or MPNs."""
@@ -653,8 +696,7 @@ class FarnellAdapter:
         if not ident:
             raise PartNotFoundError(FARNELL_PROVIDER, mpn_or_sku, detail="Empty identifier.")
 
-        details = self.get_part(ident, raw=True)
-        raw = details.raw_payload or {}
+        details, raw, secret = self._get_part_with_raw(ident, raw=False)
         raw_subs: list[Mapping[str, Any]] = []
         for field_name in ("relatedProducts", "alternativeProducts", "substitutes"):
             items = raw.get(field_name)
@@ -663,19 +705,22 @@ class FarnellAdapter:
 
         dedup: dict[tuple[str, str], SubstituteCandidate] = {}
         for item in raw_subs:
-            sub_mpn = str(
+            sub_mpn = _scrub_identity_text(
                 item.get("translatedManufacturerPartNumber")
                 or item.get("manufacturerPartNumber")
-                or item.get("mpn")
-                or ""
-            ).strip()
+                or item.get("mpn"),
+                secret,
+            )
             if not sub_mpn:
                 continue
-            sub_mfr = str(item.get("vendorName") or item.get("brandName") or "unknown").strip()
+            sub_mfr = (
+                _scrub_identity_text(item.get("vendorName") or item.get("brandName"), secret)
+                or "unknown"
+            )
             mfr_norm = canonicalize_manufacturer(sub_mfr)
             mpn_norm = normalize_mpn(sub_mpn)
             key = (mfr_norm, mpn_norm)
-            sku = str(item.get("sku") or "").strip()
+            sku = _scrub_identity_text(item.get("sku"), secret)
             if key in dedup:
                 existing = dedup[key]
                 skus_list = list(existing.distributor_skus)
@@ -689,9 +734,9 @@ class FarnellAdapter:
                 mpn_norm=mpn_norm,
                 mpn_display=sub_mpn,
                 substitute_type="alternative_product",
-                description=str(item.get("displayName") or "").strip() or None,
+                description=_scrub_free_text(item.get("displayName"), secret),
                 distributor_skus=[sku] if sku else [],
-                product_url=str(item.get("productUrl") or "").strip() or None,
+                product_url=_scrub_free_text(item.get("productUrl"), secret),
             )
 
         return SubstitutionResult(

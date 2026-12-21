@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, quote_plus
@@ -1462,3 +1464,479 @@ def test_f8_r2_sku_precedence_never_hides_multi_manufacturer_ambiguity(
         assert [o.distributor_sku for o in ps_fnl.offers] == ["9001"]
         assert ps_fnl.missing_skus == ["LM358"]
     farnell_db.close()
+
+
+# =============================================================================
+# Verify-M7c R3 Closure Tests: F6 (loopback OAuth logs), R3-1 (short secrets)
+# =============================================================================
+
+
+def test_f6_r3_loopback_oauth_issuance_and_refresh_suppress_http_logs(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F6 R3: Real loopback HTTP server never leaks OAuth tokens or creds in httpx/httpcore logs."""
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="httpx")
+    caplog.set_level(logging.DEBUG, logger="httpcore")
+    caplog.set_level(logging.DEBUG, logger="httpcore.http11")
+
+    client_id = "NX/CID+R3 101"
+    client_secret = "NX/SEC+R3=202"
+    tok_initial = "NX/TOK1+INIT 303"
+    tok_refreshed = "NX/TOK2+REF=404"
+    search_payload = _load_fixture("nexar", "search_imu.json")
+
+    state: dict[str, Any] = {
+        "token_calls": 0,
+        "gql_calls": 0,
+        "auth_headers": [],
+    }
+    lock = threading.Lock()
+
+    class _NexarLoopbackHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+
+            if self.path == "/connect/token":
+                with lock:
+                    state["token_calls"] += 1
+                    call_idx = state["token_calls"]
+                issued = tok_initial if call_idx == 1 else tok_refreshed
+                reason = (
+                    f"TokenOK {issued} {quote(issued, safe='')} {quote_plus(issued)} "
+                    f"{client_id} {quote(client_id, safe='')} {quote_plus(client_id)} "
+                    f"{client_secret} {quote(client_secret, safe='')} {quote_plus(client_secret)}"
+                )
+                body = json.dumps({"access_token": issued, "expires_in": 3600}).encode("utf-8")
+                self.send_response(200, reason)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/graphql":
+                auth_header = self.headers.get("Authorization", "")
+                with lock:
+                    state["gql_calls"] += 1
+                    gql_idx = state["gql_calls"]
+                    state["auth_headers"].append(auth_header)
+
+                if gql_idx == 1:
+                    reason = (
+                        f"Expired {tok_initial} {quote(tok_initial, safe='')} "
+                        f"{quote_plus(tok_initial)}"
+                    )
+                    body = b'{"error":"expired"}'
+                    self.send_response(401, reason)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                reason = (
+                    f"OK {tok_refreshed} {quote(tok_refreshed, safe='')} "
+                    f"{quote_plus(tok_refreshed)}"
+                )
+                self.send_response(200, reason)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(search_payload)))
+                self.end_headers()
+                self.wfile.write(search_payload)
+                return
+
+            self.send_response(404, "Not Found")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NexarLoopbackHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    db = _new_db(tmp_path, "nexar_f6_r3_loopback.sqlite")
+    try:
+        with NexarAdapter(
+            db,
+            client_id=client_id,
+            client_secret=client_secret,
+            base_url=f"http://127.0.0.1:{port}/graphql",
+            token_url=f"http://127.0.0.1:{port}/connect/token",
+        ) as adapter:
+            sr = adapter.search(SearchRequest(query="BMI270"))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        db.close()
+
+    assert state["token_calls"] == 2
+    assert state["gql_calls"] == 2
+    assert state["auth_headers"] == [f"Bearer {tok_initial}", f"Bearer {tok_refreshed}"]
+    assert len(sr.candidates) == 1
+    assert sr.candidates[0].part.mpn_display == "BMI270"
+
+    # Confirm caplog genuinely captured httpx & httpcore.http11 records for GraphQL traffic
+    # while emitting zero records for /connect/token and zero credential-bearing records.
+    captured_loggers = {rec.name for rec in caplog.records}
+    assert "httpx" in captured_loggers
+    assert "httpcore.http11" in captured_loggers
+    assert not any("/connect/token" in rec.getMessage() for rec in caplog.records)
+
+    sentinels = [client_id, client_secret, tok_initial, tok_refreshed]
+    _assert_no_sentinels(caplog.text, sentinels, context="loopback.caplog.text")
+    for rec in caplog.records:
+        _assert_no_sentinels(rec.getMessage(), sentinels, context=f"loopback.{rec.name}.msg")
+        _assert_no_sentinels(repr(rec.args), sentinels, context=f"loopback.{rec.name}.args")
+
+
+def _snapshot_offers(offers: list[Any]) -> list[tuple[Any, ...]]:
+    return [
+        (
+            o.distributor_sku,
+            o.stock_qty,
+            o.moq,
+            o.order_multiple,
+            [(pb.qty, pb.unit_price, pb.currency) for pb in o.price_breaks],
+        )
+        for o in offers
+    ]
+
+
+def _snapshot_part(part: Any) -> tuple[Any, ...]:
+    return (
+        part.manufacturer_norm,
+        part.mpn_norm,
+        part.base_electrical_key,
+        part.package_code,
+        part.rohs_status,
+        part.lifecycle_status,
+    )
+
+
+def _snapshot_subs(sub_res: Any) -> tuple[int, list[tuple[Any, ...]]]:
+    return (
+        sub_res.total_raw_count,
+        [
+            (
+                s.manufacturer_norm,
+                s.mpn_norm,
+                list(s.distributor_skus),
+                s.unit_price,
+                s.quantity_available,
+            )
+            for s in sub_res.substitutes
+        ],
+    )
+
+
+def test_r3_1_short_colliding_credentials_never_corrupt_structured_fields_and_still_scrub_outputs(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R3-1: Short colliding credentials preserve parsed fields while scrubbing free-text/raw."""
+    caplog.set_level(logging.DEBUG)
+
+    # --- 1. Arrow (arrow/search_buck.json): api_login="min", api_key="qty" ---
+    arrow_fixture = _load_fixture("arrow", "search_buck.json")
+
+    def _run_arrow(db_name: str, api_login: str, api_key: str) -> dict[str, Any]:
+        db = _new_db(tmp_path, db_name)
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=arrow_fixture)
+
+        with ArrowAdapter(
+            db,
+            api_login=api_login,
+            api_key=api_key,
+            transport=httpx.MockTransport(handler),
+        ) as adapter:
+            sr = adapter.search(SearchRequest(query="TPS62840DLCR", raw=True))
+            gp = adapter.get_part("TPS62840DLCR", raw=True)
+            ps = adapter.get_pricing_stock(["ARROW-TPS62840DLCR-TR"])
+            subs = adapter.get_substitutions("TPS62840DLCR")
+        db.close()
+        return {"sr": sr, "gp": gp, "ps": ps, "subs": subs}
+
+    arw_collide = _run_arrow("r3_arrow_collide.sqlite", "min", "qty")
+    arw_safe = _run_arrow("r3_arrow_safe.sqlite", "ARW-SAFE-LOGIN-99", "ARW-SAFE-KEY-99")
+
+    assert _snapshot_part(arw_collide["sr"].candidates[0].part) == _snapshot_part(
+        arw_safe["sr"].candidates[0].part
+    )
+    assert _snapshot_offers(arw_collide["sr"].candidates[0].offers) == _snapshot_offers(
+        arw_safe["sr"].candidates[0].offers
+    )
+    assert _snapshot_part(arw_collide["gp"].part) == _snapshot_part(arw_safe["gp"].part)
+    assert _snapshot_offers(arw_collide["gp"].offers) == _snapshot_offers(arw_safe["gp"].offers)
+    assert _snapshot_offers(arw_collide["ps"].offers) == _snapshot_offers(arw_safe["ps"].offers)
+    assert _snapshot_subs(arw_collide["subs"]) == _snapshot_subs(arw_safe["subs"])
+
+    # Explicit regression checks on Arrow MOQ and price-break quantities.
+    arw_offer = arw_collide["gp"].offers[0]
+    assert arw_offer.moq == 3000
+    assert arw_offer.order_multiple == 3000
+    assert arw_offer.stock_qty == 12000
+    assert [pb.qty for pb in arw_offer.price_breaks] == [3000, 9000]
+    assert arw_collide["sr"].raw_payload is not None
+    assert arw_collide["gp"].raw_payload is not None
+    _assert_no_sentinels(
+        json.dumps(arw_collide["sr"].raw_payload), ["min", "qty"], context="r3.arrow.search.raw"
+    )
+    _assert_no_sentinels(
+        json.dumps(arw_collide["gp"].raw_payload), ["min", "qty"], context="r3.arrow.get_part.raw"
+    )
+
+    # --- 2. Farnell (farnell/search_mcu.json): api_key="pri" ---
+    farnell_fixture = _load_fixture("farnell", "search_mcu.json")
+
+    def _run_farnell(db_name: str, api_key: str) -> dict[str, Any]:
+        db = _new_db(tmp_path, db_name)
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=farnell_fixture)
+
+        with FarnellAdapter(
+            db,
+            api_key=api_key,
+            transport=httpx.MockTransport(handler),
+        ) as adapter:
+            sr = adapter.search(SearchRequest(query="STM32U575RIT6", raw=True))
+            gp = adapter.get_part("STM32U575RIT6", raw=True)
+            ps = adapter.get_pricing_stock(["3682951"])
+            subs = adapter.get_substitutions("STM32U575RIT6")
+        db.close()
+        return {"sr": sr, "gp": gp, "ps": ps, "subs": subs}
+
+    fnl_collide = _run_farnell("r3_farnell_collide.sqlite", "pri")
+    fnl_safe = _run_farnell("r3_farnell_safe.sqlite", "FNL-SAFE-KEY-99")
+
+    assert _snapshot_part(fnl_collide["sr"].candidates[0].part) == _snapshot_part(
+        fnl_safe["sr"].candidates[0].part
+    )
+    assert _snapshot_offers(fnl_collide["sr"].candidates[0].offers) == _snapshot_offers(
+        fnl_safe["sr"].candidates[0].offers
+    )
+    assert _snapshot_part(fnl_collide["gp"].part) == _snapshot_part(fnl_safe["gp"].part)
+    assert _snapshot_offers(fnl_collide["gp"].offers) == _snapshot_offers(fnl_safe["gp"].offers)
+    assert _snapshot_offers(fnl_collide["ps"].offers) == _snapshot_offers(fnl_safe["ps"].offers)
+    assert _snapshot_subs(fnl_collide["subs"]) == _snapshot_subs(fnl_safe["subs"])
+
+    assert [pb.qty for pb in fnl_collide["gp"].offers[0].price_breaks] == [1, 25]
+    assert fnl_collide["sr"].raw_payload is not None
+    assert fnl_collide["gp"].raw_payload is not None
+    _assert_no_sentinels(
+        json.dumps(fnl_collide["sr"].raw_payload), ["pri"], context="r3.farnell.search.raw"
+    )
+    _assert_no_sentinels(
+        json.dumps(fnl_collide["gp"].raw_payload), ["pri"], context="r3.farnell.get_part.raw"
+    )
+
+    # --- 3. Nexar (nexar/search_imu.json & multi_match_imu.json): cid="min", sec="sku" ---
+    nexar_search_fixture = _load_fixture("nexar", "search_imu.json")
+    nexar_match_fixture = _load_fixture("nexar", "multi_match_imu.json")
+
+    def _run_nexar(db_name: str, client_id: str, client_secret: str) -> dict[str, Any]:
+        db = _new_db(tmp_path, db_name)
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            if str(req.url).endswith("/connect/token"):
+                return httpx.Response(
+                    200, json={"access_token": "nx-tok-r3-safe", "expires_in": 3600}
+                )
+            body = json.loads(req.content.decode("utf-8"))
+            if "supSearchMpn" in body.get("query", ""):
+                return httpx.Response(200, content=nexar_search_fixture)
+            return httpx.Response(200, content=nexar_match_fixture)
+
+        with NexarAdapter(
+            db,
+            client_id=client_id,
+            client_secret=client_secret,
+            transport=httpx.MockTransport(handler),
+        ) as adapter:
+            sr = adapter.search(SearchRequest(query="BMI270", raw=True))
+            gp = adapter.get_part("BMI270", raw=True)
+            ps = adapter.get_pricing_stock(["DigiKey:828-BMI270-CT-ND"])
+            subs = adapter.get_substitutions("BMI270")
+        db.close()
+        return {"sr": sr, "gp": gp, "ps": ps, "subs": subs}
+
+    nx_collide = _run_nexar("r3_nexar_collide.sqlite", "min", "sku")
+    nx_safe = _run_nexar("r3_nexar_safe.sqlite", "NX-SAFE-CID-99", "NX-SAFE-SEC-99")
+
+    assert _snapshot_part(nx_collide["sr"].candidates[0].part) == _snapshot_part(
+        nx_safe["sr"].candidates[0].part
+    )
+    assert _snapshot_offers(nx_collide["sr"].candidates[0].offers) == _snapshot_offers(
+        nx_safe["sr"].candidates[0].offers
+    )
+    assert _snapshot_part(nx_collide["gp"].part) == _snapshot_part(nx_safe["gp"].part)
+    assert _snapshot_offers(nx_collide["gp"].offers) == _snapshot_offers(nx_safe["gp"].offers)
+    assert _snapshot_offers(nx_collide["ps"].offers) == _snapshot_offers(nx_safe["ps"].offers)
+    assert _snapshot_subs(nx_collide["subs"]) == _snapshot_subs(nx_safe["subs"])
+
+    assert nx_collide["sr"].candidates[0].offers[0].distributor_sku == "Mouser:262-BMI270"
+    assert nx_collide["gp"].offers[0].distributor_sku == "DigiKey:828-BMI270-CT-ND"
+    assert nx_collide["sr"].raw_payload is not None
+    assert nx_collide["gp"].raw_payload is not None
+    _assert_no_sentinels(
+        json.dumps(nx_collide["sr"].raw_payload), ["min", "sku"], context="r3.nexar.search.raw"
+    )
+    _assert_no_sentinels(
+        json.dumps(nx_collide["gp"].raw_payload), ["min", "sku"], context="r3.nexar.get_part.raw"
+    )
+
+    # --- 4. Verify short colliding credentials are still scrubbed from description, URLs,
+    #        raw_payload, logs, and exceptions across all 3 providers ---
+    caplog.clear()
+
+    # Arrow echo check
+    arw_echo_obj = json.loads(arrow_fixture)
+    arw_part_node = arw_echo_obj["itemserviceresult"]["data"][0]["PartList"][0]
+    arw_part_node["desc"] = "Buck converter min qty details"
+    arw_part_node["dataSheetUrl"] = "https://example.invalid/ds.pdf?a=min&b=qty"
+    arw_sp_node = arw_part_node["InvOrg"]["webSites"][0]["sources"][0]["sourceParts"][0]
+    arw_sp_node["buyUrl"] = "https://example.invalid/buy?login=min&k=qty"
+
+    arw_echo_db = _new_db(tmp_path, "r3_arrow_echo.sqlite")
+
+    def arw_echo_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.params.get("search_token") == "ERR_ECHO":
+            return httpx.Response(
+                502,
+                extensions={"reason_phrase": b"Bad min qty"},
+                text="failed min qty",
+            )
+        return httpx.Response(
+            200,
+            extensions={"reason_phrase": b"OK min qty"},
+            json=arw_echo_obj,
+        )
+
+    with ArrowAdapter(
+        arw_echo_db,
+        api_login="min",
+        api_key="qty",
+        transport=httpx.MockTransport(arw_echo_handler),
+    ) as arw_e:
+        res_a = arw_e.get_part("TPS62840DLCR", raw=True)
+        assert res_a.offers[0].moq == 3000
+        assert [pb.qty for pb in res_a.offers[0].price_breaks] == [3000, 9000]
+        _assert_no_sentinels(res_a.part.description or "", ["min", "qty"], context="r3.arw.desc")
+        _assert_no_sentinels(
+            res_a.part.primary_datasheet_url or "", ["min", "qty"], context="r3.arw.ds_url"
+        )
+        _assert_no_sentinels(
+            res_a.offers[0].product_url or "", ["min", "qty"], context="r3.arw.buy_url"
+        )
+        _assert_no_sentinels(
+            json.dumps(res_a.raw_payload), ["min", "qty"], context="r3.arw.raw_echo"
+        )
+        with pytest.raises(UpstreamError) as a_exc:
+            arw_e.get_part("ERR_ECHO")
+        _assert_no_sentinels(str(a_exc.value), ["min", "qty"], context="r3.arw.exc")
+    arw_echo_db.close()
+
+    # Farnell echo check
+    fnl_echo_obj = json.loads(farnell_fixture)
+    fnl_prod_node = fnl_echo_obj["keywordSearchReturn"]["products"][0]
+    fnl_prod_node["displayName"] = "MCU pri secret text"
+    fnl_prod_node["datasheets"][0]["url"] = "https://example.invalid/ds.pdf?k=pri"
+    fnl_prod_node["productUrl"] = "https://example.invalid/farnell?callInfo.apiKey=pri"
+
+    fnl_echo_db = _new_db(tmp_path, "r3_farnell_echo.sqlite")
+
+    def fnl_echo_handler(req: httpx.Request) -> httpx.Response:
+        if "ERR_ECHO" in req.url.params.get("term", ""):
+            return httpx.Response(
+                502,
+                extensions={"reason_phrase": b"Bad pri"},
+                text="failed pri",
+            )
+        return httpx.Response(
+            200,
+            extensions={"reason_phrase": b"OK pri"},
+            json=fnl_echo_obj,
+        )
+
+    with FarnellAdapter(
+        fnl_echo_db,
+        api_key="pri",
+        transport=httpx.MockTransport(fnl_echo_handler),
+    ) as fnl_e:
+        res_f = fnl_e.get_part("STM32U575RIT6", raw=True)
+        assert [pb.qty for pb in res_f.offers[0].price_breaks] == [1, 25]
+        _assert_no_sentinels(res_f.part.description or "", ["pri"], context="r3.fnl.desc")
+        _assert_no_sentinels(
+            res_f.part.primary_datasheet_url or "", ["pri"], context="r3.fnl.ds_url"
+        )
+        _assert_no_sentinels(res_f.offers[0].product_url or "", ["pri"], context="r3.fnl.prod_url")
+        _assert_no_sentinels(json.dumps(res_f.raw_payload), ["pri"], context="r3.fnl.raw_echo")
+        with pytest.raises(UpstreamError) as f_exc:
+            fnl_e.get_part("ERR_ECHO")
+        _assert_no_sentinels(str(f_exc.value), ["pri"], context="r3.fnl.exc")
+    fnl_echo_db.close()
+
+    # Nexar echo check
+    nx_echo_obj = json.loads(nexar_match_fixture)
+    nx_part_node = nx_echo_obj["data"]["supMultiMatch"][0]["parts"][0]
+    nx_part_node["shortDescription"] = "IMU min sku text"
+    nx_part_node["bestDatasheet"]["url"] = "https://example.invalid/imu.pdf?a=min&b=sku"
+    nx_part_node["sellers"][0]["offers"][0]["clickUrl"] = "https://example.invalid/dk?c=min&d=sku"
+
+    nx_echo_db = _new_db(tmp_path, "r3_nexar_echo.sqlite")
+
+    def nx_echo_handler(req: httpx.Request) -> httpx.Response:
+        if str(req.url).endswith("/connect/token"):
+            return httpx.Response(
+                200,
+                extensions={"reason_phrase": b"OK min sku"},
+                json={"access_token": "nx-tok-r3-echo", "expires_in": 3600},
+            )
+        body = json.loads(req.content.decode("utf-8"))
+        if "ERR_ECHO" in json.dumps(body):
+            return httpx.Response(
+                200,
+                extensions={"reason_phrase": b"OK min sku"},
+                json={"errors": [{"message": "upstream failure min sku"}]},
+            )
+        return httpx.Response(
+            200,
+            extensions={"reason_phrase": b"OK min sku"},
+            json=nx_echo_obj,
+        )
+
+    with NexarAdapter(
+        nx_echo_db,
+        client_id="min",
+        client_secret="sku",
+        transport=httpx.MockTransport(nx_echo_handler),
+    ) as nx_e:
+        res_n = nx_e.get_part("BMI270", raw=True)
+        assert res_n.offers[0].distributor_sku == "DigiKey:828-BMI270-CT-ND"
+        _assert_no_sentinels(res_n.part.description or "", ["min", "sku"], context="r3.nx.desc")
+        _assert_no_sentinels(
+            res_n.part.primary_datasheet_url or "", ["min", "sku"], context="r3.nx.ds_url"
+        )
+        _assert_no_sentinels(
+            res_n.offers[0].product_url or "", ["min", "sku"], context="r3.nx.click_url"
+        )
+        _assert_no_sentinels(
+            json.dumps(res_n.raw_payload), ["min", "sku"], context="r3.nx.raw_echo"
+        )
+        with pytest.raises(UpstreamError) as n_exc:
+            nx_e.get_part("ERR_ECHO")
+        _assert_no_sentinels(str(n_exc.value), ["min", "sku"], context="r3.nx.exc")
+    nx_echo_db.close()
+
+    # Ensure HTTP logs emitted during the echo checks never leaked the short colliding secrets.
+    _assert_no_sentinels(caplog.text, ["min", "qty", "pri", "sku"], context="r3.echo.caplog")

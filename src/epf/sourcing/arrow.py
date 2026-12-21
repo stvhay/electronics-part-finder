@@ -80,6 +80,10 @@ _ACTIVE_HTTP_SECRETS: ContextVar[tuple[str, ...]] = ContextVar(
     "epf_active_http_secrets",
     default=(),
 )
+_SUPPRESS_HTTP_LOGS: ContextVar[bool] = ContextVar(
+    "_epf_suppress_http_logs",
+    default=False,
+)
 _HTTP_LOG_LOGGER_NAMES: tuple[str, ...] = (
     "httpx",
     "httpcore",
@@ -128,7 +132,7 @@ def scrub_provider_payload(
     drop_sensitive_keys: bool = True,
     min_secret_len: int = 1,
 ) -> Any:
-    """Recursively scrub credentials across dict keys and string values before model creation."""
+    """Recursively scrub credentials across dict keys and string values for outward raw payloads."""
     variants = _expand_secret_variants(secrets, min_len=min_secret_len)
 
     def _scrub_str(val: str) -> str:
@@ -180,6 +184,9 @@ class _ArrowSecretRedactionFilter(logging.Filter):
         return arg, False
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if _SUPPRESS_HTTP_LOGS.get():
+            return False
+
         active_secrets = _ACTIVE_HTTP_SECRETS.get()
 
         if record.args:
@@ -236,6 +243,17 @@ def _install_http_log_redaction() -> None:
 
 
 @contextmanager
+def suppress_http_logs() -> Iterator[None]:
+    """Suppress httpx/httpcore log records during sensitive token-issuance exchanges."""
+    _install_http_log_redaction()
+    token = _SUPPRESS_HTTP_LOGS.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_HTTP_LOGS.reset(token)
+
+
+@contextmanager
 def redact_http_logs(secrets: Sequence[str]) -> Iterator[None]:
     """Bind active request secrets for httpx/httpcore log redaction within this context."""
     _install_http_log_redaction()
@@ -257,7 +275,22 @@ def sanitize_arrow_text(text: str, secrets: Sequence[str] = ()) -> str:
 
 
 def _sanitize_payload(payload: Any, secrets: Sequence[str] = ()) -> Any:
-    return scrub_provider_payload(payload, secrets)
+    return scrub_provider_payload(payload, secrets, drop_sensitive_keys=True, min_secret_len=1)
+
+
+def _scrub_free_text(raw: Any, secrets: Sequence[str]) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    cleaned = scrub_provider_text(text, secrets, min_secret_len=1).strip()
+    return cleaned or None
+
+
+def _scrub_identity_text(raw: Any, secrets: Sequence[str]) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    return scrub_provider_text(text, secrets, min_secret_len=4).strip()
 
 
 def _parse_decimal(raw: Any) -> Decimal | None:
@@ -499,7 +532,10 @@ class ArrowAdapter:
             resp.status_code,
             resp.headers,
         )
-        warnings = list(dict.fromkeys([*pre_warnings, *post_warnings]))
+        warnings = [
+            sanitize_arrow_text(w, raw_secrets)
+            for w in dict.fromkeys([*pre_warnings, *post_warnings])
+        ]
 
         if resp.status_code == 429:
             raise QuotaExhaustedError(
@@ -538,9 +574,7 @@ class ArrowAdapter:
                 "Arrow API returned unexpected non-object JSON payload.",
                 status_code=resp.status_code,
             )
-        sanitized_body = scrub_provider_payload(body, raw_secrets)
-        assert isinstance(sanitized_body, dict)
-        return sanitized_body, quota, warnings, raw_secrets
+        return body, quota, warnings, raw_secrets
 
     def _extract_part_records(self, body: Mapping[str, Any]) -> list[dict[str, Any]]:
         isr = body.get("itemserviceresult")
@@ -580,21 +614,25 @@ class ArrowAdapter:
         secrets: Sequence[str] = (),
     ) -> PartCandidate:
         now = self._now()
-        mpn_display = str(raw_part.get("partNum") or raw_part.get("itemId") or "").strip()
+        mpn_display = _scrub_identity_text(
+            raw_part.get("partNum") or raw_part.get("itemId"), secrets
+        )
         mpn_norm = normalize_mpn(mpn_display)
         mfr_obj = raw_part.get("manufacturer")
         if isinstance(mfr_obj, Mapping):
-            mfr_display = str(mfr_obj.get("mfrName") or "").strip() or "unknown"
+            mfr_display = _scrub_identity_text(mfr_obj.get("mfrName"), secrets) or "unknown"
         else:
-            mfr_display = str(mfr_obj or "").strip() or "unknown"
+            mfr_display = _scrub_identity_text(mfr_obj, secrets) or "unknown"
         mfr_norm = canonicalize_manufacturer(mfr_display)
-        desc = str(raw_part.get("desc") or "").strip() or None
+        desc = _scrub_free_text(raw_part.get("desc"), secrets)
         pkg_raw = raw_part.get("packageType") or raw_part.get("casePackage")
-        package_code = str(pkg_raw).strip() if pkg_raw else None
+        package_code = _scrub_identity_text(pkg_raw, secrets) or None if pkg_raw else None
         lifecycle = normalize_arrow_lifecycle(raw_part.get("lifeCycleStatus"))
         rohs_raw = raw_part.get("rohs")
-        rohs_status = str(rohs_raw).strip() if rohs_raw is not None else None
-        datasheet_url = str(raw_part.get("dataSheetUrl") or "").strip() or None
+        rohs_status = (
+            _scrub_identity_text(rohs_raw, secrets) or None if rohs_raw is not None else None
+        )
+        datasheet_url = _scrub_free_text(raw_part.get("dataSheetUrl"), secrets)
 
         base_key = derive_base_electrical_key(mfr_norm, mpn_norm, None)
         part = CanonicalPart(
@@ -626,16 +664,19 @@ class ArrowAdapter:
                 for src in sources:
                     if not isinstance(src, Mapping):
                         continue
-                    currency = str(src.get("currency") or "USD").strip().upper()
+                    currency = (_scrub_identity_text(src.get("currency"), secrets) or "USD").upper()
                     source_parts = src.get("sourceParts")
                     if not isinstance(source_parts, list):
                         continue
                     for sp in source_parts:
                         if not isinstance(sp, Mapping):
                             continue
-                        sku = str(
-                            sp.get("sourcePartId") or sp.get("partNumber") or mpn_display
-                        ).strip()
+                        sku = (
+                            _scrub_identity_text(
+                                sp.get("sourcePartId") or sp.get("partNumber"), secrets
+                            )
+                            or mpn_display
+                        )
                         if not sku:
                             continue
                         avail_list = sp.get("Availability")
@@ -662,7 +703,9 @@ class ArrowAdapter:
                                 if unit_price is None:
                                     continue
                                 qty = _parse_positive_int(pb.get("minQty"), default=1)
-                                pb_cur = str(pb.get("currency") or currency).strip().upper()
+                                pb_cur = (
+                                    _scrub_identity_text(pb.get("currency"), secrets) or currency
+                                ).upper()
                                 price_breaks.append(
                                     PriceBreak(qty=qty, unit_price=unit_price, currency=pb_cur)
                                 )
@@ -674,7 +717,7 @@ class ArrowAdapter:
                         pack_type = normalize_arrow_packaging(
                             sp.get("packType") or sp.get("packSize") or package_code
                         )
-                        buy_url = str(sp.get("buyUrl") or "").strip() or None
+                        buy_url = _scrub_free_text(sp.get("buyUrl"), secrets)
                         offers.append(
                             DistributorOffer(
                                 provider=ARROW_PROVIDER,
@@ -781,11 +824,11 @@ class ArrowAdapter:
         *,
         include_raw: bool,
         secrets: Sequence[str],
-    ) -> tuple[PartCandidate, list[DistributorOffer]]:
+    ) -> tuple[PartCandidate, list[DistributorOffer], dict[str, Any]]:
         ident_norm = normalize_mpn(ident)
         ident_upper = ident.strip().upper()
-        sku_matches: list[tuple[PartCandidate, list[DistributorOffer]]] = []
-        mpn_matches: list[PartCandidate] = []
+        sku_matches: list[tuple[PartCandidate, list[DistributorOffer], dict[str, Any]]] = []
+        mpn_matches: list[tuple[PartCandidate, dict[str, Any]]] = []
 
         for rec in raw_parts:
             cand = self._parse_part_record(rec, include_raw=include_raw, secrets=secrets)
@@ -794,12 +837,12 @@ class ArrowAdapter:
             ]
             item_id_match = str(rec.get("itemId") or "").strip().upper() == ident_upper
             if matching_offers or item_id_match:
-                sku_matches.append((cand, matching_offers or list(cand.offers)))
+                sku_matches.append((cand, matching_offers or list(cand.offers), rec))
             elif cand.part.mpn_norm == ident_norm:
-                mpn_matches.append(cand)
+                mpn_matches.append((cand, rec))
 
-        all_mfrs = {c.part.manufacturer_norm for c, _ in sku_matches} | {
-            c.part.manufacturer_norm for c in mpn_matches
+        all_mfrs = {c.part.manufacturer_norm for c, _, _ in sku_matches} | {
+            c.part.manufacturer_norm for c, _ in mpn_matches
         }
         if len(all_mfrs) > 1:
             raise PartNotFoundError(
@@ -815,7 +858,8 @@ class ArrowAdapter:
             return sku_matches[0]
 
         if mpn_matches:
-            return mpn_matches[0], list(mpn_matches[0].offers)
+            cand0, rec0 = mpn_matches[0]
+            return cand0, list(cand0.offers), rec0
 
         self.budgeter.record_negative_cache(
             ARROW_PROVIDER, f"part:{ident.upper()}", "no_arrow_exact_match"
@@ -826,8 +870,12 @@ class ArrowAdapter:
             detail=f"No exact MPN or SKU match on Arrow for {ident!r}.",
         )
 
-    def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
-        """Fetch canonical part details for an exact MPN or Arrow SKU with 24h negative cache."""
+    def _get_part_with_raw(
+        self,
+        mpn_or_sku: str,
+        *,
+        raw: bool = False,
+    ) -> tuple[PartDetailsResult, dict[str, Any], list[str]]:
         ident = mpn_or_sku.strip()
         if not ident:
             raise PartNotFoundError(ARROW_PROVIDER, mpn_or_sku, detail="Empty identifier.")
@@ -852,18 +900,27 @@ class ArrowAdapter:
             )
             raise PartNotFoundError(ARROW_PROVIDER, ident, detail="No matching part on Arrow.")
 
-        cand, _matched_offers = self._select_exact_candidate(
+        cand, _matched_offers, matched_rec = self._select_exact_candidate(
             ident, raw_parts, include_raw=raw, secrets=secrets
         )
-        return PartDetailsResult(
-            provider=ARROW_PROVIDER,
-            part=cand.part,
-            offers=cand.offers,
-            claims=cand.claims,
-            quota=quota,
-            warnings=warnings,
-            raw_payload=cand.raw_payload,
+        return (
+            PartDetailsResult(
+                provider=ARROW_PROVIDER,
+                part=cand.part,
+                offers=cand.offers,
+                claims=cand.claims,
+                quota=quota,
+                warnings=warnings,
+                raw_payload=cand.raw_payload,
+            ),
+            matched_rec,
+            secrets,
         )
+
+    def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
+        """Fetch canonical part details for an exact MPN or Arrow SKU with 24h negative cache."""
+        details, _matched_rec, _secrets = self._get_part_with_raw(mpn_or_sku, raw=raw)
+        return details
 
     def get_pricing_stock(self, skus: Sequence[str]) -> PricingStockResult:
         """Refresh commercial offers for one or more Arrow SKUs / MPNs."""
@@ -905,8 +962,7 @@ class ArrowAdapter:
         if not ident:
             raise PartNotFoundError(ARROW_PROVIDER, mpn_or_sku, detail="Empty identifier.")
 
-        details = self.get_part(ident, raw=True)
-        raw = details.raw_payload or {}
+        details, raw, secrets = self._get_part_with_raw(ident, raw=False)
         raw_subs: list[Mapping[str, Any]] = []
         for field_name in ("crossReferences", "alternateParts", "substitutes"):
             items = raw.get(field_name)
@@ -915,14 +971,17 @@ class ArrowAdapter:
 
         dedup: dict[tuple[str, str], SubstituteCandidate] = {}
         for item in raw_subs:
-            sub_mpn = str(item.get("partNum") or item.get("mpn") or "").strip()
+            sub_mpn = _scrub_identity_text(item.get("partNum") or item.get("mpn"), secrets)
             if not sub_mpn:
                 continue
-            sub_mfr = str(item.get("manufacturer") or item.get("mfrName") or "unknown").strip()
+            sub_mfr = (
+                _scrub_identity_text(item.get("manufacturer") or item.get("mfrName"), secrets)
+                or "unknown"
+            )
             mfr_norm = canonicalize_manufacturer(sub_mfr)
             mpn_norm = normalize_mpn(sub_mpn)
             key = (mfr_norm, mpn_norm)
-            sku = str(item.get("sourcePartId") or "").strip()
+            sku = _scrub_identity_text(item.get("sourcePartId"), secrets)
             if key in dedup:
                 existing = dedup[key]
                 skus_list = list(existing.distributor_skus)
@@ -930,19 +989,20 @@ class ArrowAdapter:
                     skus_list.append(sku)
                 dedup[key] = existing.model_copy(update={"distributor_skus": skus_list})
                 continue
+            sub_type = _scrub_identity_text(item.get("type"), secrets) or "cross_reference"
             dedup[key] = SubstituteCandidate(
                 manufacturer_norm=mfr_norm,
                 manufacturer_display=sub_mfr,
                 mpn_norm=mpn_norm,
                 mpn_display=sub_mpn,
-                substitute_type=str(item.get("type") or "cross_reference"),
-                description=str(item.get("desc") or "").strip() or None,
+                substitute_type=sub_type,
+                description=_scrub_free_text(item.get("desc"), secrets),
                 unit_price=_parse_decimal(item.get("unitPrice")),
                 quantity_available=_parse_nonneg_int(item.get("inStock"))
                 if item.get("inStock") is not None
                 else None,
                 distributor_skus=[sku] if sku else [],
-                product_url=str(item.get("buyUrl") or "").strip() or None,
+                product_url=_scrub_free_text(item.get("buyUrl"), secrets),
             )
 
         return SubstitutionResult(
@@ -966,4 +1026,5 @@ __all__ = [
     "sanitize_arrow_text",
     "scrub_provider_payload",
     "scrub_provider_text",
+    "suppress_http_logs",
 ]
