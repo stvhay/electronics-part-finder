@@ -1,0 +1,6 @@
+{
+  "queried_identifier_type": "BASE_MPN",
+  "queried_identifier": "TPS62840",
+  "status_code": 404,
+  "body": "{\"type\":\"https://tools.ietf.org/html/rfc7231#section-6.5.4\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"Requested Product TPS62840 Not Found\",\"instance\":\"\",\"correlationId\":\"[REDACTED_UUID]\",\"errors\":{}}"
+}

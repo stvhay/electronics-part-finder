@@ -1,0 +1,1159 @@
+{
+  "top_level_keys": [
+    "AppliedParametricFiltersDto",
+    "ExactMatches",
+    "FilterOptions",
+    "Products",
+    "ProductsCount",
+    "SearchLocaleUsed"
+  ],
+  "ProductsCount": 10,
+  "ExactMatchesCount": 0,
+  "ProductsReturnedInResponse": 10,
+  "SearchLocaleUsed": {
+    "Site": "US",
+    "Language": "en",
+    "Currency": "USD"
+  },
+  "AppliedParametricFiltersDto": [],
+  "FilterOptions": {
+    "Manufacturers": {
+      "count": 5,
+      "sample": [
+        {
+          "Id": 448,
+          "Value": "Infineon Technologies",
+          "ProductCount": 2
+        },
+        {
+          "Id": 1727,
+          "Value": "Nexperia USA Inc.",
+          "ProductCount": 1
+        },
+        {
+          "Id": 488,
+          "Value": "onsemi",
+          "ProductCount": 4
+        },
+        {
+          "Id": 5399,
+          "Value": "Shenzhen Slkormicro Semicon Co., Ltd.",
+          "ProductCount": 1
+        },
+        {
+          "Id": 497,
+          "Value": "STMicroelectronics",
+          "ProductCount": 2
+        }
+      ]
+    },
+    "Packaging": {
+      "count": 4,
+      "sample": [
+        {
+          "Id": 3,
+          "Value": "Bulk",
+          "ProductCount": 5
+        },
+        {
+          "Id": 2,
+          "Value": "Cut Tape (CT)",
+          "ProductCount": 6
+        },
+        {
+          "Id": 243,
+          "Value": "Digi-Reel®",
+          "ProductCount": 5
+        },
+        {
+          "Id": 1,
+          "Value": "Tape & Reel (TR)",
+          "ProductCount": 6
+        }
+      ]
+    },
+    "Status": {
+      "count": 2,
+      "sample": [
+        {
+          "Id": 0,
+          "Value": "Active",
+          "ProductCount": 8
+        },
+        {
+          "Id": 1,
+          "Value": "Obsolete",
+          "ProductCount": 2
+        }
+      ]
+    },
+    "Series": {
+      "count": 2,
+      "sample": [
+        {
+          "Id": 818,
+          "Value": "-",
+          "ProductCount": 8
+        },
+        {
+          "Id": 65760,
+          "Value": "OptiMOS™ 5",
+          "ProductCount": 2
+        }
+      ]
+    },
+    "ParametricFiltersCount": 18,
+    "ParametricFilters": [
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 606,
+        "ParameterName": "FET Type",
+        "ParameterType": "String",
+        "ValueCount": 1,
+        "SampleValues": [
+          {
+            "ProductCount": 10,
+            "ValueId": "378999",
+            "ValueName": "N-Channel"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 570,
+        "ParameterName": "Technology",
+        "ParameterType": "String",
+        "ValueCount": 1,
+        "SampleValues": [
+          {
+            "ProductCount": 10,
+            "ValueId": "377049",
+            "ValueName": "MOSFET (Metal Oxide)"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 2068,
+        "ParameterName": "Drain to Source Voltage (Vdss)",
+        "ParameterType": "UnitOfMeasure",
+        "ValueCount": 6,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "20 V",
+            "ValueName": "20 V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "25 V",
+            "ValueName": "25 V"
+          },
+          {
+            "ProductCount": 3,
+            "ValueId": "30 V",
+            "ValueName": "30 V"
+          },
+          {
+            "ProductCount": 3,
+            "ValueId": "40 V",
+            "ValueName": "40 V"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 608,
+        "ParameterName": "Current - Continuous Drain (Id) @ 25°C",
+        "ParameterType": "String",
+        "ValueCount": 9,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "136004",
+            "ValueName": "2.8A"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "231379",
+            "ValueName": "5.2A (Ta)"
+          },
+          {
+            "ProductCount": 2,
+            "ValueId": "837943",
+            "ValueName": "27.2A (Ta), 127A (Tc)"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "214402",
+            "ValueName": "40A (Tc)"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 1993,
+        "ParameterName": "Drive Voltage (Max Rds On, Min Rds On)",
+        "ParameterType": "String",
+        "ValueCount": 4,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "132384",
+            "ValueName": "2.5V, 4.5V"
+          },
+          {
+            "ProductCount": 6,
+            "ValueId": "208752",
+            "ValueName": "4.5V, 10V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "295275",
+            "ValueName": "8V, 10V"
+          },
+          {
+            "ProductCount": 2,
+            "ValueId": "74515",
+            "ValueName": "10V"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 612,
+        "ParameterName": "Rds On (Max) @ Id, Vgs",
+        "ParameterType": "String",
+        "ValueCount": 9,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "880373",
+            "ValueName": "0.59mOhm @ 60A, 10V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "44687",
+            "ValueName": "1.15mOhm @ 30A, 10V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "136098",
+            "ValueName": "2.8mOhm @ 30A, 10V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "726739",
+            "ValueName": "11mOhm @ 35A, 10"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 1236,
+        "ParameterName": "Vgs(th) (Max) @ Id",
+        "ParameterType": "String",
+        "ValueCount": 6,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "55624",
+            "ValueName": "1.5V @ 250µA"
+          },
+          {
+            "ProductCount": 2,
+            "ValueId": "168839",
+            "ValueName": "2V @ 250µA"
+          },
+          {
+            "ProductCount": 4,
+            "ValueId": "127012",
+            "ValueName": "2.2V @ 250µA"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "228598",
+            "ValueName": "4V @ 250µA"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 2262,
+        "ParameterName": "Gate Charge (Qg) (Max) @ Vgs",
+        "ParameterType": "CoupledUnitOfMeasure",
+        "ValueCount": 9,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "8.8 nC @ 10 V",
+            "ValueName": "8.8 nC @ 10 V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "9 nC @ 4.5 V",
+            "ValueName": "9 nC @ 4.5 V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "13.6 nC @ 10 V",
+            "ValueName": "13.6 nC @ 10 V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "14 nC @ 4.5 V",
+            "ValueName": "14 nC @ 4.5 V"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 1994,
+        "ParameterName": "Vgs (Max)",
+        "ParameterType": "String",
+        "ValueCount": 4,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "2903",
+            "ValueName": "±8V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "1597",
+            "ValueName": "±16V"
+          },
+          {
+            "ProductCount": 7,
+            "ValueId": "1945",
+            "ValueName": "±20V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "1",
+            "ValueName": "-"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 2263,
+        "ParameterName": "Input Capacitance (Ciss) (Max) @ Vds",
+        "ParameterType": "CoupledUnitOfMeasure",
+        "ValueCount": 8,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "423 pF @ 25 V",
+            "ValueName": "423 pF @ 25 V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "600 pF @ 10 V",
+            "ValueName": "600 pF @ 10 V"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "910 pF @ 12 V",
+            "ValueName": "910 pF @ 12 V"
+          },
+          {
+            "ProductCount": 2,
+            "ValueId": "1972 pF @ 15 V",
+            "ValueName": "1972 pF @ 15 V"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 959,
+        "ParameterName": "FET Feature",
+        "ParameterType": "String",
+        "ValueCount": 2,
+        "SampleValues": [
+          {
+            "ProductCount": 9,
+            "ValueId": "1",
+            "ValueName": "-"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "366729",
+            "ValueName": "Logic Level Gate, 4V Drive"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 1174,
+        "ParameterName": "Power Dissipation (Max)",
+        "ParameterType": "String",
+        "ValueCount": 9,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "47595",
+            "ValueName": "1.25W"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "55875",
+            "ValueName": "1.5W (Ta)"
+          },
+          {
+            "ProductCount": 2,
+            "ValueId": "176797",
+            "ValueName": "3.61W (Ta), 79W (Tc)"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "178035",
+            "ValueName": "3.75W (Ta), 115W (Tc)"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 252,
+        "ParameterName": "Operating Temperature",
+        "ParameterType": "String",
+        "ValueCount": 4,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "242931",
+            "ValueName": "-55°C ~ 150°C"
+          },
+          {
+            "ProductCount": 2,
+            "ValueId": "242933",
+            "ValueName": "-55°C ~ 150°C (TJ)"
+          },
+          {
+            "ProductCount": 6,
+            "ValueId": "242943",
+            "ValueName": "-55°C ~ 175°C (TJ)"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "1",
+            "ValueName": "-"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 1977,
+        "ParameterName": "Grade",
+        "ParameterType": "String",
+        "ValueCount": 2,
+        "SampleValues": [
+          {
+            "ProductCount": 3,
+            "ValueId": "1",
+            "ValueName": "-"
+          },
+          {
+            "ProductCount": 7,
+            "ValueId": "316912",
+            "ValueName": "Automotive"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 2700,
+        "ParameterName": "Qualification",
+        "ParameterType": "String",
+        "ValueCount": 2,
+        "SampleValues": [
+          {
+            "ProductCount": 3,
+            "ValueId": "1",
+            "ValueName": "-"
+          },
+          {
+            "ProductCount": 7,
+            "ValueId": "312104",
+            "ValueName": "AEC-Q101"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 69,
+        "ParameterName": "Mounting Type",
+        "ParameterType": "String",
+        "ValueCount": 2,
+        "SampleValues": [
+          {
+            "ProductCount": 6,
+            "ValueId": "409393",
+            "ValueName": "Surface Mount"
+          },
+          {
+            "ProductCount": 4,
+            "ValueId": "409430",
+            "ValueName": "Surface Mount, Wettable Flank"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 1291,
+        "ParameterName": "Supplier Device Package",
+        "ParameterType": "String",
+        "ValueCount": 7,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "248413",
+            "ValueName": "5-DFN (5x6) (8-SOFL)"
+          },
+          {
+            "ProductCount": 2,
+            "ValueId": "672837",
+            "ValueName": "5-DFNW (4.9x5.9) (8-SOFL-WF)"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "459503",
+            "ValueName": "MLPAK33"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "726758",
+            "ValueName": "PG-TDSON-8-25"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 278,
+          "Value": "Single FETs, MOSFETs"
+        },
+        "ParameterId": 16,
+        "ParameterName": "Package / Case",
+        "ParameterType": "String",
+        "ValueCount": 4,
+        "SampleValues": [
+          {
+            "ProductCount": 2,
+            "ValueId": "294806",
+            "ValueName": "8-PowerTDFN"
+          },
+          {
+            "ProductCount": 3,
+            "ValueId": "294807",
+            "ValueName": "8-PowerTDFN, 5 Leads"
+          },
+          {
+            "ProductCount": 3,
+            "ValueId": "294810",
+            "ValueName": "8-PowerVDFN"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "413318",
+            "ValueName": "TO-236-3, SC-59, SOT-23-3"
+          }
+        ]
+      }
+    ]
+  },
+  "ExactMatchesSample": [],
+  "ProductsSample": [
+    {
+      "Description": {
+        "ProductDescription": "SINGLE N-CHANNEL LOGIC LEVEL POW",
+        "DetailedDescription": "N-Channel 40 V 5.2A (Ta) 1.5W (Ta) Surface Mount SOT-23-3 (TO-236)"
+      },
+      "Manufacturer": {
+        "Id": 488,
+        "Name": "onsemi"
+      },
+      "ManufacturerProductNumber": "NVRGS042N04CLT1G",
+      "UnitPrice": 0.69,
+      "ProductUrl": "https://www.digikey.com/en/products/detail/onsemi/NVRGS042N04CLT1G/25602768",
+      "DatasheetUrl": "https://www.onsemi.com/pub/Collateral/NVRGS042N04CL-D.PDF",
+      "PhotoUrl": "[trimmed]",
+      "ProductVariations": [
+        {
+          "DigiKeyProductNumber": "488-NVRGS042N04CLT1G-ND",
+          "PackageType": {
+            "Id": 3,
+            "Name": "Bulk"
+          },
+          "StandardPricing": [
+            {
+              "BreakQuantity": 1,
+              "UnitPrice": 0.69,
+              "TotalPrice": 0.69
+            },
+            {
+              "BreakQuantity": 10,
+              "UnitPrice": 0.428,
+              "TotalPrice": 4.28
+            },
+            {
+              "BreakQuantity": 50,
+              "UnitPrice": 0.3128,
+              "TotalPrice": 15.64
+            },
+            {
+              "BreakQuantity": 100,
+              "UnitPrice": 0.2754,
+              "TotalPrice": 27.54
+            },
+            {
+              "BreakQuantity": 500,
+              "UnitPrice": 0.2094,
+              "TotalPrice": 104.7
+            }
+          ],
+          "MyPricing": "[REDACTED]",
+          "MarketPlace": false,
+          "TariffActive": true,
+          "Supplier": {
+            "Id": 488,
+            "Name": "onsemi"
+          },
+          "QuantityAvailableforPackageType": 2084,
+          "MaxQuantityForDistribution": 999999999,
+          "MinimumOrderQuantity": 1,
+          "StandardPackage": 1,
+          "DigiReelFee": 0.0
+        }
+      ],
+      "QuantityAvailable": 2084,
+      "ProductStatus": {
+        "Id": 0,
+        "Status": "Active"
+      },
+      "BackOrderNotAllowed": false,
+      "NormallyStocking": true,
+      "Discontinued": false,
+      "EndOfLife": false,
+      "Ncnr": false,
+      "PrimaryVideoUrl": "",
+      "Parameters": [
+        {
+          "ParameterId": 606,
+          "ParameterText": "FET Type",
+          "ParameterType": "String",
+          "ValueId": "378999",
+          "ValueText": "N-Channel"
+        },
+        {
+          "ParameterId": 570,
+          "ParameterText": "Technology",
+          "ParameterType": "String",
+          "ValueId": "377049",
+          "ValueText": "MOSFET (Metal Oxide)"
+        },
+        {
+          "ParameterId": 2068,
+          "ParameterText": "Drain to Source Voltage (Vdss)",
+          "ParameterType": "UnitOfMeasure",
+          "ValueId": "40 V",
+          "ValueText": "40 V"
+        },
+        {
+          "ParameterId": 608,
+          "ParameterText": "Current - Continuous Drain (Id) @ 25°C",
+          "ParameterType": "String",
+          "ValueId": "231379",
+          "ValueText": "5.2A (Ta)"
+        },
+        {
+          "ParameterId": 1993,
+          "ParameterText": "Drive Voltage (Max Rds On, Min Rds On)",
+          "ParameterType": "String",
+          "ValueId": "208752",
+          "ValueText": "4.5V, 10V"
+        },
+        {
+          "ParameterId": 612,
+          "ParameterText": "Rds On (Max) @ Id, Vgs",
+          "ParameterType": "String",
+          "ValueId": "191926",
+          "ValueText": "34mOhm @ 5A, 10V"
+        },
+        {
+          "ParameterId": 1236,
+          "ParameterText": "Vgs(th) (Max) @ Id",
+          "ParameterType": "String",
+          "ValueId": "127012",
+          "ValueText": "2.2V @ 250µA"
+        },
+        {
+          "ParameterId": 2262,
+          "ParameterText": "Gate Charge (Qg) (Max) @ Vgs",
+          "ParameterType": "CoupledUnitOfMeasure",
+          "ValueId": "8.8 nC @ 10 V",
+          "ValueText": "8.8 nC @ 10 V"
+        },
+        {
+          "ParameterId": 1994,
+          "ParameterText": "Vgs (Max)",
+          "ParameterType": "String",
+          "ValueId": "1945",
+          "ValueText": "±20V"
+        },
+        {
+          "ParameterId": 2263,
+          "ParameterText": "Input Capacitance (Ciss) (Max) @ Vds",
+          "ParameterType": "CoupledUnitOfMeasure",
+          "ValueId": "423 pF @ 25 V",
+          "ValueText": "423 pF @ 25 V"
+        },
+        {
+          "ParameterId": 959,
+          "ParameterText": "FET Feature",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 1174,
+          "ParameterText": "Power Dissipation (Max)",
+          "ParameterType": "String",
+          "ValueId": "55875",
+          "ValueText": "1.5W (Ta)"
+        },
+        {
+          "ParameterId": 252,
+          "ParameterText": "Operating Temperature",
+          "ParameterType": "String",
+          "ValueId": "242943",
+          "ValueText": "-55°C ~ 175°C (TJ)"
+        },
+        {
+          "ParameterId": 1977,
+          "ParameterText": "Grade",
+          "ParameterType": "String",
+          "ValueId": "316912",
+          "ValueText": "Automotive"
+        },
+        {
+          "ParameterId": 2700,
+          "ParameterText": "Qualification",
+          "ParameterType": "String",
+          "ValueId": "312104",
+          "ValueText": "AEC-Q101"
+        },
+        {
+          "ParameterId": 69,
+          "ParameterText": "Mounting Type",
+          "ParameterType": "String",
+          "ValueId": "409393",
+          "ValueText": "Surface Mount"
+        },
+        {
+          "ParameterId": 1291,
+          "ParameterText": "Supplier Device Package",
+          "ParameterType": "String",
+          "ValueId": "405410",
+          "ValueText": "SOT-23-3 (TO-236)"
+        },
+        {
+          "ParameterId": 16,
+          "ParameterText": "Package / Case",
+          "ParameterType": "String",
+          "ValueId": "413318",
+          "ValueText": "TO-236-3, SC-59, SOT-23-3"
+        }
+      ],
+      "BaseProductNumber": {},
+      "Category": {
+        "CategoryId": 19,
+        "ParentId": 0,
+        "Name": "Discrete Semiconductor Products",
+        "ProductCount": 0,
+        "NewProductCount": 0,
+        "ImageUrl": "[trimmed]",
+        "SeoDescription": "[trimmed]",
+        "ChildCategories": [
+          {
+            "CategoryId": 2045,
+            "ParentId": 19,
+            "Name": "Transistors",
+            "ProductCount": 0,
+            "NewProductCount": 0,
+            "ImageUrl": "[trimmed]",
+            "SeoDescription": "[trimmed]",
+            "ChildCategories": [
+              {
+                "CategoryId": 2088,
+                "ParentId": 2045,
+                "Name": "FETs, MOSFETs",
+                "ProductCount": 0,
+                "NewProductCount": 0,
+                "ImageUrl": "[trimmed]",
+                "SeoDescription": "[trimmed]",
+                "ChildCategories": [
+                  {
+                    "CategoryId": 278,
+                    "ParentId": 2088,
+                    "Name": "Single FETs, MOSFETs",
+                    "ProductCount": 0,
+                    "NewProductCount": 0,
+                    "ImageUrl": "[trimmed]",
+                    "SeoDescription": "[trimmed]",
+                    "ChildCategories": []
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "ManufacturerLeadWeeks": "49",
+      "ManufacturerPublicQuantity": 0,
+      "Series": {
+        "Id": 818,
+        "Name": "-"
+      },
+      "Classifications": {
+        "ReachStatus": "REACH Unaffected",
+        "RohsStatus": "ROHS3 Compliant",
+        "MoistureSensitivityLevel": "1  (Unlimited)",
+        "ExportControlClassNumber": "EAR99",
+        "HtsusCode": "8541.29.0055"
+      },
+      "OtherNames": [
+        "488-NVRGS042N04CLT1G"
+      ]
+    },
+    {
+      "Description": {
+        "ProductDescription": "SINGLE N-CHANNEL LOGIC LEVEL POW",
+        "DetailedDescription": "N-Channel 30 V 27.2A (Ta), 127A (Tc) 3.61W (Ta), 79W (Tc) Surface Mount 5-DFN (5x6) (8-SOFL)"
+      },
+      "Manufacturer": {
+        "Id": 488,
+        "Name": "onsemi"
+      },
+      "ManufacturerProductNumber": "NVMFS4C305NET1G-YE",
+      "UnitPrice": 1.37,
+      "ProductUrl": "https://www.digikey.com/en/products/detail/onsemi/NVMFS4C305NET1G-YE/25601807",
+      "DatasheetUrl": "https://www.onsemi.com/pub/Collateral/NVMFS4C05N-D.PDF",
+      "PhotoUrl": "[trimmed]",
+      "ProductVariations": [
+        {
+          "DigiKeyProductNumber": "488-NVMFS4C305NET1G-YE-ND",
+          "PackageType": {
+            "Id": 3,
+            "Name": "Bulk"
+          },
+          "StandardPricing": [
+            {
+              "BreakQuantity": 1,
+              "UnitPrice": 1.37,
+              "TotalPrice": 1.37
+            },
+            {
+              "BreakQuantity": 10,
+              "UnitPrice": 0.865,
+              "TotalPrice": 8.65
+            },
+            {
+              "BreakQuantity": 50,
+              "UnitPrice": 0.645,
+              "TotalPrice": 32.25
+            },
+            {
+              "BreakQuantity": 100,
+              "UnitPrice": 0.5739,
+              "TotalPrice": 57.39
+            },
+            {
+              "BreakQuantity": 500,
+              "UnitPrice": 0.44886,
+              "TotalPrice": 224.43
+            }
+          ],
+          "MyPricing": "[REDACTED]",
+          "MarketPlace": false,
+          "TariffActive": true,
+          "Supplier": {
+            "Id": 488,
+            "Name": "onsemi"
+          },
+          "QuantityAvailableforPackageType": 1466,
+          "MaxQuantityForDistribution": 999999999,
+          "MinimumOrderQuantity": 1,
+          "StandardPackage": 1,
+          "DigiReelFee": 0.0
+        }
+      ],
+      "QuantityAvailable": 1466,
+      "ProductStatus": {
+        "Id": 0,
+        "Status": "Active"
+      },
+      "BackOrderNotAllowed": false,
+      "NormallyStocking": true,
+      "Discontinued": false,
+      "EndOfLife": false,
+      "Ncnr": false,
+      "PrimaryVideoUrl": "",
+      "Parameters": [
+        {
+          "ParameterId": 606,
+          "ParameterText": "FET Type",
+          "ParameterType": "String",
+          "ValueId": "378999",
+          "ValueText": "N-Channel"
+        },
+        {
+          "ParameterId": 570,
+          "ParameterText": "Technology",
+          "ParameterType": "String",
+          "ValueId": "377049",
+          "ValueText": "MOSFET (Metal Oxide)"
+        },
+        {
+          "ParameterId": 2068,
+          "ParameterText": "Drain to Source Voltage (Vdss)",
+          "ParameterType": "UnitOfMeasure",
+          "ValueId": "30 V",
+          "ValueText": "30 V"
+        },
+        {
+          "ParameterId": 608,
+          "ParameterText": "Current - Continuous Drain (Id) @ 25°C",
+          "ParameterType": "String",
+          "ValueId": "837943",
+          "ValueText": "27.2A (Ta), 127A (Tc)"
+        },
+        {
+          "ParameterId": 1993,
+          "ParameterText": "Drive Voltage (Max Rds On, Min Rds On)",
+          "ParameterType": "String",
+          "ValueId": "208752",
+          "ValueText": "4.5V, 10V"
+        },
+        {
+          "ParameterId": 612,
+          "ParameterText": "Rds On (Max) @ Id, Vgs",
+          "ParameterType": "String",
+          "ValueId": "136098",
+          "ValueText": "2.8mOhm @ 30A, 10V"
+        },
+        {
+          "ParameterId": 1236,
+          "ParameterText": "Vgs(th) (Max) @ Id",
+          "ParameterType": "String",
+          "ValueId": "127012",
+          "ValueText": "2.2V @ 250µA"
+        },
+        {
+          "ParameterId": 2262,
+          "ParameterText": "Gate Charge (Qg) (Max) @ Vgs",
+          "ParameterType": "CoupledUnitOfMeasure",
+          "ValueId": "14 nC @ 4.5 V",
+          "ValueText": "14 nC @ 4.5 V"
+        },
+        {
+          "ParameterId": 1994,
+          "ParameterText": "Vgs (Max)",
+          "ParameterType": "String",
+          "ValueId": "1945",
+          "ValueText": "±20V"
+        },
+        {
+          "ParameterId": 2263,
+          "ParameterText": "Input Capacitance (Ciss) (Max) @ Vds",
+          "ParameterType": "CoupledUnitOfMeasure",
+          "ValueId": "1972 pF @ 15 V",
+          "ValueText": "1972 pF @ 15 V"
+        },
+        {
+          "ParameterId": 959,
+          "ParameterText": "FET Feature",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 1174,
+          "ParameterText": "Power Dissipation (Max)",
+          "ParameterType": "String",
+          "ValueId": "176797",
+          "ValueText": "3.61W (Ta), 79W (Tc)"
+        },
+        {
+          "ParameterId": 252,
+          "ParameterText": "Operating Temperature",
+          "ParameterType": "String",
+          "ValueId": "242943",
+          "ValueText": "-55°C ~ 175°C (TJ)"
+        },
+        {
+          "ParameterId": 1977,
+          "ParameterText": "Grade",
+          "ParameterType": "String",
+          "ValueId": "316912",
+          "ValueText": "Automotive"
+        },
+        {
+          "ParameterId": 2700,
+          "ParameterText": "Qualification",
+          "ParameterType": "String",
+          "ValueId": "312104",
+          "ValueText": "AEC-Q101"
+        },
+        {
+          "ParameterId": 69,
+          "ParameterText": "Mounting Type",
+          "ParameterType": "String",
+          "ValueId": "409393",
+          "ValueText": "Surface Mount"
+        },
+        {
+          "ParameterId": 1291,
+          "ParameterText": "Supplier Device Package",
+          "ParameterType": "String",
+          "ValueId": "248413",
+          "ValueText": "5-DFN (5x6) (8-SOFL)"
+        },
+        {
+          "ParameterId": 16,
+          "ParameterText": "Package / Case",
+          "ParameterType": "String",
+          "ValueId": "294807",
+          "ValueText": "8-PowerTDFN, 5 Leads"
+        }
+      ],
+      "BaseProductNumber": {
+        "Id": 150432,
+        "Name": "NVMFS4"
+      },
+      "Category": {
+        "CategoryId": 19,
+        "ParentId": 0,
+        "Name": "Discrete Semiconductor Products",
+        "ProductCount": 0,
+        "NewProductCount": 0,
+        "ImageUrl": "[trimmed]",
+        "SeoDescription": "[trimmed]",
+        "ChildCategories": [
+          {
+            "CategoryId": 2045,
+            "ParentId": 19,
+            "Name": "Transistors",
+            "ProductCount": 0,
+            "NewProductCount": 0,
+            "ImageUrl": "[trimmed]",
+            "SeoDescription": "[trimmed]",
+            "ChildCategories": [
+              {
+                "CategoryId": 2088,
+                "ParentId": 2045,
+                "Name": "FETs, MOSFETs",
+                "ProductCount": 0,
+                "NewProductCount": 0,
+                "ImageUrl": "[trimmed]",
+                "SeoDescription": "[trimmed]",
+                "ChildCategories": [
+                  {
+                    "CategoryId": 278,
+                    "ParentId": 2088,
+                    "Name": "Single FETs, MOSFETs",
+                    "ProductCount": 0,
+                    "NewProductCount": 0,
+                    "ImageUrl": "[trimmed]",
+                    "SeoDescription": "[trimmed]",
+                    "ChildCategories": []
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "ManufacturerLeadWeeks": "50",
+      "ManufacturerPublicQuantity": 37500,
+      "Series": {
+        "Id": 818,
+        "Name": "-"
+      },
+      "Classifications": {
+        "ReachStatus": "REACH Unaffected",
+        "RohsStatus": "Unknown",
+        "MoistureSensitivityLevel": "",
+        "ExportControlClassNumber": "EAR99",
+        "HtsusCode": "8541.29.0055"
+      },
+      "OtherNames": [
+        "488-NVMFS4C305NET1G-YE"
+      ]
+    }
+  ],
+  "request_payload": {
+    "Keywords": "logic level N-channel MOSFET",
+    "Limit": 10,
+    "Offset": 0,
+    "FilterOptionsRequest": {
+      "MarketPlaceFilter": "ExcludeMarketPlace",
+      "MinimumQuantityAvailable": 1,
+      "CategoryFilter": [
+        {
+          "Id": "278"
+        }
+      ]
+    }
+  }
+}

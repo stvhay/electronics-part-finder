@@ -1,0 +1,569 @@
+{
+  "top_level_keys": [
+    "Categories",
+    "ProductCount",
+    "SearchLocaleUsed"
+  ],
+  "ProductCount": 50,
+  "SearchLocaleUsed": {
+    "Site": "US",
+    "Language": "en",
+    "Currency": "USD"
+  },
+  "root_category_count": 50,
+  "total_category_nodes": 1201,
+  "leaf_category_nodes": 1060,
+  "selected_ids": {
+    "ceramic_capacitors": 60,
+    "single_fets_mosfets": 278,
+    "dc_dc_switching_regulators": 739
+  },
+  "root_categories": [
+    {
+      "CategoryId": 28,
+      "Name": "Anti-Static, ESD, Clean Room Products",
+      "ProductCount": 8909,
+      "ChildCount": 11
+    },
+    {
+      "CategoryId": 10,
+      "Name": "Audio Products",
+      "ProductCount": 12982,
+      "ChildCount": 6
+    },
+    {
+      "CategoryId": 6,
+      "Name": "Battery Products",
+      "ProductCount": 8792,
+      "ChildCount": 7
+    },
+    {
+      "CategoryId": 27,
+      "Name": "Boxes, Enclosures, Racks",
+      "ProductCount": 89728,
+      "ChildCount": 20
+    },
+    {
+      "CategoryId": 21,
+      "Name": "Cable Assemblies",
+      "ProductCount": 1048284,
+      "ChildCount": 21
+    },
+    {
+      "CategoryId": 22,
+      "Name": "Cables, Wires",
+      "ProductCount": 99176,
+      "ChildCount": 8
+    },
+    {
+      "CategoryId": 23,
+      "Name": "Cables, Wires - Management",
+      "ProductCount": 150723,
+      "ChildCount": 21
+    },
+    {
+      "CategoryId": 3,
+      "Name": "Capacitors",
+      "ProductCount": 1453938,
+      "ChildCount": 15
+    },
+    {
+      "CategoryId": 9,
+      "Name": "Circuit Protection",
+      "ProductCount": 314414,
+      "ChildCount": 14
+    },
+    {
+      "CategoryId": 38,
+      "Name": "Computer Equipment",
+      "ProductCount": 12511,
+      "ChildCount": 18
+    },
+    {
+      "CategoryId": 20,
+      "Name": "Connectors, Interconnects",
+      "ProductCount": 5423437,
+      "ChildCount": 29
+    },
+    {
+      "CategoryId": 12,
+      "Name": "Crystals, Oscillators, Resonators",
+      "ProductCount": 566607,
+      "ChildCount": 8
+    },
+    {
+      "CategoryId": 33,
+      "Name": "Development Boards, Kits, Programmers",
+      "ProductCount": 72579,
+      "ChildCount": 5
+    },
+    {
+      "CategoryId": 19,
+      "Name": "Discrete Semiconductor Products",
+      "ProductCount": 261356,
+      "ChildCount": 5
+    },
+    {
+      "CategoryId": 45,
+      "Name": "Embedded Computers",
+      "ProductCount": 11432,
+      "ChildCount": 4
+    },
+    {
+      "CategoryId": 16,
+      "Name": "Fans, Blowers, Thermal Management",
+      "ProductCount": 163725,
+      "ChildCount": 3
+    },
+    {
+      "CategoryId": 36,
+      "Name": "Filters",
+      "ProductCount": 49488,
+      "ChildCount": 14
+    },
+    {
+      "CategoryId": 26,
+      "Name": "Hardware, Fasteners, Accessories",
+      "ProductCount": 281100,
+      "ChildCount": 24
+    },
+    {
+      "CategoryId": 4,
+      "Name": "Inductors, Coils, Chokes",
+      "ProductCount": 167784,
+      "ChildCount": 5
+    },
+    {
+      "CategoryId": 34,
+      "Name": "Industrial Automation and Controls",
+      "ProductCount": 302676,
+      "ChildCount": 23
+    },
+    {
+      "CategoryId": 49,
+      "Name": "Industrial Supplies",
+      "ProductCount": 14986,
+      "ChildCount": 16
+    },
+    {
+      "CategoryId": 32,
+      "Name": "Integrated Circuits (ICs)",
+      "ProductCount": 641996,
+      "ChildCount": 10
+    },
+    {
+      "CategoryId": 39,
+      "Name": "Isolators",
+      "ProductCount": 29522,
+      "ChildCount": 4
+    },
+    {
+      "CategoryId": 31,
+      "Name": "Kits",
+      "ProductCount": 19835,
+      "ChildCount": 32
+    },
+    {
+      "CategoryId": 980,
+      "Name": "Labels, Signs, Barriers, Identification",
+      "ProductCount": 45896,
+      "ChildCount": 7
+    },
+    {
+      "CategoryId": 35,
+      "Name": "Line Protection, Distribution, Backups",
+      "ProductCount": 13254,
+      "ChildCount": 5
+    },
+    {
+      "CategoryId": 46,
+      "Name": "Magnetics - Transformer, Inductor Components",
+      "ProductCount": 13916,
+      "ChildCount": 3
+    },
+    {
+      "CategoryId": 47,
+      "Name": "Maker/DIY, Educational",
+      "ProductCount": 2946,
+      "ChildCount": 6
+    },
+    {
+      "CategoryId": 24,
+      "Name": "Memory - Modules, Cards",
+      "ProductCount": 15206,
+      "ChildCount": 6
+    },
+    {
+      "CategoryId": 13,
+      "Name": "Motors, Actuators, Solenoids and Drivers",
+      "ProductCount": 170648,
+      "ChildCount": 7
+    },
+    {
+      "CategoryId": 44,
+      "Name": "Networking Solutions",
+      "ProductCount": 28426,
+      "ChildCount": 6
+    },
+    {
+      "CategoryId": 42,
+      "Name": "Optical Inspection Equipment",
+      "ProductCount": 4425,
+      "ChildCount": 11
+    },
+    {
+      "CategoryId": 41,
+      "Name": "Optics",
+      "ProductCount": 2087,
+      "ChildCount": 7
+    },
+    {
+      "CategoryId": 7,
+      "Name": "Optoelectronics",
+      "ProductCount": 257114,
+      "ChildCount": 45
+    },
+    {
+      "CategoryId": 5,
+      "Name": "Potentiometers, Variable Resistors",
+      "ProductCount": 704772,
+      "ChildCount": 9
+    },
+    {
+      "CategoryId": 43,
+      "Name": "Power Supplies - Board Mount",
+      "ProductCount": 108689,
+      "ChildCount": 4
+    },
+    {
+      "CategoryId": 8,
+      "Name": "Power Supplies - External/Internal (Off-Board)",
+      "ProductCount": 82145,
+      "ChildCount": 11
+    },
+    {
+      "CategoryId": 30,
+      "Name": "Prototyping, Fabrication Products",
+      "ProductCount": 6485,
+      "ChildCount": 15
+    },
+    {
+      "CategoryId": 14,
+      "Name": "Relays",
+      "ProductCount": 80602,
+      "ChildCount": 12
+    },
+    {
+      "CategoryId": 2,
+      "Name": "Resistors",
+      "ProductCount": 1815375,
+      "ChildCount": 7
+    },
+    {
+      "CategoryId": 37,
+      "Name": "RF and Wireless",
+      "ProductCount": 107934,
+      "ChildCount": 31
+    },
+    {
+      "CategoryId": 2116,
+      "Name": "Safety Products",
+      "ProductCount": 26742,
+      "ChildCount": 3
+    },
+    {
+      "CategoryId": 25,
+      "Name": "Sensors, Transducers",
+      "ProductCount": 196255,
+      "ChildCount": 32
+    },
+    {
+      "CategoryId": 18,
+      "Name": "Soldering, Desoldering, Rework Products",
+      "ProductCount": 14489,
+      "ChildCount": 11
+    },
+    {
+      "CategoryId": 15,
+      "Name": "Switches",
+      "ProductCount": 280566,
+      "ChildCount": 21
+    },
+    {
+      "CategoryId": 40,
+      "Name": "Tapes, Adhesives, Materials",
+      "ProductCount": 31706,
+      "ChildCount": 12
+    },
+    {
+      "CategoryId": 29,
+      "Name": "Test and Measurement",
+      "ProductCount": 43973,
+      "ChildCount": 8
+    },
+    {
+      "CategoryId": 17,
+      "Name": "Tools",
+      "ProductCount": 179957,
+      "ChildCount": 35
+    },
+    {
+      "CategoryId": 11,
+      "Name": "Transformers",
+      "ProductCount": 18950,
+      "ChildCount": 8
+    },
+    {
+      "CategoryId": 1,
+      "Name": "Uncategorized",
+      "ProductCount": 175660,
+      "ChildCount": 1
+    }
+  ],
+  "matched_subtrees": {
+    "mlcc": [
+      {
+        "CategoryId": 3,
+        "ParentId": null,
+        "Name": "Capacitors",
+        "Path": "Capacitors",
+        "ProductCount": 1453938,
+        "NewProductCount": null,
+        "ChildCount": 15,
+        "SampleChildren": [
+          {
+            "CategoryId": 63,
+            "Name": "Accessories",
+            "ProductCount": 221
+          },
+          {
+            "CategoryId": 69,
+            "Name": "Aluminum - Polymer Capacitors",
+            "ProductCount": 10666
+          },
+          {
+            "CategoryId": 58,
+            "Name": "Aluminum Electrolytic Capacitors",
+            "ProductCount": 116286
+          },
+          {
+            "CategoryId": 57,
+            "Name": "Capacitor Networks, Arrays",
+            "ProductCount": 1371
+          },
+          {
+            "CategoryId": 60,
+            "Name": "Ceramic Capacitors",
+            "ProductCount": 958757
+          },
+          {
+            "CategoryId": 61,
+            "Name": "Electric Double Layer Capacitors (EDLC), Supercapacitors",
+            "ProductCount": 3295
+          },
+          {
+            "CategoryId": 62,
+            "Name": "Film Capacitors",
+            "ProductCount": 163095
+          },
+          {
+            "CategoryId": 64,
+            "Name": "Mica and PTFE Capacitors",
+            "ProductCount": 9111
+          },
+          {
+            "CategoryId": 2112,
+            "Name": "Motor Start, Motor Run Capacitors (AC)",
+            "ProductCount": 3192
+          },
+          {
+            "CategoryId": 67,
+            "Name": "Niobium Oxide Capacitors",
+            "ProductCount": 214
+          },
+          {
+            "CategoryId": 68,
+            "Name": "Silicon Capacitors",
+            "ProductCount": 455
+          },
+          {
+            "CategoryId": 70,
+            "Name": "Tantalum - Polymer Capacitors",
+            "ProductCount": 13497
+          }
+        ]
+      },
+      {
+        "CategoryId": 60,
+        "ParentId": 3,
+        "Name": "Ceramic Capacitors",
+        "Path": "Capacitors > Ceramic Capacitors",
+        "ProductCount": 958757,
+        "NewProductCount": null,
+        "ChildCount": 0,
+        "SampleChildren": []
+      }
+    ],
+    "mosfet": [
+      {
+        "CategoryId": 2088,
+        "ParentId": 2045,
+        "Name": "FETs, MOSFETs",
+        "Path": "Discrete Semiconductor Products > Transistors > FETs, MOSFETs",
+        "ProductCount": 58107,
+        "NewProductCount": null,
+        "ChildCount": 3,
+        "SampleChildren": [
+          {
+            "CategoryId": 289,
+            "Name": "FET, MOSFET Arrays",
+            "ProductCount": 6407
+          },
+          {
+            "CategoryId": 285,
+            "Name": "RF FETs, MOSFETs",
+            "ProductCount": 3591
+          },
+          {
+            "CategoryId": 278,
+            "Name": "Single FETs, MOSFETs",
+            "ProductCount": 48109
+          }
+        ]
+      },
+      {
+        "CategoryId": 285,
+        "ParentId": 2088,
+        "Name": "RF FETs, MOSFETs",
+        "Path": "Discrete Semiconductor Products > Transistors > FETs, MOSFETs > RF FETs, MOSFETs",
+        "ProductCount": 3591,
+        "NewProductCount": null,
+        "ChildCount": 0,
+        "SampleChildren": []
+      },
+      {
+        "CategoryId": 278,
+        "ParentId": 2088,
+        "Name": "Single FETs, MOSFETs",
+        "Path": "Discrete Semiconductor Products > Transistors > FETs, MOSFETs > Single FETs, MOSFETs",
+        "ProductCount": 48109,
+        "NewProductCount": null,
+        "ChildCount": 0,
+        "SampleChildren": []
+      }
+    ],
+    "pmic_voltage_reg": [
+      {
+        "CategoryId": 2025,
+        "ParentId": 32,
+        "Name": "Power Management (PMIC)",
+        "Path": "Integrated Circuits (ICs) > Power Management (PMIC)",
+        "ProductCount": 228712,
+        "NewProductCount": null,
+        "ChildCount": 30,
+        "SampleChildren": [
+          {
+            "CategoryId": 748,
+            "Name": "AC DC Converters, Offline Switchers",
+            "ProductCount": 4475
+          },
+          {
+            "CategoryId": 781,
+            "Name": "Battery Chargers",
+            "ProductCount": 3435
+          },
+          {
+            "CategoryId": 713,
+            "Name": "Battery Management",
+            "ProductCount": 4749
+          },
+          {
+            "CategoryId": 734,
+            "Name": "Current Regulation/Management",
+            "ProductCount": 1462
+          },
+          {
+            "CategoryId": 715,
+            "Name": "DC DC Switching Controllers",
+            "ProductCount": 10708
+          },
+          {
+            "CategoryId": 729,
+            "Name": "Display Drivers",
+            "ProductCount": 1164
+          },
+          {
+            "CategoryId": 765,
+            "Name": "Energy Metering",
+            "ProductCount": 489
+          },
+          {
+            "CategoryId": 746,
+            "Name": "Full, Half-Bridge (H Bridge) Drivers",
+            "ProductCount": 1324
+          },
+          {
+            "CategoryId": 730,
+            "Name": "Gate Drivers",
+            "ProductCount": 6407
+          },
+          {
+            "CategoryId": 718,
+            "Name": "Hot Swap Controllers",
+            "ProductCount": 2045
+          },
+          {
+            "CategoryId": 681,
+            "Name": "Laser Drivers",
+            "ProductCount": 392
+          },
+          {
+            "CategoryId": 745,
+            "Name": "LED Drivers",
+            "ProductCount": 6998
+          }
+        ]
+      },
+      {
+        "CategoryId": 739,
+        "ParentId": 2025,
+        "Name": "Voltage Regulators - DC DC Switching Regulators",
+        "Path": "Integrated Circuits (ICs) > Power Management (PMIC) > Voltage Regulators - DC DC Switching Regulators",
+        "ProductCount": 37229,
+        "NewProductCount": null,
+        "ChildCount": 0,
+        "SampleChildren": []
+      },
+      {
+        "CategoryId": 776,
+        "ParentId": 2025,
+        "Name": "Voltage Regulators - Linear + Switching",
+        "Path": "Integrated Circuits (ICs) > Power Management (PMIC) > Voltage Regulators - Linear + Switching",
+        "ProductCount": 1505,
+        "NewProductCount": null,
+        "ChildCount": 0,
+        "SampleChildren": []
+      },
+      {
+        "CategoryId": 757,
+        "ParentId": 2025,
+        "Name": "Voltage Regulators - Linear Regulator Controllers",
+        "Path": "Integrated Circuits (ICs) > Power Management (PMIC) > Voltage Regulators - Linear Regulator Controllers",
+        "ProductCount": 414,
+        "NewProductCount": null,
+        "ChildCount": 0,
+        "SampleChildren": []
+      },
+      {
+        "CategoryId": 699,
+        "ParentId": 2025,
+        "Name": "Voltage Regulators - Linear, Low Drop Out (LDO) Regulators",
+        "Path": "Integrated Circuits (ICs) > Power Management (PMIC) > Voltage Regulators - Linear, Low Drop Out (LDO) Regulators",
+        "ProductCount": 67421,
+        "NewProductCount": null,
+        "ChildCount": 0,
+        "SampleChildren": []
+      }
+    ]
+  }
+}

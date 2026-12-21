@@ -1,0 +1,344 @@
+{
+  "top_level_keys": [
+    "AccountIdUsed",
+    "CustomerIdUsed",
+    "Product",
+    "SearchLocaleUsed"
+  ],
+  "SearchLocaleUsed": {
+    "Site": "US",
+    "Language": "en",
+    "Currency": "USD"
+  },
+  "Product": {
+    "Description": {
+      "ProductDescription": "IC REG BUCK ADJ 750MA 6DSBGA",
+      "DetailedDescription": "Buck Switching Regulator IC Positive Adjustable 1.8V 1 Output 750mA 6-XFBGA, DSBGA"
+    },
+    "Manufacturer": {
+      "Id": 296,
+      "Name": "Texas Instruments"
+    },
+    "ManufacturerProductNumber": "TPS62840YBGR",
+    "UnitPrice": 2.15,
+    "ProductUrl": "https://www.digikey.com/en/products/detail/texas-instruments/TPS62840YBGR/10445095",
+    "DatasheetUrl": "https://www.ti.com/general/docs/suppproductinfo.tsp?distId=10&gotoUrl=https%3A%2F%2Fwww.ti.com%2Flit%2Fgpn%2Ftps62840",
+    "PhotoUrl": "[trimmed]",
+    "ProductVariations": [
+      {
+        "DigiKeyProductNumber": "296-TPS62840YBGRTR-ND",
+        "PackageType": {
+          "Id": 1,
+          "Name": "Tape & Reel (TR)"
+        },
+        "StandardPricing": [
+          {
+            "BreakQuantity": 3000,
+            "UnitPrice": 1.09082,
+            "TotalPrice": 3272.46
+          },
+          {
+            "BreakQuantity": 6000,
+            "UnitPrice": 1.06876,
+            "TotalPrice": 6412.56
+          },
+          {
+            "BreakQuantity": 9000,
+            "UnitPrice": 1.05773,
+            "TotalPrice": 9519.57
+          }
+        ],
+        "MyPricing": "[REDACTED]",
+        "MarketPlace": false,
+        "TariffActive": true,
+        "Supplier": {
+          "Id": 296,
+          "Name": "Texas Instruments"
+        },
+        "QuantityAvailableforPackageType": 6000,
+        "MaxQuantityForDistribution": 999999999,
+        "MinimumOrderQuantity": 3000,
+        "DigiReelFee": 0.0
+      },
+      {
+        "DigiKeyProductNumber": "296-TPS62840YBGRCT-ND",
+        "PackageType": {
+          "Id": 2,
+          "Name": "Cut Tape (CT)"
+        },
+        "StandardPricing": [
+          {
+            "BreakQuantity": 1,
+            "UnitPrice": 2.15,
+            "TotalPrice": 2.15
+          },
+          {
+            "BreakQuantity": 10,
+            "UnitPrice": 1.585,
+            "TotalPrice": 15.85
+          },
+          {
+            "BreakQuantity": 25,
+            "UnitPrice": 1.4444,
+            "TotalPrice": 36.11
+          },
+          {
+            "BreakQuantity": 100,
+            "UnitPrice": 1.2902,
+            "TotalPrice": 129.02
+          },
+          {
+            "BreakQuantity": 250,
+            "UnitPrice": 1.21668,
+            "TotalPrice": 304.17
+          },
+          {
+            "BreakQuantity": 500,
+            "UnitPrice": 1.17656,
+            "TotalPrice": 588.28
+          }
+        ],
+        "MyPricing": "[REDACTED]",
+        "MarketPlace": false,
+        "TariffActive": true,
+        "Supplier": {
+          "Id": 296,
+          "Name": "Texas Instruments"
+        },
+        "QuantityAvailableforPackageType": 8051,
+        "MaxQuantityForDistribution": 999999999,
+        "MinimumOrderQuantity": 1,
+        "DigiReelFee": 0.0
+      },
+      {
+        "DigiKeyProductNumber": "296-TPS62840YBGRDKR-ND",
+        "PackageType": {
+          "Id": 243,
+          "Name": "Digi-Reel®"
+        },
+        "StandardPricing": [
+          {
+            "BreakQuantity": 1,
+            "UnitPrice": 2.15,
+            "TotalPrice": 2.15
+          },
+          {
+            "BreakQuantity": 10,
+            "UnitPrice": 1.585,
+            "TotalPrice": 15.85
+          },
+          {
+            "BreakQuantity": 25,
+            "UnitPrice": 1.4444,
+            "TotalPrice": 36.11
+          },
+          {
+            "BreakQuantity": 100,
+            "UnitPrice": 1.2902,
+            "TotalPrice": 129.02
+          },
+          {
+            "BreakQuantity": 250,
+            "UnitPrice": 1.21668,
+            "TotalPrice": 304.17
+          },
+          {
+            "BreakQuantity": 500,
+            "UnitPrice": 1.17656,
+            "TotalPrice": 588.28
+          }
+        ],
+        "MyPricing": "[REDACTED]",
+        "MarketPlace": false,
+        "TariffActive": true,
+        "Supplier": {
+          "Id": 296,
+          "Name": "Texas Instruments"
+        },
+        "QuantityAvailableforPackageType": 8051,
+        "MaxQuantityForDistribution": 999999999,
+        "MinimumOrderQuantity": 1,
+        "DigiReelFee": 7.0
+      }
+    ],
+    "QuantityAvailable": 8051,
+    "ProductStatus": {
+      "Id": 0,
+      "Status": "Active"
+    },
+    "BackOrderNotAllowed": false,
+    "NormallyStocking": true,
+    "Discontinued": false,
+    "EndOfLife": false,
+    "Ncnr": false,
+    "PrimaryVideoUrl": "",
+    "Parameters": [
+      {
+        "ParameterId": 110,
+        "ParameterText": "Function",
+        "ParameterType": "String",
+        "ValueId": "408308",
+        "ValueText": "Step-Down"
+      },
+      {
+        "ParameterId": 255,
+        "ParameterText": "Output Configuration",
+        "ParameterType": "String",
+        "ValueId": "389019",
+        "ValueText": "Positive"
+      },
+      {
+        "ParameterId": 1098,
+        "ParameterText": "Topology",
+        "ParameterType": "String",
+        "ValueId": "323617",
+        "ValueText": "Buck"
+      },
+      {
+        "ParameterId": 41,
+        "ParameterText": "Output Type",
+        "ParameterType": "String",
+        "ValueId": "310372",
+        "ValueText": "Adjustable"
+      },
+      {
+        "ParameterId": 87,
+        "ParameterText": "Number of Outputs",
+        "ParameterType": "String",
+        "ValueId": "39665",
+        "ValueText": "1"
+      },
+      {
+        "ParameterId": 1471,
+        "ParameterText": "Voltage - Input (Min)",
+        "ParameterType": "String",
+        "ValueId": "61153",
+        "ValueText": "1.8V"
+      },
+      {
+        "ParameterId": 573,
+        "ParameterText": "Voltage - Input (Max)",
+        "ParameterType": "String",
+        "ValueId": "253213",
+        "ValueText": "6.5V"
+      },
+      {
+        "ParameterId": 1779,
+        "ParameterText": "Voltage - Output (Min/Fixed)",
+        "ParameterType": "String",
+        "ValueId": "61153",
+        "ValueText": "1.8V"
+      },
+      {
+        "ParameterId": 1429,
+        "ParameterText": "Voltage - Output (Max)",
+        "ParameterType": "String",
+        "ValueId": "174115",
+        "ValueText": "3.3V"
+      },
+      {
+        "ParameterId": 129,
+        "ParameterText": "Current - Output",
+        "ParameterType": "String",
+        "ValueId": "277416",
+        "ValueText": "750mA"
+      },
+      {
+        "ParameterId": 384,
+        "ParameterText": "Frequency - Switching",
+        "ParameterType": "String",
+        "ValueId": "61041",
+        "ValueText": "1.8MHz"
+      },
+      {
+        "ParameterId": 1320,
+        "ParameterText": "Synchronous Rectifier",
+        "ParameterType": "String",
+        "ValueId": "423329",
+        "ValueText": "Yes"
+      },
+      {
+        "ParameterId": 252,
+        "ParameterText": "Operating Temperature",
+        "ParameterType": "String",
+        "ValueId": "212481",
+        "ValueText": "-40°C ~ 125°C (TJ)"
+      },
+      {
+        "ParameterId": 69,
+        "ParameterText": "Mounting Type",
+        "ParameterType": "String",
+        "ValueId": "409393",
+        "ValueText": "Surface Mount"
+      },
+      {
+        "ParameterId": 16,
+        "ParameterText": "Package / Case",
+        "ParameterType": "String",
+        "ValueId": "267796",
+        "ValueText": "6-XFBGA, DSBGA"
+      },
+      {
+        "ParameterId": 1291,
+        "ParameterText": "Supplier Device Package",
+        "ParameterType": "String",
+        "ValueId": "425041",
+        "ValueText": "6-DSBGA (0.97x1.47)"
+      }
+    ],
+    "BaseProductNumber": {
+      "Id": 29234,
+      "Name": "TPS62840"
+    },
+    "Category": {
+      "CategoryId": 32,
+      "ParentId": 0,
+      "Name": "Integrated Circuits (ICs)",
+      "ProductCount": 0,
+      "NewProductCount": 0,
+      "ImageUrl": "[trimmed]",
+      "SeoDescription": "[trimmed]",
+      "ChildCategories": [
+        {
+          "CategoryId": 2025,
+          "ParentId": 32,
+          "Name": "Power Management (PMIC)",
+          "ProductCount": 0,
+          "NewProductCount": 0,
+          "ImageUrl": "[trimmed]",
+          "SeoDescription": "[trimmed]",
+          "ChildCategories": [
+            {
+              "CategoryId": 739,
+              "ParentId": 2025,
+              "Name": "Voltage Regulators - DC DC Switching Regulators",
+              "ProductCount": 0,
+              "NewProductCount": 0,
+              "ImageUrl": "[trimmed]",
+              "SeoDescription": "[trimmed]",
+              "ChildCategories": []
+            }
+          ]
+        }
+      ]
+    },
+    "ManufacturerLeadWeeks": "26",
+    "ManufacturerPublicQuantity": 0,
+    "Series": {
+      "Id": 818,
+      "Name": "-"
+    },
+    "Classifications": {
+      "ReachStatus": "REACH Unaffected",
+      "RohsStatus": "ROHS3 Compliant",
+      "MoistureSensitivityLevel": "1  (Unlimited)",
+      "ExportControlClassNumber": "EAR99",
+      "HtsusCode": "8542.39.0070"
+    },
+    "OtherNames": [
+      "296-TPS62840YBGRTR",
+      "296-TPS62840YBGRCT",
+      "296-TPS62840YBGRDKR"
+    ]
+  }
+}
