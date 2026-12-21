@@ -1,0 +1,1646 @@
+"""Layer-C behavioral curves, vendor CSV importers, sim models, and MLCC DC-bias fallback."""
+
+from __future__ import annotations
+
+import bisect
+import csv
+import io
+import math
+import re
+import sqlite3
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from datetime import datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+import orjson
+from pydantic import Field, field_validator, model_validator
+
+from epf.core.blobs import BlobStore, validate_sha256
+from epf.core.db import Database
+from epf.core.models import (
+    EpfModel,
+    Scope,
+    SourceTier,
+    new_id,
+    utc_now,
+)
+from epf.core.units import (
+    UnitParseError,
+    canonical_conditions_json,
+    normalize_conditions,
+    normalize_unit_text,
+    parse_quantity,
+)
+
+
+class CurveError(ValueError):
+    """Raised on behavioral curve validation, CSV import, model link, or NDA isolation errors."""
+
+
+class CurveType(StrEnum):
+    """Canonical Layer-C behavioral / derating curve types."""
+
+    DC_BIAS_CAP_VS_V = "dc_bias_cap_vs_v"
+    INDUCTOR_L_VS_I = "inductor_l_vs_i"
+    EFFICIENCY_VS_IOUT = "efficiency_vs_iout"
+    PSRR_VS_FREQ = "psrr_vs_freq"
+    CUSTOM = "custom"
+
+
+class InterpolationMode(StrEnum):
+    """Deterministic interpolation mode for evaluating a behavioral curve."""
+
+    LINEAR = "linear"
+    LOG_X = "log_x"
+
+
+class SimulationModelType(StrEnum):
+    """Supported Layer-C simulation model artifact types."""
+
+    SPICE = "spice"
+    IBIS = "ibis"
+    S2P = "s2p"
+    S4P = "s4p"
+    TOUCHSTONE = "touchstone"
+    OTHER = "other"
+
+
+class CurveCsvFormat(StrEnum):
+    """Supported vendor and generic CSV import formats."""
+
+    AUTO = "auto"
+    MURATA = "murata"
+    TDK = "tdk"
+    KEMET = "kemet"
+    GENERIC = "generic"
+
+
+# Default axes, canonical SI units, expected dimensions, and interpolation mode per curve type.
+CURVE_TYPE_DEFAULTS: dict[CurveType, tuple[str, str, str, str, str, str, InterpolationMode]] = {
+    # curve_type: (x_key, x_unit, x_dim, y_key, y_unit, y_dim, interp_mode)
+    CurveType.DC_BIAS_CAP_VS_V: (
+        "vdc_v",
+        "V",
+        "voltage",
+        "capacitance_eff_f",
+        "F",
+        "capacitance",
+        InterpolationMode.LINEAR,
+    ),
+    CurveType.INDUCTOR_L_VS_I: (
+        "i_dc_a",
+        "A",
+        "current",
+        "inductance_h",
+        "H",
+        "inductance",
+        InterpolationMode.LINEAR,
+    ),
+    CurveType.EFFICIENCY_VS_IOUT: (
+        "i_out_a",
+        "A",
+        "current",
+        "efficiency_pct",
+        "pct",
+        "ratio",
+        InterpolationMode.LINEAR,
+    ),
+    CurveType.PSRR_VS_FREQ: (
+        "freq_hz",
+        "Hz",
+        "frequency",
+        "psrr_db",
+        "dB",
+        "ratio_db",
+        InterpolationMode.LOG_X,
+    ),
+    CurveType.CUSTOM: (
+        "x",
+        "",
+        "",
+        "y",
+        "",
+        "",
+        InterpolationMode.LINEAR,
+    ),
+}
+
+_MODEL_MEDIA_TYPES: dict[SimulationModelType, str] = {
+    SimulationModelType.SPICE: "text/plain",
+    SimulationModelType.IBIS: "text/plain",
+    SimulationModelType.S2P: "text/plain",
+    SimulationModelType.S4P: "text/plain",
+    SimulationModelType.TOUCHSTONE: "text/plain",
+    SimulationModelType.OTHER: "application/octet-stream",
+}
+
+
+def _dumps(obj: Any) -> str:
+    return orjson.dumps(obj, option=orjson.OPT_SORT_KEYS).decode("utf-8")
+
+
+@contextmanager
+def _tx(db: Database) -> Iterator[sqlite3.Connection]:
+    conn = db.connection
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def _has_table(db: Database, table_name: str) -> bool:
+    row = db.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _coerce_finite_float(value: Any, *, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    return 0.0 if fval == 0.0 else fval
+
+
+def _normalize_points(
+    points: Sequence[CurvePoint],
+    *,
+    curve_type: CurveType,
+) -> list[CurvePoint]:
+    """Sort points by x, average duplicate x values deterministically, and validate domain."""
+    if len(points) < 2:
+        raise ValueError(f"A behavioral curve requires at least 2 points; got {len(points)}.")
+
+    sorted_pts = sorted(points, key=lambda p: p.x)
+    if curve_type == CurveType.PSRR_VS_FREQ:
+        for pt in sorted_pts:
+            if pt.x <= 0.0:
+                raise ValueError(
+                    f"Curve type 'psrr_vs_freq' requires strictly positive frequency x > 0; "
+                    f"got {pt.x!r}."
+                )
+
+    merged: list[CurvePoint] = []
+    idx = 0
+    total = len(sorted_pts)
+    while idx < total:
+        x_val = sorted_pts[idx].x
+        y_sum = sorted_pts[idx].y
+        count = 1
+        while idx + count < total and sorted_pts[idx + count].x == x_val:
+            y_sum += sorted_pts[idx + count].y
+            count += 1
+        merged.append(CurvePoint(x=x_val, y=y_sum / count))
+        idx += count
+
+    if len(merged) < 2:
+        raise ValueError(
+            "A behavioral curve requires at least 2 distinct x values after deduplication."
+        )
+    return merged
+
+
+class CurvePoint(EpfModel):
+    """Single finite (x, y) sample point in canonical SI units."""
+
+    x: float
+    y: float
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _validate_finite(cls, value: Any, info: Any) -> float:
+        return _coerce_finite_float(value, field_name=str(info.field_name))
+
+
+class BehavioralCurve(EpfModel):
+    """Multi-point behavioral / derating curve persisted in ``behavioral_curves``."""
+
+    curve_id: str = Field(default_factory=new_id)
+    scope: Scope = Scope.GLOBAL
+    base_electrical_key: str = Field(min_length=1)
+    package_code: str = ""
+    curve_type: CurveType
+    x_key: str = Field(min_length=1)
+    x_unit: str = ""
+    y_key: str = Field(min_length=1)
+    y_unit: str = ""
+    conditions_json: dict[str, Any] = Field(default_factory=dict)
+    points: list[CurvePoint]
+    source_tier: SourceTier = SourceTier.MANUFACTURER_STRUCTURED
+    source_vendor: str | None = None
+    source_blob_sha256: str | None = None
+    metadata_json: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @field_validator("source_blob_sha256")
+    @classmethod
+    def _validate_blob_sha(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return validate_sha256(value)
+
+    @model_validator(mode="after")
+    def _normalize_and_validate(self) -> BehavioralCurve:
+        self.points = _normalize_points(self.points, curve_type=self.curve_type)
+        self.conditions_json = normalize_conditions(self.conditions_json)
+        return self
+
+    @property
+    def interpolation_mode(self) -> InterpolationMode:
+        return CURVE_TYPE_DEFAULTS[self.curve_type][6]
+
+    @property
+    def domain_min(self) -> float:
+        return self.points[0].x
+
+    @property
+    def domain_max(self) -> float:
+        return self.points[-1].x
+
+
+class CurveEvaluationResult(EpfModel):
+    """Deterministic interpolation result from evaluating a ``BehavioralCurve`` at ``x_value``."""
+
+    value: float
+    unit: str
+    x_value: float
+    curve_id: str
+    source_tier: SourceTier
+    extrapolated: bool = False
+    domain_min: float
+    domain_max: float
+    interpolation_mode: InterpolationMode
+    uncertainty_low: float | None = None
+    uncertainty_high: float | None = None
+
+
+class SimulationModelLink(EpfModel):
+    """Content-addressed SPICE/IBIS/S2P/S4P/Touchstone simulation model record."""
+
+    model_id: str = Field(default_factory=new_id)
+    scope: Scope = Scope.GLOBAL
+    base_electrical_key: str = Field(min_length=1)
+    package_code: str = ""
+    model_type: SimulationModelType
+    blob_sha256: str
+    filename: str | None = None
+    source_url: str | None = None
+    source_tier: SourceTier = SourceTier.MANUFACTURER_STRUCTURED
+    conditions_json: dict[str, Any] = Field(default_factory=dict)
+    metadata_json: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+    @field_validator("blob_sha256")
+    @classmethod
+    def _validate_sha(cls, value: str) -> str:
+        return validate_sha256(value)
+
+    @model_validator(mode="after")
+    def _norm_conds(self) -> SimulationModelLink:
+        self.conditions_json = normalize_conditions(self.conditions_json)
+        return self
+
+
+class MlccAnalyticalEstimate(EpfModel):
+    """Explicitly tagged analytical MLCC DC-bias derating fallback with uncertainty bounds."""
+
+    nominal_cap_f: float
+    estimated_eff_cap_f: float
+    low_f: float
+    high_f: float
+    derating_ratio: float
+    source_tier: SourceTier = SourceTier.ANALYTICAL_ESTIMATE
+    assumptions: dict[str, Any] = Field(default_factory=dict)
+    uncertainty_note: str
+
+
+# ---------------------------------------------------------------------------
+# Deterministic interpolation
+# ---------------------------------------------------------------------------
+
+
+def evaluate_curve(curve: BehavioralCurve, x_value: float) -> CurveEvaluationResult:
+    """Evaluate ``curve`` at ``x_value`` using deterministic linear or log-x interpolation.
+
+    Points outside ``[domain_min, domain_max]`` set ``extrapolated=True`` and return the
+    nearest boundary y-value without silently certifying out-of-domain compliance.
+    """
+    x = _coerce_finite_float(x_value, field_name="x_value")
+    pts = _normalize_points(curve.points, curve_type=curve.curve_type)
+    mode = curve.interpolation_mode
+
+    if mode == InterpolationMode.LOG_X and x <= 0.0:
+        raise CurveError(
+            f"Log-x interpolation for {curve.curve_type.value!r} requires x_value > 0; got {x!r}."
+        )
+
+    domain_min = pts[0].x
+    domain_max = pts[-1].x
+
+    if x < domain_min:
+        return CurveEvaluationResult(
+            value=pts[0].y,
+            unit=curve.y_unit,
+            x_value=x,
+            curve_id=curve.curve_id,
+            source_tier=curve.source_tier,
+            extrapolated=True,
+            domain_min=domain_min,
+            domain_max=domain_max,
+            interpolation_mode=mode,
+        )
+
+    if x > domain_max:
+        return CurveEvaluationResult(
+            value=pts[-1].y,
+            unit=curve.y_unit,
+            x_value=x,
+            curve_id=curve.curve_id,
+            source_tier=curve.source_tier,
+            extrapolated=True,
+            domain_min=domain_min,
+            domain_max=domain_max,
+            interpolation_mode=mode,
+        )
+
+    xs = [p.x for p in pts]
+    pos = bisect.bisect_left(xs, x)
+    if pos < len(pts) and pts[pos].x == x:
+        return CurveEvaluationResult(
+            value=pts[pos].y,
+            unit=curve.y_unit,
+            x_value=x,
+            curve_id=curve.curve_id,
+            source_tier=curve.source_tier,
+            extrapolated=False,
+            domain_min=domain_min,
+            domain_max=domain_max,
+            interpolation_mode=mode,
+        )
+
+    lo = pts[pos - 1]
+    hi = pts[pos]
+    if mode == InterpolationMode.LOG_X:
+        log_x0 = math.log10(lo.x)
+        log_x1 = math.log10(hi.x)
+        t = (math.log10(x) - log_x0) / (log_x1 - log_x0)
+    else:
+        t = (x - lo.x) / (hi.x - lo.x)
+
+    val = lo.y + t * (hi.y - lo.y)
+    return CurveEvaluationResult(
+        value=val,
+        unit=curve.y_unit,
+        x_value=x,
+        curve_id=curve.curve_id,
+        source_tier=curve.source_tier,
+        extrapolated=False,
+        domain_min=domain_min,
+        domain_max=domain_max,
+        interpolation_mode=mode,
+    )
+
+
+# ---------------------------------------------------------------------------
+# NDA / Scope Isolation Guards
+# ---------------------------------------------------------------------------
+
+
+def _assert_no_nda_leak_for_global_write(
+    *,
+    base_electrical_key: str,
+    label: str,
+    payload: Any,
+    project_db: Database | None,
+    project_blobs: BlobStore | None,
+    global_blobs: BlobStore | None,
+) -> None:
+    """Block any attempt to write project-owned targets, private paths, or NDA digests globally."""
+    from epf.bom.models import contains_private_path
+    from epf.silicon_truth.service import (
+        contains_project_only_digest,
+        is_target_project_owned,
+    )
+
+    if is_target_project_owned(base_electrical_key, project_db=project_db):
+        raise CurveError(
+            f"Refusing to write global {label} for project-scoped/NDA target "
+            f"{base_electrical_key!r}; use scope='project' or promote explicitly via "
+            "'epf part promote --confirm-public'."
+        )
+    seen: set[int] = set()
+    stack: list[Any] = [payload]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if contains_private_path(node):
+                raise CurveError(f"Refusing to write global {label} containing a private/NDA path.")
+            if contains_project_only_digest(
+                node,
+                project_db=project_db,
+                project_blobs=project_blobs,
+                global_blobs=global_blobs,
+            ):
+                raise CurveError(
+                    f"Refusing to write global {label} referencing a project-local NDA blob."
+                )
+        elif isinstance(node, dict):
+            nid = id(node)
+            if nid in seen:
+                continue
+            seen.add(nid)
+            for k, v in node.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(node, (list, tuple)):
+            nid = id(node)
+            if nid in seen:
+                continue
+            seen.add(nid)
+            stack.extend(node)
+
+
+# ---------------------------------------------------------------------------
+# SQLite Store Helpers (Project-Over-Global Overlay)
+# ---------------------------------------------------------------------------
+
+
+def _row_to_curve(row: sqlite3.Row) -> BehavioralCurve:
+    raw_pts = orjson.loads(row["points_json"])
+    points = [CurvePoint(x=float(item["x"]), y=float(item["y"])) for item in raw_pts]
+    return BehavioralCurve(
+        curve_id=str(row["curve_id"]),
+        scope=Scope(row["scope"]),
+        base_electrical_key=str(row["base_electrical_key"]),
+        package_code=str(row["package_code"] or ""),
+        curve_type=CurveType(row["curve_type"]),
+        x_key=str(row["x_key"]),
+        x_unit=str(row["x_unit"] or ""),
+        y_key=str(row["y_key"]),
+        y_unit=str(row["y_unit"] or ""),
+        conditions_json=dict(orjson.loads(row["conditions_json"])),
+        points=points,
+        source_tier=SourceTier(row["source_tier"]),
+        source_vendor=row["source_vendor"],
+        source_blob_sha256=row["source_blob_sha256"],
+        metadata_json=dict(orjson.loads(row["metadata_json"])),
+        created_at=datetime.fromisoformat(str(row["created_at"])),
+        updated_at=datetime.fromisoformat(str(row["updated_at"])),
+    )
+
+
+def _row_to_sim_model(row: sqlite3.Row) -> SimulationModelLink:
+    return SimulationModelLink(
+        model_id=str(row["model_id"]),
+        scope=Scope(row["scope"]),
+        base_electrical_key=str(row["base_electrical_key"]),
+        package_code=str(row["package_code"] or ""),
+        model_type=SimulationModelType(row["model_type"]),
+        blob_sha256=str(row["blob_sha256"]),
+        filename=row["filename"],
+        source_url=row["source_url"],
+        source_tier=SourceTier(row["source_tier"]),
+        conditions_json=dict(orjson.loads(row["conditions_json"])),
+        metadata_json=dict(orjson.loads(row["metadata_json"])),
+        created_at=datetime.fromisoformat(str(row["created_at"])),
+    )
+
+
+def upsert_curve(
+    db: Database,
+    curve: BehavioralCurve,
+    *,
+    project_db: Database | None = None,
+    project_blobs: BlobStore | None = None,
+    global_blobs: BlobStore | None = None,
+) -> BehavioralCurve:
+    """Persist a ``BehavioralCurve`` in ``db`` with strict NDA isolation checks for global scope."""
+    if curve.scope == Scope.GLOBAL:
+        _assert_no_nda_leak_for_global_write(
+            base_electrical_key=curve.base_electrical_key,
+            label="BehavioralCurve",
+            payload=curve.model_dump(mode="json"),
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        )
+
+    now = utc_now()
+    points_payload = [{"x": p.x, "y": p.y} for p in curve.points]
+    cond_str = canonical_conditions_json(curve.conditions_json)
+
+    with _tx(db) as conn:
+        row = conn.execute(
+            """
+            INSERT INTO behavioral_curves (
+                curve_id, scope, base_electrical_key, package_code, curve_type,
+                x_key, x_unit, y_key, y_unit, conditions_json, points_json,
+                source_tier, source_vendor, source_blob_sha256, metadata_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(curve_id) DO UPDATE SET
+                scope = excluded.scope,
+                base_electrical_key = excluded.base_electrical_key,
+                package_code = excluded.package_code,
+                curve_type = excluded.curve_type,
+                x_key = excluded.x_key,
+                x_unit = excluded.x_unit,
+                y_key = excluded.y_key,
+                y_unit = excluded.y_unit,
+                conditions_json = excluded.conditions_json,
+                points_json = excluded.points_json,
+                source_tier = excluded.source_tier,
+                source_vendor = excluded.source_vendor,
+                source_blob_sha256 = excluded.source_blob_sha256,
+                metadata_json = excluded.metadata_json,
+                updated_at = excluded.updated_at
+            RETURNING curve_id, created_at
+            """,
+            (
+                curve.curve_id,
+                curve.scope.value,
+                curve.base_electrical_key,
+                curve.package_code,
+                curve.curve_type.value,
+                curve.x_key,
+                curve.x_unit,
+                curve.y_key,
+                curve.y_unit,
+                cond_str,
+                _dumps(points_payload),
+                curve.source_tier.value,
+                curve.source_vendor,
+                curve.source_blob_sha256,
+                _dumps(curve.metadata_json),
+                curve.created_at.isoformat(),
+                now.isoformat(),
+            ),
+        ).fetchone()
+        assert row is not None
+        persisted_id = str(row["curve_id"])
+        persisted_created = datetime.fromisoformat(str(row["created_at"]))
+
+    return curve.model_copy(
+        update={"curve_id": persisted_id, "created_at": persisted_created, "updated_at": now}
+    )
+
+
+def get_curve(
+    db: Database | None,
+    curve_id: str,
+    *,
+    project_db: Database | None = None,
+    scope: Scope | None = None,
+) -> BehavioralCurve | None:
+    """Retrieve a ``BehavioralCurve`` by ``curve_id`` with strict project-over-global precedence."""
+    cid = curve_id.strip()
+    if not cid:
+        return None
+
+    def _query_one(target: Database, expected_scope: Scope | None) -> BehavioralCurve | None:
+        if not _has_table(target, "behavioral_curves"):
+            return None
+        if expected_scope is not None:
+            row = target.connection.execute(
+                "SELECT * FROM behavioral_curves WHERE curve_id = ? AND scope = ?",
+                (cid, expected_scope.value),
+            ).fetchone()
+        else:
+            row = target.connection.execute(
+                "SELECT * FROM behavioral_curves WHERE curve_id = ?",
+                (cid,),
+            ).fetchone()
+        return _row_to_curve(row) if row is not None else None
+
+    if scope == Scope.PROJECT:
+        proj_target = project_db if project_db is not None else db
+        return _query_one(proj_target, Scope.PROJECT) if proj_target is not None else None
+
+    if scope == Scope.GLOBAL:
+        return _query_one(db, Scope.GLOBAL) if db is not None else None
+
+    if project_db is not None:
+        hit = _query_one(project_db, None)
+        if hit is not None:
+            return hit
+    if db is not None:
+        return _query_one(db, None)
+    return None
+
+
+def _query_curves_single_db(
+    db: Database,
+    base_electrical_key: str,
+    *,
+    curve_type: CurveType | None = None,
+    package_code: str | None = None,
+    include_empty_package: bool = True,
+    scope: Scope | None = None,
+) -> list[BehavioralCurve]:
+    if not _has_table(db, "behavioral_curves"):
+        return []
+    clauses = ["base_electrical_key = ?"]
+    params: list[Any] = [base_electrical_key]
+    if scope is not None:
+        clauses.append("scope = ?")
+        params.append(scope.value)
+    if curve_type is not None:
+        clauses.append("curve_type = ?")
+        params.append(curve_type.value)
+    if package_code is not None:
+        pkg = package_code.strip()
+        if pkg:
+            if include_empty_package:
+                clauses.append("(UPPER(package_code) = UPPER(?) OR package_code = '')")
+                params.append(pkg)
+            else:
+                clauses.append("UPPER(package_code) = UPPER(?)")
+                params.append(pkg)
+    sql = f"SELECT * FROM behavioral_curves WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC"
+    rows = db.connection.execute(sql, params).fetchall()
+    return [_row_to_curve(r) for r in rows]
+
+
+def list_curves(
+    db: Database | None,
+    base_electrical_key: str,
+    *,
+    project_db: Database | None = None,
+    curve_type: CurveType | str | None = None,
+    package_code: str | None = None,
+    include_empty_package: bool = True,
+    scope: Scope | None = None,
+) -> list[BehavioralCurve]:
+    """List ``BehavioralCurve`` records with strict project-over-global overlay precedence."""
+    ct: CurveType | None = None
+    if curve_type is not None:
+        ct = curve_type if isinstance(curve_type, CurveType) else CurveType(curve_type.strip())
+
+    results: list[BehavioralCurve] = []
+    seen_ids: set[str] = set()
+    # Natural-key overlay set: project curves shadow identical global (pkg, type, conds) curves.
+    project_overlay_keys: set[tuple[str, str, str]] = set()
+
+    if scope != Scope.GLOBAL:
+        proj_target = (
+            project_db if project_db is not None else (db if scope == Scope.PROJECT else None)
+        )
+        if proj_target is not None:
+            proj_curves = _query_curves_single_db(
+                proj_target,
+                base_electrical_key,
+                curve_type=ct,
+                package_code=package_code,
+                include_empty_package=include_empty_package,
+                scope=Scope.PROJECT if scope == Scope.PROJECT else None,
+            )
+            for c in proj_curves:
+                if c.curve_id not in seen_ids:
+                    seen_ids.add(c.curve_id)
+                    results.append(c)
+                    project_overlay_keys.add(
+                        (
+                            c.package_code.upper(),
+                            c.curve_type.value,
+                            canonical_conditions_json(c.conditions_json),
+                        )
+                    )
+
+    if scope != Scope.PROJECT and db is not None:
+        glob_curves = _query_curves_single_db(
+            db,
+            base_electrical_key,
+            curve_type=ct,
+            package_code=package_code,
+            include_empty_package=include_empty_package,
+            scope=Scope.GLOBAL if scope == Scope.GLOBAL else None,
+        )
+        for c in glob_curves:
+            if c.curve_id in seen_ids:
+                continue
+            nat_key = (
+                c.package_code.upper(),
+                c.curve_type.value,
+                canonical_conditions_json(c.conditions_json),
+            )
+            if nat_key in project_overlay_keys:
+                continue
+            seen_ids.add(c.curve_id)
+            results.append(c)
+
+    target_pkg = (package_code or "").strip().upper()
+    results.sort(
+        key=lambda c: (
+            0 if c.scope == Scope.PROJECT else 1,
+            0 if (target_pkg and c.package_code.upper() == target_pkg) else 1,
+            c.source_tier.rank,
+            -c.updated_at.timestamp(),
+            c.curve_id,
+        )
+    )
+    return results
+
+
+def link_simulation_model(
+    db: Database,
+    blobs: BlobStore,
+    base_electrical_key: str,
+    model_type: SimulationModelType | str,
+    file_path: Path,
+    *,
+    package_code: str = "",
+    source_url: str | None = None,
+    source_tier: SourceTier = SourceTier.MANUFACTURER_STRUCTURED,
+    conditions_json: dict[str, Any] | None = None,
+    metadata_json: dict[str, Any] | None = None,
+    scope: Scope = Scope.GLOBAL,
+    project_db: Database | None = None,
+    project_blobs: BlobStore | None = None,
+    global_blobs: BlobStore | None = None,
+) -> SimulationModelLink:
+    """Store a SPICE/IBIS/S2P/S4P/Touchstone model file in ``blobs`` and link it in ``db``."""
+    mtype = (
+        model_type
+        if isinstance(model_type, SimulationModelType)
+        else SimulationModelType(model_type.strip().lower())
+    )
+    if not file_path.is_file():
+        raise CurveError(f"Simulation model file does not exist: {file_path}")
+
+    raw_bytes = file_path.read_bytes()
+    if not raw_bytes or not raw_bytes.strip():
+        raise CurveError(f"Simulation model file is empty: {file_path.name}")
+
+    # Lightweight structural validation for text-based model formats.
+    text_preview: str | None = None
+    if mtype in (
+        SimulationModelType.SPICE,
+        SimulationModelType.IBIS,
+        SimulationModelType.S2P,
+        SimulationModelType.S4P,
+        SimulationModelType.TOUCHSTONE,
+    ):
+        try:
+            text_preview = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            text_preview = raw_bytes.decode("latin-1")
+        if mtype in (
+            SimulationModelType.S2P,
+            SimulationModelType.S4P,
+            SimulationModelType.TOUCHSTONE,
+        ) and not any(line.lstrip().startswith("#") for line in text_preview.splitlines()):
+            raise CurveError(
+                f"Invalid Touchstone file {file_path.name!r}: missing '#' option line."
+            )
+
+    clean_filename = file_path.name
+    clean_url = source_url.strip() if source_url and source_url.strip() else None
+    norm_conds = normalize_conditions(conditions_json)
+    meta = dict(metadata_json) if metadata_json else {}
+
+    if scope == Scope.GLOBAL:
+        _assert_no_nda_leak_for_global_write(
+            base_electrical_key=base_electrical_key,
+            label="SimulationModelLink",
+            payload={
+                "base_electrical_key": base_electrical_key,
+                "package_code": package_code,
+                "filename": clean_filename,
+                "source_url": clean_url,
+                "conditions_json": norm_conds,
+                "metadata_json": meta,
+                "content": text_preview or "",
+            },
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        )
+
+    blob_rec = blobs.put_bytes(raw_bytes)
+    db.register_blob(
+        sha256=blob_rec.sha256,
+        size_bytes=blob_rec.size_bytes,
+        rel_path=blob_rec.rel_path,
+        media_type=_MODEL_MEDIA_TYPES[mtype],
+        source_url=clean_url,
+        scope=scope,
+    )
+
+    link = SimulationModelLink(
+        scope=scope,
+        base_electrical_key=base_electrical_key,
+        package_code=package_code.strip(),
+        model_type=mtype,
+        blob_sha256=blob_rec.sha256,
+        filename=clean_filename,
+        source_url=clean_url,
+        source_tier=source_tier,
+        conditions_json=norm_conds,
+        metadata_json=meta,
+    )
+
+    with _tx(db) as conn:
+        row = conn.execute(
+            """
+            INSERT INTO simulation_models (
+                model_id, scope, base_electrical_key, package_code, model_type,
+                blob_sha256, filename, source_url, source_tier, conditions_json,
+                metadata_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(scope, base_electrical_key, package_code, model_type, blob_sha256)
+            DO UPDATE SET
+                filename = excluded.filename,
+                source_url = COALESCE(excluded.source_url, simulation_models.source_url),
+                source_tier = excluded.source_tier,
+                conditions_json = excluded.conditions_json,
+                metadata_json = excluded.metadata_json
+            RETURNING model_id, created_at
+            """,
+            (
+                link.model_id,
+                link.scope.value,
+                link.base_electrical_key,
+                link.package_code,
+                link.model_type.value,
+                link.blob_sha256,
+                link.filename,
+                link.source_url,
+                link.source_tier.value,
+                canonical_conditions_json(link.conditions_json),
+                _dumps(link.metadata_json),
+                link.created_at.isoformat(),
+            ),
+        ).fetchone()
+        assert row is not None
+        persisted_id = str(row["model_id"])
+        persisted_created = datetime.fromisoformat(str(row["created_at"]))
+
+    return link.model_copy(update={"model_id": persisted_id, "created_at": persisted_created})
+
+
+def _query_sim_models_single_db(
+    db: Database,
+    base_electrical_key: str,
+    *,
+    model_type: SimulationModelType | None = None,
+    package_code: str | None = None,
+    include_empty_package: bool = True,
+    scope: Scope | None = None,
+) -> list[SimulationModelLink]:
+    if not _has_table(db, "simulation_models"):
+        return []
+    clauses = ["base_electrical_key = ?"]
+    params: list[Any] = [base_electrical_key]
+    if scope is not None:
+        clauses.append("scope = ?")
+        params.append(scope.value)
+    if model_type is not None:
+        clauses.append("model_type = ?")
+        params.append(model_type.value)
+    if package_code is not None:
+        pkg = package_code.strip()
+        if pkg:
+            if include_empty_package:
+                clauses.append("(UPPER(package_code) = UPPER(?) OR package_code = '')")
+                params.append(pkg)
+            else:
+                clauses.append("UPPER(package_code) = UPPER(?)")
+                params.append(pkg)
+    sql = f"SELECT * FROM simulation_models WHERE {' AND '.join(clauses)} ORDER BY created_at DESC"
+    rows = db.connection.execute(sql, params).fetchall()
+    return [_row_to_sim_model(r) for r in rows]
+
+
+def list_simulation_models(
+    db: Database | None,
+    base_electrical_key: str,
+    *,
+    project_db: Database | None = None,
+    model_type: SimulationModelType | str | None = None,
+    package_code: str | None = None,
+    include_empty_package: bool = True,
+    scope: Scope | None = None,
+) -> list[SimulationModelLink]:
+    """List simulation model links with strict project-over-global overlay precedence."""
+    mt: SimulationModelType | None = None
+    if model_type is not None:
+        mt = (
+            model_type
+            if isinstance(model_type, SimulationModelType)
+            else SimulationModelType(model_type.strip().lower())
+        )
+
+    results: list[SimulationModelLink] = []
+    seen_keys: set[tuple[str, str, str, str]] = set()
+
+    if scope != Scope.GLOBAL:
+        proj_target = (
+            project_db if project_db is not None else (db if scope == Scope.PROJECT else None)
+        )
+        if proj_target is not None:
+            for item in _query_sim_models_single_db(
+                proj_target,
+                base_electrical_key,
+                model_type=mt,
+                package_code=package_code,
+                include_empty_package=include_empty_package,
+                scope=Scope.PROJECT if scope == Scope.PROJECT else None,
+            ):
+                k = (
+                    item.base_electrical_key,
+                    item.package_code.upper(),
+                    item.model_type.value,
+                    item.blob_sha256,
+                )
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    results.append(item)
+
+    if scope != Scope.PROJECT and db is not None:
+        for item in _query_sim_models_single_db(
+            db,
+            base_electrical_key,
+            model_type=mt,
+            package_code=package_code,
+            include_empty_package=include_empty_package,
+            scope=Scope.GLOBAL if scope == Scope.GLOBAL else None,
+        ):
+            k = (
+                item.base_electrical_key,
+                item.package_code.upper(),
+                item.model_type.value,
+                item.blob_sha256,
+            )
+            if k not in seen_keys:
+                seen_keys.add(k)
+                results.append(item)
+
+    results.sort(
+        key=lambda m: (
+            0 if m.scope == Scope.PROJECT else 1,
+            m.source_tier.rank,
+            m.model_type.value,
+            m.filename or "",
+        )
+    )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Vendor CSV Importers (Murata SimSurfing, TDK CCV, KEMET K-Sim, Generic SI)
+# ---------------------------------------------------------------------------
+
+_BRACKET_UNIT_RE = re.compile(r"[\[\(]\s*([^\[\]\(\)]+?)\s*[\]\)]")
+_NUMBER_PREFIX_RE = re.compile(r"^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _extract_header_unit(header_cell: str) -> str | None:
+    """Extract an SI unit token from header text like ``'Capacitance [uF]'`` or ``'Freq (kHz)'``."""
+    text = normalize_unit_text(header_cell)
+    matches = _BRACKET_UNIT_RE.findall(text)
+    for candidate in reversed(matches):
+        token = candidate.strip()
+        if not token:
+            continue
+        if token == "%":
+            return "%"
+        try:
+            parse_quantity(f"1 {token}")
+        except UnitParseError:
+            continue
+        return str(token)
+    return None
+
+
+def _is_pure_unit_token(cell: str) -> bool:
+    """Return True if a cell is a bare unit token such as ``'V'``, ``'uF'``, ``'%'``, ``'dB'``."""
+    token = normalize_unit_text(cell).strip("[]() ")
+    if not token or _NUMBER_PREFIX_RE.match(token):
+        return False
+    if token == "%":
+        return True
+    try:
+        qty = parse_quantity(f"1 {token}")
+    except UnitParseError:
+        return False
+    return bool(qty.unit)
+
+
+def _is_numeric_cell(cell: str) -> bool:
+    cleaned = normalize_unit_text(cell).strip()
+    if not cleaned:
+        return False
+    if not _NUMBER_PREFIX_RE.match(cleaned):
+        return False
+    try:
+        parse_quantity(cleaned)
+    except UnitParseError:
+        return False
+    return True
+
+
+def _detect_csv_format(raw_text: str, rows: list[list[str]]) -> CurveCsvFormat:
+    """Auto-detect Murata SimSurfing, TDK CCV, KEMET K-Sim, or generic SI CSV."""
+    lower_text = raw_text.lower()
+    if "simsurfing" in lower_text or "murata" in lower_text:
+        return CurveCsvFormat.MURATA
+    if "tdk" in lower_text or "ccv" in lower_text:
+        return CurveCsvFormat.TDK
+    if "k-sim" in lower_text or "ksim" in lower_text or "kemet" in lower_text:
+        return CurveCsvFormat.KEMET
+
+    for idx, row in enumerate(rows[:20]):
+        joined = " ".join(c.strip().lower() for c in row)
+        if "dc bias" in joined and ("% change" in joined or "capacitance change" in joined):
+            return CurveCsvFormat.MURATA
+        if "dc bias" in joined and idx + 1 < len(rows):
+            next_cells = [c.strip() for c in rows[idx + 1] if c.strip()]
+            if len(next_cells) >= 2 and all(_is_pure_unit_token(c) for c in next_cells[:2]):
+                return CurveCsvFormat.TDK
+        if "voltage" in joined and "capacitance" in joined:
+            return CurveCsvFormat.KEMET
+
+    return CurveCsvFormat.GENERIC
+
+
+def _extract_preamble_metadata(
+    rows: list[list[str]],
+    data_start_idx: int,
+) -> tuple[float | None, dict[str, Any], dict[str, Any]]:
+    """Extract optional nominal capacitance, conditions, and metadata from CSV preamble lines."""
+    nominal_cap_f: float | None = None
+    conditions: dict[str, Any] = {}
+    meta: dict[str, Any] = {}
+
+    for row in rows[:data_start_idx]:
+        non_empty = [c.strip() for c in row if c.strip()]
+        if not non_empty:
+            continue
+        if len(non_empty) == 1 and ":" in non_empty[0]:
+            k_part, v_part = non_empty[0].lstrip("# ").split(":", 1)
+            key = k_part.strip().lower()
+            val = v_part.strip()
+        elif len(non_empty) >= 2:
+            key = non_empty[0].lstrip("# ").strip().lower()
+            val = non_empty[1].strip()
+        else:
+            continue
+
+        if any(tok in key for tok in ("nominal cap", "rated cap", "capacitance nominal")):
+            try:
+                qty = parse_quantity(val)
+                if qty.dimension == "capacitance" and qty.value > 0:
+                    nominal_cap_f = qty.value
+            except UnitParseError:
+                pass
+        elif "temp" in key:
+            try:
+                qty = parse_quantity(val)
+                if qty.dimension == "temperature":
+                    conditions["temp_c"] = qty.value
+            except UnitParseError:
+                pass
+        elif "freq" in key:
+            try:
+                qty = parse_quantity(val)
+                if qty.dimension == "frequency" and qty.value > 0:
+                    conditions["freq_hz"] = qty.value
+            except UnitParseError:
+                pass
+        elif any(tok in key for tok in ("part number", "part name", "mpn")):
+            meta["csv_part_number"] = val
+
+    return nominal_cap_f, conditions, meta
+
+
+def _locate_table_header_and_data(
+    rows: list[list[str]],
+) -> tuple[list[str] | None, list[str] | None, int]:
+    """Find ``(header_row, unit_row, data_start_index)`` in a parsed CSV row list."""
+    for idx, row in enumerate(rows):
+        cells = [c.strip() for c in row]
+        non_empty = [c for c in cells if c]
+        if len(non_empty) < 2:
+            continue
+        if non_empty[0].startswith("#"):
+            continue
+        if _is_numeric_cell(cells[0]) and _is_numeric_cell(cells[1]):
+            header: list[str] | None = None
+            unit_row: list[str] | None = None
+            if idx >= 1:
+                prev = [c.strip() for c in rows[idx - 1]]
+                prev_non_empty = [c for c in prev if c and not c.startswith("#")]
+                if len(prev_non_empty) >= 2:
+                    if all(_is_pure_unit_token(c) for c in prev_non_empty[:2]):
+                        unit_row = prev
+                        if idx >= 2:
+                            prev2 = [c.strip() for c in rows[idx - 2]]
+                            prev2_ne = [c for c in prev2 if c and not c.startswith("#")]
+                            if len(prev2_ne) >= 2:
+                                header = prev2
+                    else:
+                        header = prev
+            return header, unit_row, idx
+    raise CurveError("CSV contains no numeric two-column data rows.")
+
+
+def _pick_columns(
+    header: list[str] | None,
+    unit_row: list[str] | None,
+    *,
+    fmt: CurveCsvFormat,
+    curve_type: CurveType,
+) -> tuple[int, int, bool, str | None, str | None]:
+    """Select ``(x_col, y_col, y_is_pct_change, x_unit, y_unit)``."""
+    default_x_unit = CURVE_TYPE_DEFAULTS[curve_type][1] or None
+    default_y_unit = CURVE_TYPE_DEFAULTS[curve_type][4] or None
+
+    if header is None:
+        return (0, 1, False, default_x_unit, default_y_unit)
+
+    norm_headers = [h.strip().lower() for h in header]
+    x_col = 0
+    y_col = 1
+    y_is_pct_change = False
+
+    if curve_type == CurveType.DC_BIAS_CAP_VS_V:
+        for i, h in enumerate(norm_headers):
+            if any(tok in h for tok in ("dc bias", "bias", "voltage", "vdc", "v_dc")):
+                x_col = i
+                break
+        cap_col: int | None = None
+        pct_col: int | None = None
+        for i, h in enumerate(norm_headers):
+            if i == x_col:
+                continue
+            if "change" in h or "% change" in h or "pct" in h or "percent" in h:
+                pct_col = i
+            elif "cap" in h:
+                cap_col = i
+        if cap_col is not None:
+            y_col = cap_col
+            y_is_pct_change = False
+        elif pct_col is not None:
+            y_col = pct_col
+            y_is_pct_change = True
+        elif fmt == CurveCsvFormat.MURATA and len(norm_headers) >= 2:
+            y_col = 1 if x_col == 0 else 0
+            y_is_pct_change = "%" in norm_headers[y_col]
+    elif curve_type == CurveType.INDUCTOR_L_VS_I:
+        for i, h in enumerate(norm_headers):
+            if any(tok in h for tok in ("current", "i_dc", "idc", "dc bias", "i (")):
+                x_col = i
+                break
+        for i, h in enumerate(norm_headers):
+            if i != x_col and any(tok in h for tok in ("induct", "l (", "l [", "l_")):
+                y_col = i
+                break
+    elif curve_type == CurveType.EFFICIENCY_VS_IOUT:
+        for i, h in enumerate(norm_headers):
+            if any(tok in h for tok in ("iout", "i_out", "load", "current")):
+                x_col = i
+                break
+        for i, h in enumerate(norm_headers):
+            if i != x_col and any(tok in h for tok in ("eff", "eta")):
+                y_col = i
+                break
+    elif curve_type == CurveType.PSRR_VS_FREQ:
+        for i, h in enumerate(norm_headers):
+            if any(tok in h for tok in ("freq", "hz")):
+                x_col = i
+                break
+        for i, h in enumerate(norm_headers):
+            if i != x_col and any(tok in h for tok in ("psrr", "db", "rej")):
+                y_col = i
+                break
+
+    x_unit = _extract_header_unit(header[x_col]) if x_col < len(header) else None
+    y_unit = _extract_header_unit(header[y_col]) if y_col < len(header) else None
+
+    if unit_row is not None:
+        if x_unit is None and x_col < len(unit_row) and _is_pure_unit_token(unit_row[x_col]):
+            x_unit = normalize_unit_text(unit_row[x_col]).strip("[]() ")
+        if y_unit is None and y_col < len(unit_row) and _is_pure_unit_token(unit_row[y_col]):
+            y_unit = normalize_unit_text(unit_row[y_col]).strip("[]() ")
+
+    if y_is_pct_change:
+        y_unit = "%"
+
+    return (
+        x_col,
+        y_col,
+        y_is_pct_change,
+        x_unit or default_x_unit,
+        y_unit or default_y_unit,
+    )
+
+
+def parse_curve_csv_text(
+    raw_text: str,
+    *,
+    base_electrical_key: str,
+    curve_type: CurveType | str = CurveType.DC_BIAS_CAP_VS_V,
+    csv_format: CurveCsvFormat | str = CurveCsvFormat.AUTO,
+    package_code: str = "",
+    nominal_cap_f: float | None = None,
+    conditions_json: dict[str, Any] | None = None,
+    scope: Scope = Scope.GLOBAL,
+    source_blob_sha256: str | None = None,
+) -> BehavioralCurve:
+    """Parse Murata SimSurfing, TDK CCV, KEMET K-Sim, or generic SI CSV into a BehavioralCurve."""
+    ct = curve_type if isinstance(curve_type, CurveType) else CurveType(curve_type.strip().lower())
+    req_fmt = (
+        csv_format
+        if isinstance(csv_format, CurveCsvFormat)
+        else CurveCsvFormat(csv_format.strip().lower())
+    )
+
+    cleaned = raw_text.lstrip("\ufeff")
+    if not cleaned.strip():
+        raise CurveError("CSV content is empty.")
+
+    rows = list(csv.reader(io.StringIO(cleaned)))
+    detected_fmt = _detect_csv_format(cleaned, rows) if req_fmt == CurveCsvFormat.AUTO else req_fmt
+
+    header, unit_row, data_start = _locate_table_header_and_data(rows)
+    preamble_nom_cap, preamble_conds, preamble_meta = _extract_preamble_metadata(rows, data_start)
+    eff_nom_cap = nominal_cap_f if nominal_cap_f is not None else preamble_nom_cap
+
+    x_col, y_col, y_is_pct_change, x_unit_hint, y_unit_hint = _pick_columns(
+        header,
+        unit_row,
+        fmt=detected_fmt,
+        curve_type=ct,
+    )
+
+    if y_is_pct_change and eff_nom_cap is None:
+        raise CurveError(
+            "CSV provides '% Change' capacitance without an absolute Capacitance column; "
+            "provide nominal_cap_f (or include 'Nominal Capacitance,<value>' in the CSV header)."
+        )
+
+    x_key, default_x_si, exp_x_dim, y_key, default_y_si, exp_y_dim, _mode = CURVE_TYPE_DEFAULTS[ct]
+
+    points: list[CurvePoint] = []
+    resolved_x_unit = default_x_si
+    resolved_y_unit = default_y_si
+
+    for row_idx in range(data_start, len(rows)):
+        row = rows[row_idx]
+        if not any(c.strip() for c in row):
+            continue
+        first_cell = row[0].strip()
+        if first_cell.startswith("#"):
+            continue
+        if x_col >= len(row) or y_col >= len(row):
+            continue
+        raw_x = row[x_col].strip()
+        raw_y = row[y_col].strip()
+        if not raw_x or not raw_y:
+            continue
+        if not _is_numeric_cell(raw_x) or not _is_numeric_cell(raw_y):
+            continue
+
+        try:
+            qx = parse_quantity(raw_x, default_unit=x_unit_hint)
+            qy = parse_quantity(raw_y, default_unit=y_unit_hint)
+        except UnitParseError as exc:
+            raise CurveError(f"Failed to parse CSV row {row_idx + 1}: {exc}") from exc
+
+        if exp_x_dim and qx.dimension not in ("dimensionless", exp_x_dim):
+            raise CurveError(
+                f"CSV row {row_idx + 1} x-axis dimension mismatch for {ct.value}: "
+                f"expected {exp_x_dim!r}, got {qx.dimension!r} from {raw_x!r}."
+            )
+
+        if y_is_pct_change:
+            assert eff_nom_cap is not None
+            pct_delta = qy.value
+            y_val = eff_nom_cap * (1.0 + pct_delta / 100.0)
+            if y_val <= 0.0:
+                raise CurveError(
+                    f"CSV row {row_idx + 1} produces non-positive capacitance ({y_val} F) "
+                    f"from % change {pct_delta}%."
+                )
+            resolved_y_unit = "F"
+        else:
+            if exp_y_dim and qy.dimension not in ("dimensionless", exp_y_dim):
+                raise CurveError(
+                    f"CSV row {row_idx + 1} y-axis dimension mismatch for {ct.value}: "
+                    f"expected {exp_y_dim!r}, got {qy.dimension!r} from {raw_y!r}."
+                )
+            y_val = qy.value
+            if qy.unit:
+                resolved_y_unit = qy.unit
+
+        if qx.unit:
+            resolved_x_unit = qx.unit
+
+        points.append(CurvePoint(x=qx.value, y=y_val))
+
+    if len(points) < 2:
+        raise CurveError(f"Parsed fewer than 2 valid data points from CSV ({len(points)} found).")
+
+    merged_conds = {**preamble_conds, **(conditions_json or {})}
+    meta = {
+        **preamble_meta,
+        "csv_format": detected_fmt.value,
+        "point_count": len(points),
+    }
+    if y_is_pct_change and eff_nom_cap is not None:
+        meta["derived_from_pct_change"] = True
+        meta["nominal_cap_f"] = eff_nom_cap
+
+    vendor_name = detected_fmt.value
+
+    try:
+        return BehavioralCurve(
+            scope=scope,
+            base_electrical_key=base_electrical_key,
+            package_code=package_code.strip(),
+            curve_type=ct,
+            x_key=x_key,
+            x_unit=resolved_x_unit,
+            y_key=y_key,
+            y_unit=resolved_y_unit,
+            conditions_json=merged_conds,
+            points=points,
+            source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            source_vendor=vendor_name,
+            source_blob_sha256=source_blob_sha256,
+            metadata_json=meta,
+        )
+    except ValueError as exc:
+        raise CurveError(str(exc)) from exc
+
+
+def import_curve_csv(
+    db: Database,
+    blobs: BlobStore,
+    base_electrical_key: str,
+    file_path: Path,
+    *,
+    curve_type: CurveType | str = CurveType.DC_BIAS_CAP_VS_V,
+    csv_format: CurveCsvFormat | str = CurveCsvFormat.AUTO,
+    package_code: str = "",
+    nominal_cap_f: float | None = None,
+    conditions_json: dict[str, Any] | None = None,
+    scope: Scope = Scope.GLOBAL,
+    project_db: Database | None = None,
+    project_blobs: BlobStore | None = None,
+    global_blobs: BlobStore | None = None,
+) -> BehavioralCurve:
+    """Import a vendor/generic CSV file, content-address its raw blob, and persist the curve."""
+    if not file_path.is_file():
+        raise CurveError(f"Curve CSV file does not exist: {file_path}")
+
+    raw_bytes = file_path.read_bytes()
+    if not raw_bytes or not raw_bytes.strip():
+        raise CurveError(f"Curve CSV file is empty: {file_path.name}")
+
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raw_text = raw_bytes.decode("latin-1")
+
+    if scope == Scope.GLOBAL:
+        _assert_no_nda_leak_for_global_write(
+            base_electrical_key=base_electrical_key,
+            label="BehavioralCurve",
+            payload={
+                "base_electrical_key": base_electrical_key,
+                "package_code": package_code,
+                "filename": file_path.name,
+                "conditions_json": conditions_json or {},
+                "csv_text": raw_text,
+            },
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        )
+
+    # Parse first so invalid CSVs never pollute BlobStore.
+    parsed_preview = parse_curve_csv_text(
+        raw_text,
+        base_electrical_key=base_electrical_key,
+        curve_type=curve_type,
+        csv_format=csv_format,
+        package_code=package_code,
+        nominal_cap_f=nominal_cap_f,
+        conditions_json=conditions_json,
+        scope=scope,
+    )
+
+    blob_rec = blobs.put_bytes(raw_bytes)
+    db.register_blob(
+        sha256=blob_rec.sha256,
+        size_bytes=blob_rec.size_bytes,
+        rel_path=blob_rec.rel_path,
+        media_type="text/csv",
+        source_url=None,
+        scope=scope,
+    )
+
+    curve = parsed_preview.model_copy(
+        update={
+            "source_blob_sha256": blob_rec.sha256,
+            "metadata_json": {**parsed_preview.metadata_json, "source_filename": file_path.name},
+        }
+    )
+    return upsert_curve(
+        db,
+        curve,
+        project_db=project_db,
+        project_blobs=project_blobs,
+        global_blobs=global_blobs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Analytical MLCC DC-Bias Estimator (SourceTier.ANALYTICAL_ESTIMATE)
+# ---------------------------------------------------------------------------
+
+_CLASS_I_DIELECTRICS: frozenset[str] = frozenset({"C0G", "NP0", "COG", "NPO"})
+
+_DIELECTRIC_SUSCEPTIBILITY: dict[str, float] = {
+    "C0G": 0.01,
+    "NP0": 0.01,
+    "X8R": 1.00,
+    "X7R": 1.10,
+    "X7S": 1.35,
+    "X6S": 1.60,
+    "X5R": 1.85,
+    "Y5V": 3.20,
+    "Z5U": 3.20,
+}
+
+# (package_sag_multiplier, approximate_dielectric_volume_mm3)
+_PACKAGE_VOLUMETRICS: dict[str, tuple[float, float]] = {
+    "01005": (1.65, 0.015),
+    "0201": (1.45, 0.055),
+    "0402": (1.20, 0.25),
+    "0603": (0.95, 1.00),
+    "0805": (0.78, 2.50),
+    "1206": (0.62, 6.00),
+    "1210": (0.50, 12.0),
+    "1812": (0.42, 25.0),
+    "2220": (0.38, 45.0),
+}
+
+_EIA_SIZE_RE = re.compile(r"\b(01005|0201|0402|0603|0805|1206|1210|1812|2220)\b")
+
+
+def _normalize_dielectric(raw: str) -> str:
+    cleaned = raw.strip().upper().replace("-", "").replace(" ", "")
+    if cleaned in ("COG", "C0G"):
+        return "C0G"
+    if cleaned in ("NPO", "NP0"):
+        return "NP0"
+    for known in ("X8R", "X7R", "X7S", "X6S", "X5R", "Y5V", "Z5U"):
+        if known in cleaned:
+            return known
+    return cleaned or "UNKNOWN"
+
+
+def _normalize_mlcc_package(raw: str) -> str:
+    cleaned = raw.strip().upper()
+    match = _EIA_SIZE_RE.search(cleaned.replace("_", " ").replace("-", " "))
+    if match:
+        return match.group(1)
+    for code in _PACKAGE_VOLUMETRICS:
+        if code in cleaned:
+            return code
+    return cleaned or "UNKNOWN"
+
+
+def estimate_mlcc_dc_bias(
+    nominal_cap_f: float,
+    voltage_rated_v: float,
+    vdc_v: float,
+    dielectric: str,
+    package_code: str,
+    *,
+    tolerance_pct: float = 20.0,
+) -> MlccAnalyticalEstimate:
+    """Estimate MLCC effective capacitance under DC bias (explicitly ``ANALYTICAL_ESTIMATE``).
+
+    Applies a deterministic volumetric & dielectric-aware empirical derating model with
+    conservative ``[low_f, estimated_eff_cap_f, high_f]`` uncertainty bounds that strictly
+    satisfy the physics sanity invariant ``high_f <= nominal_cap_f * (1 + tolerance_pct/100)``.
+    """
+    nom_f = _coerce_finite_float(nominal_cap_f, field_name="nominal_cap_f")
+    v_rated = _coerce_finite_float(voltage_rated_v, field_name="voltage_rated_v")
+    v_dc = _coerce_finite_float(vdc_v, field_name="vdc_v")
+    tol_pct = _coerce_finite_float(tolerance_pct, field_name="tolerance_pct")
+
+    if nom_f <= 0.0:
+        raise CurveError(f"nominal_cap_f must be > 0; got {nom_f!r}.")
+    if v_rated <= 0.0:
+        raise CurveError(f"voltage_rated_v must be > 0; got {v_rated!r}.")
+    if v_dc < 0.0:
+        raise CurveError(f"vdc_v must be >= 0; got {v_dc!r}.")
+    if tol_pct < 0.0:
+        raise CurveError(f"tolerance_pct must be >= 0; got {tol_pct!r}.")
+
+    diel = _normalize_dielectric(dielectric)
+    pkg = _normalize_mlcc_package(package_code)
+    physics_upper_f = nom_f * (1.0 + tol_pct / 100.0)
+    v_ratio = v_dc / v_rated
+
+    is_class_i = diel in _CLASS_I_DIELECTRICS
+    k_diel = _DIELECTRIC_SUSCEPTIBILITY.get(diel, 2.00)
+    k_pkg, vol_mm3 = _PACKAGE_VOLUMETRICS.get(pkg, (1.25, 0.25))
+
+    if v_dc == 0.0:
+        derating_ratio = 1.0
+        k_vol = 1.0
+    elif is_class_i:
+        derating_ratio = max(0.95, 1.0 - 0.01 * min(v_ratio, 2.0))
+        k_vol = 1.0
+    else:
+        # Higher CV density in a smaller package implies thinner dielectric layers -> stronger sag.
+        cv_density = (nom_f * 1e6) * (v_rated / 6.3) / vol_mm3
+        k_vol = min(2.2, max(0.75, 0.75 + 0.35 * math.log10(1.0 + max(0.0, cv_density))))
+        k_total = k_diel * k_pkg * k_vol
+        derating_ratio = 1.0 / (1.0 + k_total * (v_ratio**1.6))
+        derating_ratio = min(1.0, max(0.05, derating_ratio))
+
+    est_f = min(nom_f * derating_ratio, physics_upper_f)
+
+    if is_class_i:
+        spread = min(0.10, max(0.02, tol_pct / 100.0))
+    else:
+        bias_unc = 0.15 + 0.20 * (1.0 - derating_ratio)
+        spread = min(0.45, bias_unc + 0.5 * (tol_pct / 100.0))
+
+    low_f = max(est_f * (1.0 - spread), 0.02 * nom_f * derating_ratio)
+    low_f = min(low_f, est_f)
+    high_f = min(est_f * (1.0 + spread), physics_upper_f)
+    high_f = max(high_f, est_f)
+
+    over_voltage = v_dc > v_rated
+    note_parts = [
+        f"Analytical volumetric DC-bias estimate for {diel} {pkg} MLCC at "
+        f"{v_dc:.3g} V / {v_rated:.3g} V rated (derating={derating_ratio:.2%}).",
+        "Not a measured manufacturer curve; import SimSurfing/CCV/K-Sim CSV for verification.",
+    ]
+    if over_voltage:
+        note_parts.append("WARNING: applied vdc_v exceeds voltage_rated_v.")
+
+    return MlccAnalyticalEstimate(
+        nominal_cap_f=nom_f,
+        estimated_eff_cap_f=est_f,
+        low_f=low_f,
+        high_f=high_f,
+        derating_ratio=derating_ratio,
+        source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+        assumptions={
+            "dielectric_norm": diel,
+            "package_norm": pkg,
+            "voltage_rated_v": v_rated,
+            "vdc_v": v_dc,
+            "voltage_ratio": round(v_ratio, 6),
+            "tolerance_pct": tol_pct,
+            "k_dielectric": k_diel,
+            "k_package": k_pkg,
+            "k_volumetric": round(k_vol, 4),
+            "over_voltage": over_voltage,
+        },
+        uncertainty_note=" ".join(note_parts),
+    )
+
+
+__all__ = [
+    "CURVE_TYPE_DEFAULTS",
+    "BehavioralCurve",
+    "CurveCsvFormat",
+    "CurveError",
+    "CurveEvaluationResult",
+    "CurvePoint",
+    "CurveType",
+    "InterpolationMode",
+    "MlccAnalyticalEstimate",
+    "SimulationModelLink",
+    "SimulationModelType",
+    "estimate_mlcc_dc_bias",
+    "evaluate_curve",
+    "get_curve",
+    "import_curve_csv",
+    "link_simulation_model",
+    "list_curves",
+    "list_simulation_models",
+    "parse_curve_csv_text",
+    "upsert_curve",
+]
