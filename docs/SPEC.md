@@ -1,7 +1,7 @@
-# System Specification — `partkb` (Working Codename)
+# System Specification — `electronics-part-finder` (`epf` / `epf-mcp`)
 
 > **Status:** Canonical v1.0 planning specification (ready for implementation kickoff).  
-> **Codename policy:** `partkb` (CLI) and `partkb-mcp` (MCP server) are **fluid working codenames**. The system is **not** DigiKey-specific; DigiKey is Provider Adapter #1. The repository remains at its current path (`digikey-mcp`) until a final name is chosen, and no schema, package, or module name embeds DigiKey lock-in.  
+> **Naming:** Project, repository, and PyPI package: **`electronics-part-finder`**; CLI binary: **`epf`**; MCP server entrypoint: **`epf-mcp`** (or `epf mcp serve`). DigiKey is Provider Adapter #1—no schema, package, or module name embeds DigiKey lock-in. See [Appendix A](#appendix-a--naming--path-conventions).  
 > **Companion document:** [ROADMAP.md](ROADMAP.md)
 
 ---
@@ -40,14 +40,14 @@ All existing approaches break down on complex, open-hardware PCB designs for fiv
 Sourcing/BOM, silicon truth (pin maps, power sequencing, errata), and silicon openness share **one canonical MPN-centric knowledge base** inside a single repository. Unifying them enables joint queries such as *"find an in-stock MIPI camera sensor with a verified pin map, mainline `libcamera` driver, and no NDA blob"* without duplicating MPN normalization, PDF storage, or conflict tracking.
 
 ```text
-src/partkb/
+src/epf/
 ├── core/            # Domain models, SI unit parser, SQLite WAL+FTS5 store, blobs, credentials, quota, JSON envelope
 ├── sourcing/        # ProviderAdapter protocol, DigiKey v4, JLCPCB/LCSC offline+live, Mouser, MPN dedup, tiered funnel
 ├── silicon_truth/   # Datasheet PDF indexer/slicer, quote-verified SpecClaims, PinMap, PowerSequencing, BSDL/IBIS/pinmux, verify-symbol, ECAD, curves, errata
 ├── openness/        # Upstream repo indexers (Linux, libcamera, U-Boot, Coreboot, Zephyr, linux-firmware/WHENCE), Blob/NDA classifier, policy presets
 ├── bom/             # Project workspace (bom.yaml, constraints.yaml, bom.lock.json), packaging-aware pricer, build ladders, risk audit, alternates, adapters
-├── cli/             # Primary Typer CLI (`partkb`)
-└── mcp/             # Thin parity-tested MCP server (`partkb-mcp` / `partkb mcp serve`) with tool profiles
+├── cli/             # Primary Typer CLI (`epf`)
+└── mcp/             # Thin parity-tested MCP server (`epf-mcp` / `epf mcp serve`) with tool profiles
 ```
 
 ### 2.2 In Scope
@@ -68,8 +68,8 @@ src/partkb/
 - Hosted multi-tenant SaaS, shared central API-key pooling, or cloud sync infrastructure.
 - Bulk distributor catalog mirroring, scraping, or redistribution of raw distributor API data (violates DigiKey/Mouser ToS).
 
-### 2.4 Rename-Ready Design Rule
-All Python imports, SQLite table names, config directories, environment variable prefixes (`PARTKB_*`), and CLI/MCP surfaces stay provider-neutral. Renaming the working codename (`partkb` → final name) must be a mechanical package/entrypoint rename rather than a schema refactor.
+### 2.4 Provider-Neutral Naming Rule
+All Python imports (`epf`), SQLite table names, config directories (`~/.config/epf/`, `~/.local/share/epf/`, `.epf/`), environment variable prefixes (`EPF_*`), and CLI/MCP surfaces (`epf`, `epf-mcp`) stay strictly provider-neutral with zero DigiKey lock-in.
 
 ---
 
@@ -91,7 +91,7 @@ All Python imports, SQLite table names, config directories, environment variable
 ### 3.2 Dual-Mode Surface (CLI-First, MCP Parity)
 - **Single service layer:** Neither `cli/` nor `mcp/` contains business logic, SQL, HTTP calls, or formatting heuristics. Both call shared typed service functions returning Pydantic models.
 - **CLI prioritized first:** Coding agents (CLI/IDE harnesses) compose CLI JSON commands with lower context overhead and richer piping (`jq`, files, exit codes) than MCP tool schemas.
-- **MCP profiles:** `partkb mcp serve` accepts `--profile full|sourcing|silicon` so downstream agents only load the tool definitions they need:
+- **MCP profiles:** `epf mcp serve` accepts `--profile full|sourcing|silicon` so downstream agents only load the tool definitions they need:
   - `sourcing`: search, part lookup, compare, alternates, catalog status, BOM price/risk/check.
   - `silicon`: datasheet locate/slice, spec get/put/verify/conflicts, pinmap get/put/import/diff, verify-symbol, openness check.
   - `full` (default): all ~14 cohesive task-oriented tools (never thin 1:1 distributor endpoint proxies).
@@ -125,11 +125,11 @@ All Python imports, SQLite table names, config directories, environment variable
 
 ### 3.4 Credential Management
 Credentials are loaded in deterministic priority order:
-1. Standard environment variables (`PARTKB_DIGIKEY_CLIENT_ID`, `PARTKB_DIGIKEY_CLIENT_SECRET`, `PARTKB_DIGIKEY_ACCOUNT_ID`, `PARTKB_MOUSER_API_KEY`, `PARTKB_LLM_API_KEY`, etc.).
-2. Configurable secret-command hook in user config (`~/.config/partkb/config.toml`), e.g.:
+1. Standard environment variables (`EPF_DIGIKEY_CLIENT_ID`, `EPF_DIGIKEY_CLIENT_SECRET`, `EPF_DIGIKEY_ACCOUNT_ID`, `EPF_MOUSER_API_KEY`, `EPF_LLM_API_KEY`, etc.).
+2. Configurable secret-command hook in user config (`~/.config/epf/config.toml`), e.g.:
    ```toml
    [secrets.digikey_client_id]
-   command = "PASSWORD_STORE_DIR=$HOME/.local/share/dev-pass pass show projects/partkb/digikey/client-id"
+   command = "PASSWORD_STORE_DIR=$HOME/.local/share/dev-pass pass show projects/electronics-part-finder/digikey/client-id"
    ```
    Supports `pass`/`dev-pass`, OS keychain (`security find-generic-password`), or 1Password CLI without storing secrets on disk.
 3. **Invariant:** Zero plaintext `.env` or credential files are generated, expected, or committed. Secrets are never logged, echoed, written to SQLite, or included in error envelopes.
@@ -213,16 +213,16 @@ When a new claim arrives for the same `(subject_key, attr_key, conditions_json)`
 - **Both claims remain active**; neither is silently overwritten.
 - `has_conflict = true` is set on the claim group.
 - Every query, `bom check`, and `verify-symbol` output surfaces both values with their trust tiers and source anchors.
-- Resolution happens explicitly via `partkb spec verify <claim_id> --accept|--reject --note "..."` (or `pinmap verify`), preserving the rejected claim in audit history.
+- Resolution happens explicitly via `epf spec verify <claim_id> --accept|--reject --note "..."` (or `pinmap verify`), preserving the rejected claim in audit history.
 
 ### 5.5 Three-Valued Constraint & Gate Semantics
 Every constraint in `search`, `constraints.yaml`, `bom check`, and `openness check` evaluates to one of three states:
 - **`PASS`** — Active claim satisfies the constraint (and meets `--min-trust` when specified).
 - **`FAIL`** — Active claim deterministically violates the constraint.
-- **`UNKNOWN_SPEC` / `UNKNOWN_OPENNESS`** — No claim exists at the required trust tier/conditions (or unresolved conflict blocks certainty). Always emits `missing_attrs[]` and actionable `enrich_hints[]` (e.g., *"Datasheet SHA-256 present; run `partkb datasheet locate <mpn> 'RDS(on)'`"*).
+- **`UNKNOWN_SPEC` / `UNKNOWN_OPENNESS`** — No claim exists at the required trust tier/conditions (or unresolved conflict blocks certainty). Always emits `missing_attrs[]` and actionable `enrich_hints[]` (e.g., *"Datasheet SHA-256 present; run `epf datasheet locate <mpn> 'RDS(on)'`"*).
 
 **Discovery vs. Gate behavior:**
-- Default `partkb search` ranks **`PASS` first**, then **`UNKNOWN_*`** (so good candidates are never silently hidden by blank distributor fields), omitting `FAIL` unless `--include-failed` is passed.
+- Default `epf search` ranks **`PASS` first**, then **`UNKNOWN_*`** (so good candidates are never silently hidden by blank distributor fields), omitting `FAIL` unless `--include-failed` is passed.
 - `--strict` and BOM sign-off gates pass only `PASS`; any `FAIL` or `UNKNOWN_*` returns exit code `3`.
 
 ---
@@ -310,14 +310,14 @@ Whenever machine-readable vendor files exist, deterministic parsers take precede
 
 ### 7.4 Deterministic `verify-symbol` Gate
 ```sh
-partkb verify-symbol <mpn> --package <pkg> --symbol <path-to-symbol> [--min-trust datasheet_verified]
+epf verify-symbol <mpn> --package <pkg> --symbol <path-to-symbol> [--min-trust datasheet_verified]
 ```
 Supported symbol input formats:
 - **KiCad `.kicad_sym`** (native S-expression symbol parser).
-- **Open canonical JSON symbol contract** (`partkb.symbol.v1`) designed for programmatic code-CAD/EDA agents such as **`sculta-variants`** (plus any KiCad/atopile/tscircuit generator):
+- **Open canonical JSON symbol contract** (`epf.symbol.v1`) designed for programmatic code-CAD/EDA agents such as **`sculta-variants`** (plus any KiCad/atopile/tscircuit generator):
   ```json
   {
-    "schema": "partkb.symbol.v1",
+    "schema": "epf.symbol.v1",
     "mpn": "EXAMPLE-SOC-BGA196",
     "package": "BGA-196",
     "pins": [
@@ -373,7 +373,7 @@ Deterministic failure & warning codes:
 ### 9.1 Purpose
 Before an agent commits to a SoC, camera sensor, OLED/LCD panel, touch IC, PMIC, audio codec, cellular modem, or Wi-Fi/BT chip for an open-hardware product (e.g., an open cell phone), `openness` deterministically verifies upstream driver availability and firmware/SDK openness—**zero LLM guessing**.
 
-### 9.2 Verifiable Local Upstream Indexes (`partkb openness sync`)
+### 9.2 Verifiable Local Upstream Indexes (`epf openness sync`)
 Synced via shallow/sparse git fetches (or pinned release tarballs) and compiled into a compact local metadata SQLite store (`openness/upstream.sqlite`, target `< 50 MB`, `< 20 ms` query latency):
 
 | Upstream Source | Indexed Artifacts |
@@ -403,16 +403,16 @@ Every indexed match carries exact provenance: `{repo, commit_sha, file_path, lin
 - **`embedded-zephyr`:** Requires Zephyr driver/DT binding match and public datasheet (`not nda_locked`).
 - **`custom`:** Declared inline inside a project's `constraints.yaml` (e.g., per-category rules allowing a redistributable cellular modem blob while keeping SoC/PMIC/camera strict).
 
-Usable everywhere: `partkb search --openness open-phone-strict`, `partkb openness check <mpn>`, and `constraints.yaml` / `bom check` / `bom risk`.
+Usable everywhere: `epf search --openness open-phone-strict`, `epf openness check <mpn>`, and `constraints.yaml` / `bom check` / `bom risk`.
 
 ---
 
 ## 10. Storage Topology & NDA Isolation
 
 ### 10.1 Global Local Knowledge Base
-Root resolved from `$PARTKB_HOME` → `$XDG_DATA_HOME/partkb` → `~/.local/share/partkb/`:
+Root resolved from `$EPF_HOME` → `$XDG_DATA_HOME/epf` → `~/.local/share/epf/`:
 ```text
-~/.local/share/partkb/
+~/.local/share/epf/
 ├── kb.sqlite                  # WAL + FTS5: canonical parts, SpecClaims, PinMaps, offers cache, rate limits
 ├── blobs/sha256/<aa>/<hash>   # Content-addressed public PDFs, BSDL/IBIS/pinmux files, SPICE/S2P, PNG slices
 ├── catalogs/jlcpcb.sqlite     # Optional offline JLCPCB/LCSC in-stock mirror (0 API calls)
@@ -425,16 +425,16 @@ Root resolved from `$PARTKB_HOME` → `$XDG_DATA_HOME/partkb` → `~/.local/shar
 ├── bom.yaml                   # Committed: refdes lines, qty_per_board, primary MPN, approved alternates
 ├── constraints.yaml           # Committed: refdes/group SI electrical, Z-height, pin-truth & openness constraints
 ├── bom.lock.json              # Committed: timestamped reproducible snapshot (offers, ladders, claim/pinmap hashes, verdicts)
-└── .partkb/                   # GITIGNORED: private/NDA project overlay
+└── .epf/                   # GITIGNORED: private/NDA project overlay
     ├── local.sqlite           # NDA/custom parts, confidential SpecClaims, PinMaps, local errata
     └── blobs/sha256/...       # Confidential PDFs, vendor NDA BSDL/IBIS/pinmux files
 ```
 
 ### 10.3 NDA Isolation Invariant
-- `partkb part add-custom --datasheet ./nda_modem.pdf --scope project` writes **exclusively** to `.partkb/local.sqlite` and `.partkb/blobs/`.
+- `epf part add-custom --datasheet ./nda_modem.pdf --scope project` writes **exclusively** to `.epf/local.sqlite` and `.epf/blobs/`.
 - Queries run inside a project merge `project_local` **over** `global_kb` transparently in memory.
-- **Zero leakage:** Project-scoped parts, PDF blobs, pin maps, and derived `SpecClaim` rows **never** copy or cache into `~/.local/share/partkb/`, and are never sent to external distributor APIs or optional Tier-3 LLM endpoints unless explicitly opted in.
-- Promoting a project-scoped part to the global KB requires an explicit user command: `partkb part promote <mpn> --confirm-public`.
+- **Zero leakage:** Project-scoped parts, PDF blobs, pin maps, and derived `SpecClaim` rows **never** copy or cache into `~/.local/share/epf/`, and are never sent to external distributor APIs or optional Tier-3 LLM endpoints unless explicitly opted in.
+- Promoting a project-scoped part to the global KB requires an explicit user command: `epf part promote <mpn> --confirm-public`.
 
 ---
 
@@ -457,7 +457,7 @@ Every distributor backend implements a uniform internal interface:
 | **Extended Plugins** | **Arrow**, **Nexar/Octopart**, **Farnell** | BYO API keys (note: Nexar evaluation is 100 parts *lifetime*; paid plans required for production) | Plug in via `ProviderAdapter` with zero core schema changes. |
 
 ### 11.3 Quota-Preserving Tiered Search Funnel
-1. **Tier 0 — Local KB (`kb.sqlite` + `.partkb/local.sqlite`):** `0` API calls. Always queried first.
+1. **Tier 0 — Local KB (`kb.sqlite` + `.epf/local.sqlite`):** `0` API calls. Always queried first.
 2. **Tier 1 — Offline JLCPCB/LCSC SQLite mirror (`catalogs/jlcpcb.sqlite`):** `0` API calls. Screens passives/jellybeans and Basic/Preferred PCBA candidates (`< 50 ms`).
 3. **Tier 2 — Live Distributor APIs (DigiKey / Mouser):** Reserved for targeted parametric narrowing, Western-tier ICs, `Substitutions`, and exact stock/pricing refresh on shortlisted MPNs or active BOM lines.
 
@@ -497,7 +497,7 @@ Prices and checks stock simultaneously across configurable tiers (default: **`5`
 Also supports cross-line **bus & rail consistency checks** in `bom check`: e.g., I²C fixed-address collisions on the same bus segment and I/O voltage-domain mismatches (e.g., `3.3 V` sensor wired to a `1.8 V`-only bus).
 
 ### 12.4 Constraint-Checked Alternate / Substitute Ranking
-`partkb part alternates <mpn>` merges:
+`epf part alternates <mpn>` merges:
 1. DigiKey `/substitutions` results,
 2. Local KB + offline JLCPCB parametric neighbors,
 3. True `PinMap` comparison (`drop_in_pin_compatible` > `footprint_compatible_repin` > `re_layout`),
@@ -505,7 +505,7 @@ Also supports cross-line **bus & rail consistency checks** in `bom check`: e.g.,
 
 ### 12.5 Open Import / Export Adapters
 - **KiCad:** Import BOM CSV/XML; check/export symbol & footprint property sync; validate `.kicad_sym` via `verify-symbol`.
-- **`sculta-variants` / Open JSON symbol contract:** Validate `partkb.symbol.v1` JSON symbols against verified `PinMap` ground truth.
+- **`sculta-variants` / Open JSON symbol contract:** Validate `epf.symbol.v1` JSON symbols against verified `PinMap` ground truth.
 - **DigiKey:** Export BOM / myLists CSV (exact DigiKey SKU + quantity + customer reference).
 - **JLCPCB:** Export BOM CSV with LCSC `CXXXXXX` codes + Basic/Preferred/Extended feeder summary.
 - **Generic canonical JSON / CSV:** Stable schema for any downstream EDA tool, ERP script, or agent pipeline.
@@ -514,39 +514,39 @@ Also supports cross-line **bus & rail consistency checks** in `bom check`: e.g.,
 
 ## 13. CLI & MCP Command Contract
 
-### 13.1 Primary CLI (`partkb`)
+### 13.1 Primary CLI (`epf`)
 | Command Group | Subcommands & Key Flags |
 |---|---|
-| `partkb search` | Typed SI filters (`--where "rds_on_ohm@vgs=1.8 <= 0.025"`), `--category`, `--strict` / `--include-unknown`, `--min-trust`, `--openness <policy>`, `--source`, `--in-stock`, `--pcba-basic`, `--sort`, `--limit`, `--fields`, `--json` |
-| `partkb part` | `get <mpn>`, `compare <mpn...>`, `alternates <mpn> [--bom-line <refdes>]`, `add-custom --datasheet <pdf> --scope project\|global`, `promote <mpn> --confirm-public` |
-| `partkb datasheet` | `fetch <mpn>`, `index <mpn\|sha256>`, `locate <mpn> <query>`, `slice <mpn> --pages <range> [--dpi 200] [--tables]` |
-| `partkb spec` | `get <mpn>`, `put <mpn> --json <claims>`, `verify <claim_id> --accept\|--reject`, `conflicts [<mpn>]`, `enrich <mpn...> --auto-enrich [--max-cost-usd <n>]` |
-| `partkb pinmap` | `import <mpn> --package <pkg> --format bsdl\|ibis\|pinmux_csv\|pinmux_xml --file <path>`, `get <mpn> --package <pkg>`, `put <mpn> --package <pkg> --json <file>`, `verify <pinmap_id>`, `diff <mpn_a> <mpn_b>` |
-| `partkb verify-symbol` | `verify-symbol <mpn> --package <pkg> --symbol <kicad_sym\|symbol_json> [--min-trust datasheet_verified] [--strict]` |
-| `partkb openness` | `sync [--repos linux,libcamera,linux-firmware,uboot,coreboot,zephyr]`, `check <mpn...> [--policy open-phone-strict]`, `put <mpn> --json <claim>`, `status` |
-| `partkb ecad` | `check <mpn> [--package <pkg>]`, `link <mpn> --kicad-lib <ref>\|--step <path>\|--easyeda <id>` |
-| `partkb bom` | `init`, `add`, `import --format kicad\|csv\|json`, `export --format digikey\|jlcpcb\|kicad\|json\|csv`, `check [--strict] [--openness <policy>]`, `price --qty 5,100,1000,10000 [--pcba jlcpcb]`, `risk`, `lock`, `diff <old_lock> <new_lock>` |
-| `partkb catalog` | `sync --provider jlcpcb`, `status` |
-| `partkb config` | `init`, `doctor`, `quota` |
-| `partkb mcp` | `serve [--profile full\|sourcing\|silicon] [--transport stdio\|http]` |
+| `epf search` | Typed SI filters (`--where "rds_on_ohm@vgs=1.8 <= 0.025"`), `--category`, `--strict` / `--include-unknown`, `--min-trust`, `--openness <policy>`, `--source`, `--in-stock`, `--pcba-basic`, `--sort`, `--limit`, `--fields`, `--json` |
+| `epf part` | `get <mpn>`, `compare <mpn...>`, `alternates <mpn> [--bom-line <refdes>]`, `add-custom --datasheet <pdf> --scope project\|global`, `promote <mpn> --confirm-public` |
+| `epf datasheet` | `fetch <mpn>`, `index <mpn\|sha256>`, `locate <mpn> <query>`, `slice <mpn> --pages <range> [--dpi 200] [--tables]` |
+| `epf spec` | `get <mpn>`, `put <mpn> --json <claims>`, `verify <claim_id> --accept\|--reject`, `conflicts [<mpn>]`, `enrich <mpn...> --auto-enrich [--max-cost-usd <n>]` |
+| `epf pinmap` | `import <mpn> --package <pkg> --format bsdl\|ibis\|pinmux_csv\|pinmux_xml --file <path>`, `get <mpn> --package <pkg>`, `put <mpn> --package <pkg> --json <file>`, `verify <pinmap_id>`, `diff <mpn_a> <mpn_b>` |
+| `epf verify-symbol` | `verify-symbol <mpn> --package <pkg> --symbol <kicad_sym\|symbol_json> [--min-trust datasheet_verified] [--strict]` |
+| `epf openness` | `sync [--repos linux,libcamera,linux-firmware,uboot,coreboot,zephyr]`, `check <mpn...> [--policy open-phone-strict]`, `put <mpn> --json <claim>`, `status` |
+| `epf ecad` | `check <mpn> [--package <pkg>]`, `link <mpn> --kicad-lib <ref>\|--step <path>\|--easyeda <id>` |
+| `epf bom` | `init`, `add`, `import --format kicad\|csv\|json`, `export --format digikey\|jlcpcb\|kicad\|json\|csv`, `check [--strict] [--openness <policy>]`, `price --qty 5,100,1000,10000 [--pcba jlcpcb]`, `risk`, `lock`, `diff <old_lock> <new_lock>` |
+| `epf catalog` | `sync --provider jlcpcb`, `status` |
+| `epf config` | `init`, `doctor`, `quota` |
+| `epf mcp` | `serve [--profile full\|sourcing\|silicon] [--transport stdio\|http]` |
 
-### 13.2 MCP Server Tools (`partkb-mcp`, ~14 Cohesive Tools)
+### 13.2 MCP Server Tools (`epf-mcp`, ~14 Cohesive Tools)
 | Tool Name | Profiles | Maps To |
 |---|---|---|
-| `parts_search` | `full`, `sourcing` | `partkb search` |
-| `part_get` | `full`, `sourcing`, `silicon` | `partkb part get` |
-| `parts_compare` | `full`, `sourcing` | `partkb part compare` |
-| `part_alternates` | `full`, `sourcing` | `partkb part alternates` |
-| `datasheet_locate` | `full`, `silicon` | `partkb datasheet fetch` + `locate` |
-| `datasheet_slice` | `full`, `silicon` | `partkb datasheet slice` |
-| `spec_put` | `full`, `silicon` | `partkb spec put` |
-| `spec_conflicts` | `full`, `silicon` | `partkb spec conflicts` |
-| `pinmap_get` | `full`, `silicon` | `partkb pinmap get` |
-| `pinmap_put` | `full`, `silicon` | `partkb pinmap put` |
-| `symbol_verify` | `full`, `silicon` | `partkb verify-symbol` |
-| `openness_check` | `full`, `sourcing`, `silicon` | `partkb openness check` |
-| `bom_evaluate` | `full`, `sourcing` | `partkb bom check` + `price` + `risk` |
-| `system_status` | `full`, `sourcing`, `silicon` | `partkb config doctor` + `quota` + `catalog status` + `openness status` |
+| `parts_search` | `full`, `sourcing` | `epf search` |
+| `part_get` | `full`, `sourcing`, `silicon` | `epf part get` |
+| `parts_compare` | `full`, `sourcing` | `epf part compare` |
+| `part_alternates` | `full`, `sourcing` | `epf part alternates` |
+| `datasheet_locate` | `full`, `silicon` | `epf datasheet fetch` + `locate` |
+| `datasheet_slice` | `full`, `silicon` | `epf datasheet slice` |
+| `spec_put` | `full`, `silicon` | `epf spec put` |
+| `spec_conflicts` | `full`, `silicon` | `epf spec conflicts` |
+| `pinmap_get` | `full`, `silicon` | `epf pinmap get` |
+| `pinmap_put` | `full`, `silicon` | `epf pinmap put` |
+| `symbol_verify` | `full`, `silicon` | `epf verify-symbol` |
+| `openness_check` | `full`, `sourcing`, `silicon` | `epf openness check` |
+| `bom_evaluate` | `full`, `sourcing` | `epf bom check` + `price` + `risk` |
+| `system_status` | `full`, `sourcing`, `silicon` | `epf config doctor` + `quota` + `catalog status` + `openness status` |
 
 ---
 
@@ -560,19 +560,24 @@ All 8 end-to-end scenarios run deterministically in CI against recorded HTTP, PD
 | **Scenario 2** | **1.8 V logic-level MOSFET enrichment loop** | Initial search returns `PASS` / `UNKNOWN_SPEC` on `rds_on_ohm @ vgs=1.8V`; `datasheet locate` + `slice` yields the target page/table crop; `spec put` passes deterministic verbatim-quote verification; re-running search promotes the verified part to `PASS` and rejects high-$R_{DS(on)}$ candidates. |
 | **Scenario 3** | **1.8 V I²C sensor bus & domain audit** | Checks IMU + ALS + barometer + fuel gauge sharing `I2C1_1V8`. Deterministically flags both a fixed I²C address collision and a `3.3 V`-only sensor I/O domain mismatch. |
 | **Scenario 4** | **USB-C PD + high-speed ESD conflict detection** | Targets `Cj <= 0.5 pF`, `IEC 61000-4-2 >= 15 kV`. Injects disagreement between distributor API value and manufacturer datasheet; verifies both claims persist, `has_conflict = true` surfaces in `search` & `bom check`, and `spec verify` resolves cleanly while preserving audit history. |
-| **Scenario 5** | **BGA SoC/PMIC/MIPI `PinMap` & `verify-symbol` gate** | Ingests BSDL/IBIS/vendor pinmux + quote-verified PDF pin table (power sequencing + strapping). Runs `verify-symbol` on both a `sculta-variants` `partkb.symbol.v1` JSON symbol and a KiCad `.kicad_sym` containing injected defects: hallucinated BGA ballout, swapped MIPI `D0_P`/`D0_N` diff-pair polarity, and missing power-sequencing group. Verifies exit code `3` and exact defect codes. |
+| **Scenario 5** | **BGA SoC/PMIC/MIPI `PinMap` & `verify-symbol` gate** | Ingests BSDL/IBIS/vendor pinmux + quote-verified PDF pin table (power sequencing + strapping). Runs `verify-symbol` on both a `sculta-variants` `epf.symbol.v1` JSON symbol and a KiCad `.kicad_sym` containing injected defects: hallucinated BGA ballout, swapped MIPI `D0_P`/`D0_N` diff-pair polarity, and missing power-sequencing group. Verifies exit code `3` and exact defect codes. |
 | **Scenario 6** | **Open-phone Silicon Openness & Driver-Availability Gate** | Evaluates a camera sensor, OLED panel, Wi-Fi/BT chip, and SoC against synced Linux/`libcamera`/DRM/`linux-firmware WHENCE` indexes under `open-phone-strict`. Rejects NDA-locked / out-of-tree-only parts (`NO_MAINLINE_DRIVER` / `NDA_LOCKED_SILICON`) and passes mainline + redistributable-blob parts with exact commit-SHA and file-path provenance. |
-| **Scenario 7** | **Mixed-source phone BOM ladder & NDA isolation** | Evaluates `5 / 100 / 1,000 / 10,000` build ladder combining DigiKey (`CT`/`DKR`/`TR`), JLCPCB (`basic`/`extended`), Mouser, and a project-scoped NDA cellular modem PDF in `.partkb/local.sqlite`. Verifies MOQ penalties, SMT attrition, PCBA feeder fees, stock cliffs, pin-compatible alternate ranking, deterministic `bom.lock.json` diff, and **zero** NDA blob/claim leakage into `~/.local/share/partkb/`. |
+| **Scenario 7** | **Mixed-source phone BOM ladder & NDA isolation** | Evaluates `5 / 100 / 1,000 / 10,000` build ladder combining DigiKey (`CT`/`DKR`/`TR`), JLCPCB (`basic`/`extended`), Mouser, and a project-scoped NDA cellular modem PDF in `.epf/local.sqlite`. Verifies MOQ penalties, SMT attrition, PCBA feeder fees, stock cliffs, pin-compatible alternate ranking, deterministic `bom.lock.json` diff, and **zero** NDA blob/claim leakage into `~/.local/share/epf/`. |
 | **Scenario 8** | **Quota exhaustion & offline resilience** | Simulates HTTP `429` and `0` remaining daily DigiKey/Mouser quota. Verifies graceful fallback to local KB + offline JLCPCB mirror + local openness index with `meta.degraded = true`, `RATE_LIMIT_EXHAUSTED`, and `STALE_CACHE_USED` metadata (never crashes, never dumps raw tracebacks). |
 
 ---
 
-## Appendix A — Rename-Ready Codename Candidates
+## Appendix A — Naming & Path Conventions
 
-Because the system spans sourcing, silicon pin truth, openness gating, and BOM economics (not just DigiKey), candidate final names include:
-- **`partkb`** *(current working codename — short, clear, CLI-friendly)*
-- **`silicontruth`** *(emphasizes verified pinouts, specs, and openness)*
-- **`partsmith`** *(emphasizes engineering craft & BOM building)*
-- **`bomsmith`** *(BOM-centric)*
-- **`partfoundry`** *(hardware knowledge foundry)*
-- **`specbench`** *(engineering specification workbench)*
+| Concern | Canonical Value |
+|---|---|
+| Repository / PyPI package / T3 project | `electronics-part-finder` |
+| CLI binary | `epf` |
+| MCP server entrypoint | `epf-mcp` *(or `epf mcp serve`)* |
+| Python source package | `src/epf/` |
+| Environment variable prefix | `EPF_*` *(e.g., `EPF_HOME`, `EPF_DIGIKEY_CLIENT_ID`, `EPF_MOUSER_API_KEY`, `EPF_LLM_API_KEY`)* |
+| Global config file | `~/.config/epf/config.toml` |
+| Global local KB directory | `~/.local/share/epf/` *(`$EPF_HOME` → `$XDG_DATA_HOME/epf` → `~/.local/share/epf/`)* |
+| Per-project private NDA overlay | `.epf/` *(`.epf/local.sqlite`, `.epf/blobs/`, gitignored)* |
+| Open symbol JSON schema ID | `epf.symbol.v1` |
+| `dev-pass` secret path example | `projects/electronics-part-finder/digikey/client-id` |

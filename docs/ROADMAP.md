@@ -1,14 +1,14 @@
-# Implementation Roadmap — `partkb` (Working Codename)
+# Implementation Roadmap — `electronics-part-finder` (`epf` / `epf-mcp`)
 
 > **Status:** Canonical v1.0 planning roadmap (stop gate for user review before implementation).  
 > **Companion specification:** [SPEC.md](SPEC.md)  
-> **Naming note:** `partkb` / `partkb-mcp` are fluid working codenames; the repo remains non-DigiKey-specific and ready to rename at any milestone.
+> **Naming:** Repository/package `electronics-part-finder`, CLI `epf`, MCP server `epf-mcp` (see [SPEC.md Appendix A](SPEC.md#appendix-a--naming--path-conventions)).
 
 ---
 
 ## 1. Empirical Calibration Basis & Estimation Legend
 
-Because `digikey-mcp` has `< 5` historical local sessions, all estimates below use the empirically anchored **`global_fallback` tiers** from `effort-calibration` (`baseline.md`, generated `2026-12-18` from **506** real sessions across `antigravity`, `claude`, and `codex`, `2026-06-24` to `2026-12-18`):
+Because `electronics-part-finder` has `< 5` historical local sessions, all estimates below use the empirically anchored **`global_fallback` tiers** from `effort-calibration` (`baseline.md`, generated `2026-12-18` from **506** real sessions across `antigravity`, `claude`, and `codex`, `2026-06-24` to `2026-12-18`):
 
 | Tier | Scope Class | Active Agent Min (`P50–P85`) | LLM Calls (`P50–P85`) | Tool Calls (`P50–P85`) | Output+Think (`P50–P85`) | Fresh Input+CW (`P50–P85`) | Cache Reads (`P50–P85`) | Peak Ctx (`P50`) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -100,7 +100,7 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 
 ### M0 — Repository Bootstrap, Unified Domain Core, SI Unit Engine & Storage Spine
 - **Deliverables:**
-  - `pyproject.toml` (`uv`), `src/partkb/{core,sourcing,silicon_truth,openness,bom,cli,mcp}/` layout, `partkb` & `partkb-mcp` script entrypoints.
+  - `pyproject.toml` (`uv`), `src/epf/{core,sourcing,silicon_truth,openness,bom,cli,mcp}/` layout, `epf` & `epf-mcp` script entrypoints.
   - Pydantic v2 models for `DeviceFamily`, `CanonicalPart`, `DistributorOffer`, `SpecClaim`, 6-tier trust hierarchy, conflict flags, and 3-layer parametric schema (universal core, 12 typed SI families, `extra_specs`).
   - Deterministic EE SI-unit parser & condition normalizer (handles `µ`/`μ`/`u`, `Ω`/`ohm`/`R`, `mm`/`mil`, `ppm/°C`, `°C/W`, etc.).
   - SQLite WAL + FTS5 schema & versioned migrations, content-addressed `blobs/sha256/` store.
@@ -122,7 +122,7 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
   - Packaging-variant normalizer (`CT`, `DKR` + reel fee, `TR`, `TUBE`, `TRAY`, `BULK`).
   - Persistent rate-limit budgeter synced from `X-RateLimit-*` / `Retry-After` headers, 80% warn / 95% fallback, `24h` negative caching, short-TTL commercial offer storage.
   - Three-valued (`PASS` / `FAIL` / `UNKNOWN_SPEC`) query engine + `enrich_hints`.
-  - CLI commands: `partkb search`, `partkb part get|compare`, `partkb config quota`.
+  - CLI commands: `epf search`, `epf part get|compare`, `epf config quota`.
 - **Verification / Exit Gate:** Recorded HTTP fixture suite passes offline; **Stress-Test Scenario 8** (HTTP `429` / exhausted quota graceful fallback) passes; optional `-m live` smoke test passes with real DigiKey credentials.
 - **Calibrated Effort:**
   1. **Tier & Parallelism:** `L` (1 lead worker + non-author verification pass; parallelizable with M2a/M4).
@@ -136,8 +136,8 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
   - `PyMuPDF` + `pdfplumber` TOC/section/page FTS5 indexer & table extractor (`datasheet index`).
   - Targeted section locator & high-DPI PNG/table slicer (`datasheet locate`, `datasheet slice`).
   - `spec get|put|verify|conflicts` with deterministic anti-hallucination guard (SI type check, physics sanity invariants, normalized verbatim-quote verification on cited `page_num`).
-  - `part add-custom --scope project|global` + `.partkb/local.sqlite` & `.partkb/blobs/` private overlay + `part promote --confirm-public`.
-- **Verification / Exit Gate:** **Stress-Test Scenarios 2 & 4** pass (1.8 V MOSFET `UNKNOWN_SPEC` → slice → quote-verified write-back → re-filter; USB-C ESD distributor-vs-datasheet conflict retained & resolved via `spec verify`); isolation test asserts zero NDA blob/claim leakage into `~/.local/share/partkb/`.
+  - `part add-custom --scope project|global` + `.epf/local.sqlite` & `.epf/blobs/` private overlay + `part promote --confirm-public`.
+- **Verification / Exit Gate:** **Stress-Test Scenarios 2 & 4** pass (1.8 V MOSFET `UNKNOWN_SPEC` → slice → quote-verified write-back → re-filter; USB-C ESD distributor-vs-datasheet conflict retained & resolved via `spec verify`); isolation test asserts zero NDA blob/claim leakage into `~/.local/share/epf/`.
 - **Calibrated Effort:**
   1. **Tier & Parallelism:** `L` (1 worker; parallelizable with M1 after M0).
   2. **Active Time vs. Waits:** `32.7–57.7m` active (`P50–P85`) + human review wait.
@@ -148,8 +148,8 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 - **Deliverables:**
   - `PinMap`, `PinRecord`, and `PowerSequencing` SQLite tables + Pydantic schemas keyed by `(base_electrical_key, package_code)`.
   - Deterministic importers for **BSDL** (IEEE 1149.1), **IBIS** (`[Pin]` / `[Diff Pin]`), and **vendor pinmux CSV/XML** (STM32 CubeMX, TI SysConfig/CSV, generic CSV) + quote-verified PDF pin-table write-back.
-  - CLI commands: `partkb pinmap import|get|put|verify|diff` (supports true pin-for-pin alternate diffing).
-  - Deterministic **`partkb verify-symbol`** gate validating both **KiCad `.kicad_sym`** and the open **`partkb.symbol.v1` JSON symbol contract** (for `sculta-variants` and other EDA agents), emitting exact defect codes (`PIN_COUNT_MISMATCH`, `UNKNOWN_PIN_OR_BALL`, `DIFF_PAIR_POLARITY_SWAP`, `POWER_DOMAIN_MISMATCH`, etc.).
+  - CLI commands: `epf pinmap import|get|put|verify|diff` (supports true pin-for-pin alternate diffing).
+  - Deterministic **`epf verify-symbol`** gate validating both **KiCad `.kicad_sym`** and the open **`epf.symbol.v1` JSON symbol contract** (for `sculta-variants` and other EDA agents), emitting exact defect codes (`PIN_COUNT_MISMATCH`, `UNKNOWN_PIN_OR_BALL`, `DIFF_PAIR_POLARITY_SWAP`, `POWER_DOMAIN_MISMATCH`, etc.).
 - **Verification / Exit Gate:** **Stress-Test Scenario 5** passes (catches injected hallucinated BGA ballout, swapped MIPI `D0_P`/`D0_N` diff-pair polarity, and missing power-sequencing group on both KiCad `.kicad_sym` and `sculta-variants` JSON symbols).
 - **Calibrated Effort:**
   1. **Tier & Parallelism:** `L` (1 worker; depends on M0 + S2, overlaps cleanly with M1/M3/M4).
@@ -159,11 +159,11 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 
 ### M3 — Multi-Source Expansion (Offline JLCPCB/LCSC Catalog + Mouser Adapter) & ECAD Readiness
 - **Deliverables:**
-  - `partkb catalog sync|status` ingesting the offline JLCPCB/LCSC SQLite mirror (`stock >= 5`) with `basic`/`preferred`/`extended` PCBA tags and indexed SI columns.
+  - `epf catalog sync|status` ingesting the offline JLCPCB/LCSC SQLite mirror (`stock >= 5`) with `basic`/`preferred`/`extended` PCBA tags and indexed SI columns.
   - Mouser Search API adapter respecting `30 req/min`, `1,000 req/day`, and `50 results/call` limits.
   - Cross-provider MPN alias & `base_electrical_key` deduplication (merging DigiKey, Mouser, and LCSC offers onto one `CanonicalPart`).
   - Tiered search funnel wired end-to-end: Local KB → Offline JLCPCB → Live DigiKey/Mouser.
-  - `partkb ecad check|link` (KiCad official library index, EasyEDA/LCSC footprint & 3D STEP metadata, pin-count parity check against `PinMap`).
+  - `epf ecad check|link` (KiCad official library index, EasyEDA/LCSC footprint & 3D STEP metadata, pin-count parity check against `PinMap`).
 - **Verification / Exit Gate:** Offline passive/jellybean screening completes in `< 50 ms` with `0` live API calls; cross-provider merge deduplicates DigiKey + Mouser + LCSC offers cleanly on shared MPNs; ECAD pin-count mismatch test fails deterministically.
 - **Calibrated Effort:**
   1. **Tier & Parallelism:** `L` (can shard JLCPCB catalog worker + Mouser adapter worker in parallel across disjoint files).
@@ -173,10 +173,10 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 
 ### M4 — Silicon Openness & Driver-Availability Gate (`openness`)
 - **Deliverables:**
-  - `openness/upstream.sqlite` indexer & `partkb openness sync|check|put|status`.
+  - `openness/upstream.sqlite` indexer & `epf openness sync|check|put|status`.
   - Parsers for mainline **Linux** (`Documentation/devicetree/bindings/` YAML `compatible` strings, `drivers/` `of_device_id`/I²C/SPI/PCI/USB/DRM-panel/V4L2 match tables, `Kconfig`), **`libcamera`** (sensor DB, ISP/IPA, pipelines), **`U-Boot` / `Coreboot` / `Zephyr`**, and **`linux-firmware` (`WHENCE`)** license/redistribution records.
   - 7-state Blob & NDA classification taxonomy (`open_no_blob` through `unknown`) with exact `{repo, commit_sha, file_path, line_range, compatible_string}` provenance.
-  - Named policy presets (`open-phone-strict`, `open-phone-pragmatic`, `embedded-zephyr`, `custom`) integrated into `partkb search --openness <policy>` with three-valued `PASS`/`FAIL`/`UNKNOWN_OPENNESS` gating.
+  - Named policy presets (`open-phone-strict`, `open-phone-pragmatic`, `embedded-zephyr`, `custom`) integrated into `epf search --openness <policy>` with three-valued `PASS`/`FAIL`/`UNKNOWN_OPENNESS` gating.
 - **Verification / Exit Gate:** **Stress-Test Scenario 6** passes (rejects NDA-locked/out-of-tree camera & panel, passes mainline + redistributable-blob parts with exact commit-SHA + file-path citations; `< 20 ms` local lookup latency).
 - **Calibrated Effort:**
   1. **Tier & Parallelism:** `M–L` (1 worker; parallelizable with M1–M3 after M0).
@@ -187,7 +187,7 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 ### M5 — Real-World BOM Engine, Packaging-Aware Pricing, Build Ladders & Pin-Compatible Alternates
 - **Deliverables:**
   - Git-committable project schemas: `bom.yaml`, `constraints.yaml`, and reproducible `bom.lock.json`.
-  - CLI commands: `partkb bom init|add|import|export|check|price|risk|lock|diff` and `partkb part alternates`.
+  - CLI commands: `epf bom init|add|import|export|check|price|risk|lock|diff` and `epf part alternates`.
   - Packaging-aware cost solver (`CT`/`DKR`/`TR`/`TUBE`/`TRAY`/`BULK`, MOQ rounding, reel fees, configurable SMT attrition, JLCPCB Basic/Preferred/Extended feeder fees) outputting both amortized per-board cost and actual purchase outlay.
   - Multi-quantity build ladders (`5 / 100 / 1,000 / 10,000`).
   - Unified supply + electrical + pin-truth + openness risk auditor (all 17 risk flags from [SPEC.md §12.3](SPEC.md#123-unified-supply--engineering--openness-risk-flags)), including I²C bus address-collision and voltage-domain mismatch checks.
@@ -202,7 +202,7 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 
 ### M6 — MCP Server Parity (`--profile full|sourcing|silicon`) & Agent Context Ergonomics
 - **Deliverables:**
-  - `partkb-mcp` (`partkb mcp serve --profile full|sourcing|silicon --transport stdio|http`) wrapping the shared service layer across ~14 cohesive tools.
+  - `epf-mcp` (`epf mcp serve --profile full|sourcing|silicon --transport stdio|http`) wrapping the shared service layer across ~14 cohesive tools.
   - Automated CLI-vs-MCP parity test suite confirming identical structured outputs.
   - Payload-size / context-budget regression tests ensuring bounded MCP responses with zero accidental raw distributor JSON dumps.
   - Configuration snippets for T3 Code, Claude Desktop, and Codex/CLI MCP clients.
@@ -225,7 +225,7 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
   4. **Token Range & Variance Drivers:** Output+think `68.8k–129.7k`; fresh input `540.9k–1.01M`; cache reads `12.26M–23.59M`. *Drivers:* Divergent header formats across Murata/TDK/KEMET CSV exports and calibrating uncertainty bounds on the analytical fallback.
 
 #### M7b — Optional Tier-3 Pluggable Batch LLM/VLM Enricher & `Docling` Backend
-- **Deliverables:** `partkb spec enrich --auto-enrich` supporting OpenRouter, Gemini, Anthropic, OpenAI, or local VLM endpoints with strict per-run token/USD cost caps (still subject to deterministic quote verification before `datasheet_verified` promotion), plus optional `Docling` layout-parser plugin (`uv sync --extra docling`) for dense borderless multi-column PDFs.
+- **Deliverables:** `epf spec enrich --auto-enrich` supporting OpenRouter, Gemini, Anthropic, OpenAI, or local VLM endpoints with strict per-run token/USD cost caps (still subject to deterministic quote verification before `datasheet_verified` promotion), plus optional `Docling` layout-parser plugin (`uv sync --extra docling`) for dense borderless multi-column PDFs.
 - **Verification / Exit Gate:** Mocked-endpoint batch test verifies cost-cap halt, unverified-vs-verified trust tagging, and NDA guard (refuses to send `scope=project` PDFs to remote LLMs unless explicitly overridden).
 - **Calibrated Effort:**
   1. **Tier & Parallelism:** `M` (1 worker; parallelizable with M7a/M7c).
@@ -264,7 +264,7 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 - Operator holds (or registers) personal BYO API credentials for DigiKey v4 and Mouser; no hosted shared keys exist.
 - Local workstation has Python 3.12+, `uv`, and sufficient disk for optional offline JLCPCB SQLite (`~1 GB`), compact upstream openness metadata (`< 50 MB` after indexing), and cached datasheets.
 - Most modern silicon datasheets are digital-native PDFs with selectable text; vendor BSDL/IBIS/pinmux exports are used whenever publicly available.
-- Working codename `partkb` / `partkb-mcp` may be renamed cleanly prior to PyPI/external publication (see [SPEC.md Appendix A](SPEC.md#appendix-a--rename-ready-codename-candidates)).
+- Canonical naming and filesystem paths follow [SPEC.md Appendix A](SPEC.md#appendix-a--naming--path-conventions) (`electronics-part-finder`, `epf`, `epf-mcp`, `src/epf/`, `EPF_*`, `~/.local/share/epf/`, `.epf/`).
 
 ### 6.2 Residual Risks
 | Risk | Mitigation Built Into Design |
@@ -280,5 +280,4 @@ Pause implementation and revisit `SPEC.md` / `ROADMAP.md` if any of the followin
 1. **Spike S1** discovers DigiKey v4 blocks required parametric or `/substitutions` queries on standard free-tier accounts or alters daily rate limits materially.
 2. **Spike S2** measures `< 90%` deterministic quote-verification accuracy on clean digital semiconductor PDFs (triggers moving `Docling` or structured PDF-layout parsing earlier than `M7b`).
 3. **Spike S4** shows upstream openness indexing exceeds `250 MB` SQLite or `> 100 ms` query latency (triggers narrower subsystem whitelists or pre-compiled release index artifacts).
-4. The user selects a **final project/package/directory name** (triggers coordinated rename of `pyproject.toml`, `src/partkb/`, env vars, and repo directory).
-5. A downstream tool (`sculta-variants` or KiCad plugin) changes its symbol JSON contract requirements before **M2b** starts.
+4. A downstream tool (`sculta-variants` or KiCad plugin) changes its symbol JSON contract requirements before **M2b** starts.
