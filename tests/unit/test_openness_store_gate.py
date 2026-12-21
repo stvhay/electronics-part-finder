@@ -16,6 +16,7 @@ from epf.cli.openness_cmd import register_openness_commands
 from epf.core.models import CanonicalPart, ConstraintVerdict, ExitCode, OpennessClass
 from epf.openness import evaluate_part_openness
 from epf.openness.gate import check_openness, evaluate_for_search
+from epf.openness.indexers import parse_whence_text
 from epf.openness.models import (
     SOC_FAMILY_ALIASES,
     BusOrMatchType,
@@ -1164,3 +1165,401 @@ def test_fu012_cli_openness_check_description_option(tmp_path: Path) -> None:
         ],
     )
     assert res_pmic.exit_code == int(ExitCode.OK)
+
+
+# =============================================================================
+# Verify-BL-C R1 Closure Tests: P1-4 & P1-5
+# =============================================================================
+
+
+def test_verify_blc_p1_4_soc_peripheral_only_rejected_and_all_10_families_verified(
+    tmp_path: Path,
+) -> None:
+    """P1-4: Peripheral sub-blocks never grant whole-SoC PASS; all 10 curated families work."""
+    # 1. Peripheral-only store (ONLY -gcc, -usb, -pcie sub-blocks, no whole-SoC binding).
+    periph_db = tmp_path / "soc_periph_only.sqlite"
+    with OpennessStore(periph_db) as store:
+        store.replace_repo_drivers(
+            UpstreamRepoName.LINUX,
+            FULL_SHA,
+            [
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="drivers/clk/qcom/gcc-sc7280.c",
+                    line_start=42,
+                    line_end=42,
+                    compatible_string="qcom,sc7280-gcc",
+                    subsystem="drivers/clk/qcom",
+                    driver_symbol="gcc_sc7280_match_table",
+                    bus_or_match_type=BusOrMatchType.OF_DEVICE_ID,
+                ),
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="drivers/usb/dwc3/dwc3-qcom.c",
+                    line_start=100,
+                    line_end=100,
+                    compatible_string="qcom,sc7280-usb",
+                    subsystem="drivers/usb/dwc3",
+                    driver_symbol="dwc3_qcom_of_match",
+                    bus_or_match_type=BusOrMatchType.OF_DEVICE_ID,
+                ),
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="drivers/pci/controller/dwc/pcie-qcom.c",
+                    line_start=200,
+                    line_end=200,
+                    compatible_string="qcom,sc7280-pcie",
+                    subsystem="drivers/pci/controller/dwc",
+                    driver_symbol="qcom_pcie_match",
+                    bus_or_match_type=BusOrMatchType.OF_DEVICE_ID,
+                ),
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="drivers/net/wireless/ath/ath10k/snoc.c",
+                    line_start=1723,
+                    line_end=1723,
+                    compatible_string="qcom,wcn3990-wifi",
+                    subsystem="drivers/net/wireless/ath/ath10k",
+                    driver_symbol="ath10k_snoc_dt_match",
+                    bus_or_match_type=BusOrMatchType.OF_DEVICE_ID,
+                ),
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="drivers/gpu/drm/panel/panel-samsung-s6e3fa7.c",
+                    line_start=200,
+                    line_end=200,
+                    compatible_string="samsung,s6e3fa7-ams559nk06",
+                    subsystem="drivers/gpu/drm/panel",
+                    driver_symbol="s6e3fa7_of_match",
+                    bus_or_match_type=BusOrMatchType.DRM_PANEL,
+                ),
+            ],
+        )
+
+        # Whole-chip SoC queries (direct and aliased) MUST stay UNKNOWN_OPENNESS.
+        for whole_soc_q in ("sc7280", "qcom,sc7280", "qcm6490", "qcs6490", "qcom,qcs6490"):
+            res = check_openness(whole_soc_q, store=store, policy="open-phone-strict")
+            assert res.verdict == ConstraintVerdict.UNKNOWN_OPENNESS, whole_soc_q
+            assert res.driver_hits == []
+
+        # Direct explicit peripheral queries and non-SoC parts still PASS.
+        for direct_q in ("qcom,sc7280-gcc", "wcn3990", "s6e3fa7"):
+            res = check_openness(direct_q, store=store, policy="open-phone-strict")
+            assert res.verdict == ConstraintVerdict.PASS, direct_q
+
+    # 2. All 10 curated SoC families work bidirectionally (forward & reverse) on exact bindings
+    #    while rejecting wrong vendors and peripheral sub-blocks.
+    all_10_families: list[tuple[str, str, str, str]] = [
+        ("qcom", "sc7280", "qcm6490", "sony"),
+        ("qcom", "sc7280", "qcs6490", "sony"),
+        ("qcom", "sm8250", "qrb5165", "sony"),
+        ("qcom", "sm6115", "qrb4210", "sony"),
+        ("qcom", "qcm2290", "qrb2210", "sony"),
+        ("rockchip", "rk3588", "rk3588s", "qcom"),
+        ("fsl", "imx8mp", "imx8mplus", "qcom"),
+        ("fsl", "imx8mm", "imx8mmini", "qcom"),
+        ("fsl", "imx8mn", "imx8mnano", "qcom"),
+        ("fsl", "imx8mq", "imx8mquad", "qcom"),
+        ("brcm", "bcm2712", "rpi5", "sony"),
+    ]
+
+    for idx, (vendor, canonical, alias, wrong_vendor) in enumerate(all_10_families):
+        # Forward: canonical indexed -> alias resolves; peripheral-only does not.
+        fwd_db = tmp_path / f"fam_fwd_{idx}.sqlite"
+        with OpennessStore(fwd_db) as store:
+            store.replace_repo_drivers(
+                UpstreamRepoName.LINUX,
+                FULL_SHA,
+                [
+                    UpstreamDriverEntry(
+                        repo=UpstreamRepoName.LINUX,
+                        commit_sha=FULL_SHA,
+                        file_path=f"Documentation/devicetree/bindings/arm/{vendor}.yaml",
+                        line_start=10,
+                        line_end=10,
+                        compatible_string=f"{vendor},{canonical}",
+                        subsystem="arm",
+                        bus_or_match_type=BusOrMatchType.DT_BINDING,
+                    ),
+                ],
+            )
+            assert (
+                check_openness(alias, store=store, policy="open-phone-strict").verdict
+                == ConstraintVerdict.PASS
+            )
+            assert (
+                check_openness(f"{vendor},{alias}", store=store, policy="open-phone-strict").verdict
+                == ConstraintVerdict.PASS
+            )
+            assert (
+                check_openness(
+                    f"{wrong_vendor},{alias}", store=store, policy="open-phone-strict"
+                ).verdict
+                == ConstraintVerdict.UNKNOWN_OPENNESS
+            )
+
+        # Reverse: alias indexed -> canonical resolves; wrong vendor rejected.
+        rev_db = tmp_path / f"fam_rev_{idx}.sqlite"
+        with OpennessStore(rev_db) as store:
+            store.replace_repo_drivers(
+                UpstreamRepoName.LINUX,
+                FULL_SHA,
+                [
+                    UpstreamDriverEntry(
+                        repo=UpstreamRepoName.LINUX,
+                        commit_sha=FULL_SHA,
+                        file_path=f"Documentation/devicetree/bindings/arm/{vendor}.yaml",
+                        line_start=10,
+                        line_end=10,
+                        compatible_string=f"{vendor},{alias}",
+                        subsystem="arm",
+                        bus_or_match_type=BusOrMatchType.DT_BINDING,
+                    ),
+                ],
+            )
+            assert (
+                check_openness(canonical, store=store, policy="open-phone-strict").verdict
+                == ConstraintVerdict.PASS
+            )
+            assert (
+                check_openness(
+                    f"{vendor},{canonical}", store=store, policy="open-phone-strict"
+                ).verdict
+                == ConstraintVerdict.PASS
+            )
+            assert (
+                check_openness(
+                    f"{wrong_vendor},{canonical}", store=store, policy="open-phone-strict"
+                ).verdict
+                == ConstraintVerdict.UNKNOWN_OPENNESS
+            )
+
+
+def test_verify_blc_p1_5_whence_vendor_isolation_and_orphan_comment_rejection(
+    tmp_path: Path,
+) -> None:
+    """P1-5: Repro A (wrong-vendor multi-file), Repro B (orphan/superseded comment), & legacy DB."""
+    db_path = tmp_path / "whence_p15.sqlite"
+    whence_text = """\
+--------------------------------------------------------------------------
+Driver: mixed_vendor_drv
+File: sony/other.bin
+File: qcom/sc7280/adsp.mbn
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: superseded_file_drv
+# qcom/qcm2290
+File: qcom/sm8250/adsp.mbn
+File: qcom/unscoped_shared.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: superseded_link_drv
+# qcom/sm6115
+Link: qcom/sm8250/ipa_fws.mbn -> ../common/ipa_fws.mbn
+File: qcom/unscoped_after_link.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: blank_line_sep_drv
+# rockchip/rk3588
+
+File: rockchip/unscoped_rk.bin
+Licence: Redistributable.
+--------------------------------------------------------------------------
+Driver: genuine_comment_drv
+# qcom/qcm6490
+File: qcom/shared_qcm6490.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: imx_sdma
+File: imx/sdma/sdma-imx8mp.bin
+Licence: Redistributable.
+--------------------------------------------------------------------------
+Driver: rpi_fw
+File: raspberrypi/bcm2712/vl805.bin
+Licence: Redistributable.
+--------------------------------------------------------------------------
+Driver: ath10k
+# ath10k/WCN3990
+File: ath10k/WCN3990/hw1.0/firmware-5.bin
+Licence: Redistributable.
+"""
+    parsed = parse_whence_text(whence_text, FW_SHA)
+
+    # Also add a pre-existing/manually crafted entry with an orphan soc_scope to verify gate safety
+    # even against stale/legacy rows where soc_scopes has an unassigned scope.
+    stale_orphan_entry = WhenceEntry(
+        driver_name="stale_orphan_drv",
+        firmware_files=["qcom/sm8250/cdsp.mbn", "qcom/unscoped_legacy.bin"],
+        license_summary="Redistributable.",
+        redistributable_class=WhenceRedistributableClass.OPEN_DRIVER_REDISTRIBUTABLE_BLOB,
+        soc_scopes=["qcom/qrb4210", "qcom/sm8250"],
+        file_soc_scopes={"qcom/sm8250/cdsp.mbn": ["qcom/sm8250"]},
+        commit_sha=FW_SHA,
+        line_start=90,
+        line_end=99,
+    )
+
+    with OpennessStore(db_path) as store:
+        store.replace_whence_entries(FW_SHA, [*parsed, stale_orphan_entry])
+
+        # Repro A: wrong-vendor multi-file stanza must NOT match sony,sc7280 / sony,qcm6490.
+        for wrong_q in ("sony,sc7280", "sony,qcm6490", "sony sc7280"):
+            res = check_openness(wrong_q, store=store, policy="open-phone-pragmatic")
+            assert res.verdict == ConstraintVerdict.UNKNOWN_OPENNESS, wrong_q
+            assert res.whence_hits == []
+
+        # Right-vendor DT query matches ONLY qcom/sc7280/adsp.mbn (and comment-scoped qcm6490).
+        right_q = check_openness("qcom,sc7280", store=store, policy="open-phone-pragmatic")
+        matched_files = [fw for h in right_q.whence_hits for fw in h.firmware_files]
+        assert "qcom/sc7280/adsp.mbn" in matched_files
+        assert "qcom/shared_qcm6490.bin" in matched_files
+        assert "sony/other.bin" not in matched_files
+
+        # Repro B: superseded/orphan/blank-line comments NEVER match or claim unscoped files.
+        for orphan_q in (
+            "qcm2290",
+            "qcom,qcm2290",
+            "sm6115",
+            "qcom,sm6115",
+            "qrb4210",
+            "qcom,qrb4210",
+            "rk3588",
+            "rockchip,rk3588",
+        ):
+            res = check_openness(orphan_q, store=store, policy="open-phone-pragmatic")
+            assert res.verdict == ConstraintVerdict.UNKNOWN_OPENNESS, orphan_q
+            assert res.whence_hits == []
+
+        # Genuine comment-scoped firmware matches cleanly.
+        gen = check_openness("qcom,qcm6490", store=store, policy="open-phone-pragmatic")
+        assert any(
+            h.driver_name == "genuine_comment_drv"
+            and h.firmware_files == ["qcom/shared_qcm6490.bin"]
+            for h in gen.whence_hits
+        )
+
+        # DT vendor -> WHENCE vendor prefix mapping works for fsl->imx, brcm->raspberrypi,
+        # qcom->ath10k while rejecting wrong vendors.
+        fsl_res = check_openness("fsl,imx8mp", store=store, policy="open-phone-pragmatic")
+        assert any(h.firmware_files == ["imx/sdma/sdma-imx8mp.bin"] for h in fsl_res.whence_hits)
+        assert (
+            check_openness("sony,imx8mp", store=store, policy="open-phone-pragmatic").whence_hits
+            == []
+        )
+
+        brcm_res = check_openness("brcm,bcm2712", store=store, policy="open-phone-pragmatic")
+        assert any(
+            h.firmware_files == ["raspberrypi/bcm2712/vl805.bin"] for h in brcm_res.whence_hits
+        )
+        assert (
+            check_openness("sony,bcm2712", store=store, policy="open-phone-pragmatic").whence_hits
+            == []
+        )
+
+        wifi_res = check_openness("qcom,wcn3990", store=store, policy="open-phone-pragmatic")
+        assert any(
+            h.firmware_files == ["ath10k/WCN3990/hw1.0/firmware-5.bin"]
+            for h in wifi_res.whence_hits
+        )
+        assert (
+            check_openness("sony,wcn3990", store=store, policy="open-phone-pragmatic").whence_hits
+            == []
+        )
+
+    # Legacy DB (no file_soc_scopes_json column) enforces vendor check AND rejects orphan scopes.
+    legacy_db = tmp_path / "legacy_p15.sqlite"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.executescript(
+        f"""
+        CREATE TABLE sync_metadata (
+            repo TEXT PRIMARY KEY,
+            commit_sha TEXT NOT NULL,
+            synced_at TEXT NOT NULL,
+            entry_count INTEGER NOT NULL
+        );
+        CREATE TABLE driver_entries (
+            id INTEGER PRIMARY KEY,
+            repo TEXT NOT NULL,
+            commit_sha TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            line_start INTEGER NOT NULL,
+            line_end INTEGER NOT NULL,
+            compatible_string TEXT NOT NULL,
+            subsystem TEXT NOT NULL,
+            driver_symbol TEXT,
+            bus_or_match_type TEXT NOT NULL,
+            kconfig_symbol TEXT
+        );
+        CREATE VIRTUAL TABLE driver_entries_fts USING fts5(
+            compatible_string, driver_symbol, kconfig_symbol, subsystem, file_path,
+            content='driver_entries', content_rowid='id', tokenize='unicode61'
+        );
+        CREATE TABLE whence_firmware (
+            id INTEGER PRIMARY KEY,
+            driver_name TEXT NOT NULL,
+            firmware_files_json TEXT NOT NULL DEFAULT '[]',
+            license_summary TEXT,
+            redistributable_class TEXT NOT NULL,
+            soc_scopes_json TEXT NOT NULL DEFAULT '[]',
+            no_source_visible INTEGER NOT NULL DEFAULT 0,
+            spdx_ids_json TEXT NOT NULL DEFAULT '[]',
+            commit_sha TEXT NOT NULL,
+            line_start INTEGER NOT NULL,
+            line_end INTEGER NOT NULL
+        );
+        CREATE VIRTUAL TABLE whence_firmware_fts USING fts5(
+            driver_name, soc_scopes_json, firmware_files_json, license_summary,
+            content='whence_firmware', content_rowid='id', tokenize='unicode61'
+        );
+        CREATE TABLE openness_overrides (
+            identifier TEXT PRIMARY KEY,
+            identifier_raw TEXT NOT NULL,
+            openness_class TEXT NOT NULL,
+            evidence_url_or_ref TEXT NOT NULL,
+            commit_sha TEXT,
+            file_path TEXT,
+            line_range TEXT,
+            compatible_string TEXT,
+            note TEXT,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO whence_firmware (
+            id, driver_name, firmware_files_json, license_summary,
+            redistributable_class, soc_scopes_json, no_source_visible,
+            spdx_ids_json, commit_sha, line_start, line_end
+        ) VALUES (
+            1, 'legacy_qcom',
+            '["sony/other.bin", "qcom/sc7280/adsp.mbn", "qcom/unscoped.bin"]',
+            'Redistributable',
+            'open_driver_redistributable_blob',
+            '["qcom/sc7280", "qcom/sm6115"]',
+            0, '[]', '{FW_SHA}', 1, 10
+        );
+        INSERT INTO whence_firmware_fts (
+            rowid, driver_name, soc_scopes_json, firmware_files_json, license_summary
+        ) VALUES (
+            1, 'legacy_qcom', '["qcom/sc7280", "qcom/sm6115"]',
+            '["sony/other.bin", "qcom/sc7280/adsp.mbn", "qcom/unscoped.bin"]', 'Redistributable'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    with OpennessStore(legacy_db, read_only=True) as ro_legacy:
+        ok_leg = check_openness("qcom,sc7280", store=ro_legacy, policy="open-phone-pragmatic")
+        assert len(ok_leg.whence_hits) == 1
+        assert ok_leg.whence_hits[0].firmware_files == ["qcom/sc7280/adsp.mbn"]
+
+        bad_vendor_leg = check_openness(
+            "sony,sc7280", store=ro_legacy, policy="open-phone-pragmatic"
+        )
+        assert bad_vendor_leg.whence_hits == []
+
+        orphan_leg = check_openness("qcom,sm6115", store=ro_legacy, policy="open-phone-pragmatic")
+        assert orphan_leg.whence_hits == []

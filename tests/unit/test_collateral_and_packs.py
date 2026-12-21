@@ -45,7 +45,14 @@ from epf.silicon_truth.collateral import (
     list_collateral,
     load_unacknowledged_errata,
 )
-from epf.silicon_truth.curves import CURVE_TYPE_DEFAULTS, CurveType, get_curve
+from epf.silicon_truth.curves import (
+    CURVE_TYPE_DEFAULTS,
+    BehavioralCurve,
+    CurvePoint,
+    CurveType,
+    get_curve,
+    upsert_curve,
+)
 from epf.silicon_truth.pinmap_models import (
     PinDirection,
     PinMap,
@@ -2833,3 +2840,280 @@ def test_fu024_pack_import_dry_run_no_empty_db_and_blob_error_envelope(
         get_env = orjson.loads(res_get_blob.stdout)
         assert get_env["ok"] is False
         assert "simulated corrupt blob digest" in get_env["data"]["error"]
+
+
+# =============================================================================
+# Verify-BL-C R1 Closure Tests: P1-1 & P2
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "table_kind",
+    ["spec_claims", "pinmaps", "design_collateral", "behavioral_curves"],
+)
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("global_exists", [False, True])
+def test_verify_blc_p1_1_project_overlay_id_collision_preflight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    table_kind: str,
+    dry_run: bool,
+    global_exists: bool,
+) -> None:
+    """P1-1: Reject global pack import when any ID collides with a project-DB row (all 4 tables)."""
+    base_key = "stmicroelectronics:STM32U575RIT6"
+    epf_home = tmp_path / "epf_home"
+    proj_root = tmp_path / "proj"
+    proj_db_path = proj_root / ".epf" / "local.sqlite"
+    global_db_path = epf_home / "kb.sqlite"
+
+    # Seed project DB with a project-scoped row for the target table.
+    pdb = _new_db(proj_db_path)
+    pack_payload: dict[str, Any] = {"schema_version": SPEC_PACK_SCHEMA_VERSION}
+
+    if table_kind == "spec_claims":
+        proj_claim = _make_claim(base_key, "idd_run_a", 0.015, "A", scope=Scope.PROJECT)
+        proj_claim = proj_claim.model_copy(update={"claim_id": "cl-collide-p1"})
+        pdb.insert_claim(proj_claim)
+        glob_claim = _make_claim(base_key, "idd_run_a", 0.012, "A", scope=Scope.GLOBAL)
+        glob_claim = glob_claim.model_copy(update={"claim_id": "cl-collide-p1"})
+        pack_payload["claims"] = [glob_claim.model_dump(mode="json")]
+    elif table_kind == "pinmaps":
+        proj_pm = _make_pinmap(base_key, scope=Scope.PROJECT).model_copy(
+            update={"pinmap_id": "pm-collide-p1"}
+        )
+        upsert_pinmap(pdb, proj_pm)
+        glob_pm = _make_pinmap(base_key, scope=Scope.GLOBAL).model_copy(
+            update={"pinmap_id": "pm-collide-p1"}
+        )
+        pack_payload["pinmaps"] = [glob_pm.model_dump(mode="json")]
+    elif table_kind == "design_collateral":
+        proj_col = DesignCollateral(
+            collateral_id="col-collide-p1",
+            scope=Scope.PROJECT,
+            base_electrical_key=base_key,
+            collateral_type=CollateralType.ERRATA,
+            title="Project-only erratum",
+        )
+        add_collateral(pdb, proj_col)
+        glob_col = DesignCollateral(
+            collateral_id="col-collide-p1",
+            scope=Scope.GLOBAL,
+            base_electrical_key=base_key,
+            collateral_type=CollateralType.ERRATA,
+            title="Global erratum",
+        )
+        pack_payload["design_collateral"] = [glob_col.model_dump(mode="json")]
+    elif table_kind == "behavioral_curves":
+        xk, xu, _xd, yk, yu, _yd, _mode = CURVE_TYPE_DEFAULTS[CurveType.EFFICIENCY_VS_IOUT]
+        proj_curve = BehavioralCurve(
+            curve_id="curve-collide-p1",
+            scope=Scope.PROJECT,
+            base_electrical_key=base_key,
+            package_code="LQFP-64",
+            curve_type=CurveType.EFFICIENCY_VS_IOUT,
+            x_key=xk,
+            x_unit=xu,
+            y_key=yk,
+            y_unit=yu,
+            points=[CurvePoint(x=0.1, y=85.0), CurvePoint(x=0.5, y=92.0)],
+            source_tier=SourceTier.DATASHEET_VERIFIED,
+        )
+        upsert_curve(pdb, proj_curve)
+        pack_payload["behavioral_curves"] = [
+            {
+                "curve_id": proj_curve.curve_id,
+                "scope": "global",
+                "base_electrical_key": base_key,
+                "package_code": "LQFP-64",
+                "curve_type": CurveType.EFFICIENCY_VS_IOUT.value,
+                "x_key": xk,
+                "x_unit": xu,
+                "y_key": yk,
+                "y_unit": yu,
+                "conditions_json": {},
+                "points_json": [[0.1, 85.0], [0.5, 92.0]],
+                "source_tier": "datasheet_verified",
+                "source_vendor": None,
+                "source_blob_sha256": None,
+                "metadata_json": {},
+                "created_at": "2026-12-20T00:00:00+00:00",
+                "updated_at": "2026-12-20T00:00:00+00:00",
+            }
+        ]
+    pdb.close()
+
+    pack_path = _write_json_pack(tmp_path / f"collide_{table_kind}.json", pack_payload)
+
+    if global_exists:
+        gdb_init = _new_db(global_db_path)
+        gdb_init.close()
+
+    # 1. Direct Python API check: import_spec_pack rejects collision with NdaPackExportError.
+    with Database(proj_db_path, read_only=True) as pdb_ro:
+        if dry_run and not global_exists:
+            with pytest.raises(NdaPackExportError, match=table_kind):
+                import_spec_pack(pack_path, None, dry_run=True, project_db=pdb_ro)
+            assert not global_db_path.exists()
+        elif dry_run:
+            with (
+                Database(global_db_path, read_only=True) as gdb_ro,
+                pytest.raises(NdaPackExportError, match=table_kind),
+            ):
+                import_spec_pack(pack_path, gdb_ro, dry_run=True, project_db=pdb_ro)
+        else:
+            gdb_rw = _new_db(tmp_path / "direct_rw.sqlite")
+            try:
+                with pytest.raises(NdaPackExportError, match=table_kind):
+                    import_spec_pack(pack_path, gdb_rw, dry_run=False, project_db=pdb_ro)
+                assert (
+                    gdb_rw.connection.execute(f"SELECT COUNT(*) FROM {table_kind}").fetchone()[0]
+                    == 0
+                )
+            finally:
+                gdb_rw.close()
+
+    # 2. CLI check: `epf pack import [--dry-run] --project-root` rejects with ExitCode.GATE_FAIL
+    #    and creates NO global DB on disk when dry_run=True & global DB was missing.
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no_config.toml"))
+    cli_app = typer.Typer()
+    register_collateral_commands(cli_app)
+    runner = CliRunner()
+
+    args = ["pack", "import", str(pack_path), "--project-root", str(proj_root), "--json"]
+    if dry_run:
+        args.append("--dry-run")
+    res = runner.invoke(cli_app, args)
+    assert res.exit_code == int(ExitCode.GATE_FAIL), res.stdout
+    env = orjson.loads(res.stdout)
+    assert env["ok"] is False
+    assert table_kind in env["data"]["error"]
+    if dry_run and not global_exists:
+        assert not global_db_path.exists()
+        assert not epf_home.exists()
+
+
+def test_verify_blc_p1_1_legitimate_global_reimport_preserved(tmp_path: Path) -> None:
+    """P1-1 guardrail: Re-importing global IDs succeeds when project DB has no collision."""
+    base_key = "stmicroelectronics:STM32U575RIT6"
+    gdb = _new_db(tmp_path / "global.sqlite")
+    pdb = _new_db(tmp_path / "project.sqlite")
+
+    claim = _make_claim(base_key, "idd_run_a", 0.012, "A", scope=Scope.GLOBAL).model_copy(
+        update={"claim_id": "cl-global-reimport"}
+    )
+    pm = _make_pinmap(base_key, scope=Scope.GLOBAL).model_copy(
+        update={"pinmap_id": "pm-global-reimport"}
+    )
+    col = DesignCollateral(
+        collateral_id="col-global-reimport",
+        scope=Scope.GLOBAL,
+        base_electrical_key=base_key,
+        collateral_type=CollateralType.ERRATA,
+        title="Global erratum",
+    )
+    pack_path = _write_json_pack(
+        tmp_path / "reimport_ok.json",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "claims": [claim.model_dump(mode="json")],
+            "pinmaps": [pm.model_dump(mode="json")],
+            "design_collateral": [col.model_dump(mode="json")],
+        },
+    )
+
+    first = import_spec_pack(pack_path, gdb, dry_run=False, project_db=pdb)
+    assert first.imported["claims"] == 1
+    assert first.imported["pinmaps"] == 1
+    assert first.imported["design_collateral"] == 1
+
+    # Re-import of identical global IDs succeeds cleanly (idempotent).
+    second_dry = import_spec_pack(pack_path, gdb, dry_run=True, project_db=pdb)
+    assert second_dry.dry_run is True
+    second_real = import_spec_pack(pack_path, gdb, dry_run=False, project_db=pdb)
+    assert second_real.skipped["claims"] == 1
+    assert second_real.imported["pinmaps"] == 1
+    assert second_real.imported["design_collateral"] == 1
+
+    gdb.close()
+    pdb.close()
+
+
+@pytest.mark.parametrize("ws_char", ["\u00a0", "\u2003"])
+@pytest.mark.parametrize("position", ["leading", "trailing"])
+def test_verify_blc_p2_unicode_whitespace_checksum_rejected(
+    tmp_path: Path,
+    ws_char: str,
+    position: str,
+) -> None:
+    """P2: Unicode whitespace in manifest payload_sha256 or files['pack.json'] fails pre-strip."""
+    payload = {"schema_version": SPEC_PACK_SCHEMA_VERSION}
+    payload_bytes = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
+    good_sha = hashlib.sha256(payload_bytes).hexdigest()
+    tainted_sha = f"{ws_char}{good_sha}" if position == "leading" else f"{good_sha}{ws_char}"
+
+    # 1. JSON pack with Unicode whitespace in manifest.payload_sha256.
+    bad_json_payload = tmp_path / "ws_payload.json"
+    bad_json_payload.write_bytes(
+        orjson.dumps(
+            {
+                "manifest": {
+                    "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                    "payload_sha256": tainted_sha,
+                },
+                "payload": payload,
+            }
+        )
+    )
+    with pytest.raises(PackIntegrityError, match="non-ASCII"):
+        verify_spec_pack(bad_json_payload)
+
+    # 2. JSON pack with Unicode whitespace in manifest.files["pack.json"].
+    bad_json_files = tmp_path / "ws_files.json"
+    bad_json_files.write_bytes(
+        orjson.dumps(
+            {
+                "manifest": {
+                    "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                    "payload_sha256": good_sha,
+                    "files": {"pack.json": tainted_sha},
+                },
+                "payload": payload,
+            }
+        )
+    )
+    with pytest.raises(PackIntegrityError, match="non-ASCII"):
+        verify_spec_pack(bad_json_files)
+
+    # 3. tar.gz pack with Unicode whitespace in manifest.files["pack.json"] and payload_sha256.
+    for label, manifest_obj in (
+        (
+            "files",
+            {
+                "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                "files": {"pack.json": tainted_sha},
+                "payload_sha256": good_sha,
+            },
+        ),
+        (
+            "payload_sha",
+            {
+                "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                "files": {"pack.json": good_sha},
+                "payload_sha256": tainted_sha,
+            },
+        ),
+    ):
+        bad_tar = tmp_path / f"ws_{label}.tar.gz"
+        manifest_bytes = orjson.dumps(manifest_obj)
+        with (
+            gzip.GzipFile(filename="", mode="wb", fileobj=bad_tar.open("wb"), mtime=0) as gz,
+            tarfile.open(fileobj=gz, mode="w") as tf,
+        ):
+            for name, data in (("manifest.json", manifest_bytes), ("pack.json", payload_bytes)):
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        with pytest.raises(PackIntegrityError, match="non-ASCII"):
+            verify_spec_pack(bad_tar)

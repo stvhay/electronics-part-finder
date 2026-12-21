@@ -9,6 +9,7 @@ from typing import Literal
 
 from epf.core.models import CanonicalPart, ConstraintVerdict, OpennessClass
 from epf.openness.models import (
+    SOC_FAMILY_ALIASES,
     BusOrMatchType,
     OpennessCheckResult,
     OpennessPolicy,
@@ -36,6 +37,29 @@ _DISPLAY_DESC_RE = re.compile(
 _VERSION_SEGMENT_RE = re.compile(r"^(?:hw|rev)\d+(?:\.\d+)?$", re.IGNORECASE)
 
 _IDENT_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+_DT_TO_WHENCE_VENDOR_PREFIXES: dict[str, frozenset[str]] = {
+    "qcom": frozenset({"qcom", "qualcomm", "qca", "ath10k", "ath11k", "ath12k"}),
+    "qualcomm": frozenset({"qcom", "qualcomm", "qca", "ath10k", "ath11k", "ath12k"}),
+    "fsl": frozenset({"fsl", "imx", "nxp", "freescale"}),
+    "nxp": frozenset({"fsl", "imx", "nxp", "freescale"}),
+    "brcm": frozenset({"brcm", "broadcom", "raspberrypi"}),
+    "broadcom": frozenset({"brcm", "broadcom", "raspberrypi"}),
+    "raspberrypi": frozenset({"brcm", "broadcom", "raspberrypi"}),
+    "rockchip": frozenset({"rockchip"}),
+    "ti": frozenset({"ti", "ti-connectivity"}),
+    "mediatek": frozenset({"mediatek"}),
+    "intel": frozenset({"intel", "i915", "iwlwifi"}),
+    "amd": frozenset({"amd", "amdgpu"}),
+    "nvidia": frozenset({"nvidia"}),
+    "sony": frozenset({"sony"}),
+}
+
+
+def _compatible_whence_vendors(dt_vendor: str) -> frozenset[str]:
+    v = dt_vendor.strip().lower()
+    return _DT_TO_WHENCE_VENDOR_PREFIXES.get(v, frozenset({v})) | {v}
+
 
 _GENERIC_NON_PART_TOKENS: frozenset[str] = frozenset(
     {
@@ -200,6 +224,28 @@ def _matches_driver_identity(ident: str, entry: UpstreamDriverEntry) -> bool:
     return False
 
 
+def _is_curated_soc_candidate(ident: str) -> bool:
+    q = ident.strip().lower()
+    if not q:
+        return False
+    model = q.split(",", 1)[1].strip() if "," in q else q
+    return model in SOC_FAMILY_ALIASES
+
+
+def _matches_soc_alias_driver_identity(ident: str, entry: UpstreamDriverEntry) -> bool:
+    """Require exact whole-SoC model match (and vendor match when qualified)."""
+    q = ident.strip().lower()
+    if not q:
+        return False
+    vendor_part, model_part = _split_compatible(entry)
+    if "," in q:
+        cand_vendor, cand_model = (part.strip() for part in q.split(",", 1))
+        if not cand_vendor or not cand_model:
+            return False
+        return vendor_part == cand_vendor and model_part == cand_model
+    return model_part == q
+
+
 def _effective_file_soc_scopes(entry: WhenceEntry) -> tuple[dict[str, list[str]], set[str]]:
     """Return per-file SoC scopes (using stored map or path-derived fallback) and assigned set."""
     eff: dict[str, list[str]] = {}
@@ -226,8 +272,12 @@ def _match_whence_for_identifier(ident: str, entry: WhenceEntry) -> WhenceEntry 
     if not q_tokens or not _has_non_generic_tokens(q_tokens):
         return None
 
+    q_vendor: str | None = None
     if "," in q:
-        _, q_model = (part.strip() for part in q.split(",", 1))
+        raw_vendor, q_model = (part.strip() for part in q.split(",", 1))
+        if not raw_vendor or not q_model:
+            return None
+        q_vendor = raw_vendor
         match_q = q_model
         match_tokens = _ident_tokens(q_model)
         if not match_tokens or not _has_non_generic_tokens(match_tokens):
@@ -236,17 +286,20 @@ def _match_whence_for_identifier(ident: str, entry: WhenceEntry) -> WhenceEntry 
         match_q = q
         match_tokens = q_tokens
 
+    allowed_vendors = _compatible_whence_vendors(q_vendor) if q_vendor is not None else None
     match_token_set = set(match_tokens)
     drv_low = entry.driver_name.strip().lower()
-    if q == drv_low or match_q == drv_low:
+    if q == drv_low:
         return entry
 
     def _scope_matches(scope: str) -> bool:
         scope_norm = scope.strip().strip("/").lower()
         if "/" not in scope_norm:
             return False
-        chip_part = scope_norm.split("/", 1)[1]
-        if not chip_part:
+        scope_vendor, chip_part = scope_norm.split("/", 1)
+        if not scope_vendor or not chip_part:
+            return False
+        if allowed_vendors is not None and scope_vendor not in allowed_vendors:
             return False
         chip_tokens = set(_ident_tokens(chip_part))
         non_generic_chip = chip_tokens - _GENERIC_NON_PART_TOKENS
@@ -267,9 +320,15 @@ def _match_whence_for_identifier(ident: str, entry: WhenceEntry) -> WhenceEntry 
         parts = [p for p in norm_path.split("/") if p]
         if len(parts) < 2:
             return False
+        path_vendor = parts[0]
+        if allowed_vendors is not None and path_vendor not in allowed_vendors:
+            return False
         path_tokens = set(_ident_tokens(norm_path))
         for sc in file_scopes:
-            path_tokens.update(_ident_tokens(sc))
+            sc_norm = sc.strip().strip("/").lower()
+            sc_vendor = sc_norm.split("/", 1)[0] if "/" in sc_norm else ""
+            if allowed_vendors is None or sc_vendor in allowed_vendors:
+                path_tokens.update(_ident_tokens(sc_norm))
         for seg in parts[1:]:
             if _VERSION_SEGMENT_RE.match(seg):
                 continue
@@ -289,24 +348,16 @@ def _match_whence_for_identifier(ident: str, entry: WhenceEntry) -> WhenceEntry 
                     return True
         return False
 
-    eff_file_scopes, assigned_scopes = _effective_file_soc_scopes(entry)
+    eff_file_scopes, _assigned_scopes = _effective_file_soc_scopes(entry)
     matched_files = [
         fw_path
         for fw_path in entry.firmware_files
         if _file_matches(fw_path, eff_file_scopes.get(fw_path, ()))
     ]
-    matched_orphan_scopes = [
-        sc
-        for sc in entry.soc_scopes
-        if sc.strip().strip("/").lower() not in assigned_scopes and _scope_matches(sc)
-    ]
 
     if matched_files:
         narrowed_scopes = list(
-            dict.fromkeys(
-                [sc for fw in matched_files for sc in eff_file_scopes.get(fw, ())]
-                + matched_orphan_scopes
-            )
+            dict.fromkeys(sc for fw in matched_files for sc in eff_file_scopes.get(fw, ()))
         )
         narrowed_file_map = {
             fw: list(eff_file_scopes[fw]) for fw in matched_files if eff_file_scopes.get(fw)
@@ -316,16 +367,6 @@ def _match_whence_for_identifier(ident: str, entry: WhenceEntry) -> WhenceEntry 
                 "firmware_files": matched_files,
                 "soc_scopes": narrowed_scopes,
                 "file_soc_scopes": narrowed_file_map,
-            }
-        )
-
-    if matched_orphan_scopes:
-        unscoped_files = [fw for fw in entry.firmware_files if not eff_file_scopes.get(fw)]
-        return entry.model_copy(
-            update={
-                "firmware_files": unscoped_files,
-                "soc_scopes": matched_orphan_scopes,
-                "file_soc_scopes": {},
             }
         )
 
@@ -384,7 +425,12 @@ def _resolve_media_role(
     return None
 
 
-def _lookup_drivers_single(store: OpennessStore, identifier: str) -> list[UpstreamDriverEntry]:
+def _lookup_drivers_single(
+    store: OpennessStore,
+    identifier: str,
+    *,
+    strict_soc_identity: bool = False,
+) -> list[UpstreamDriverEntry]:
     if not _has_non_generic_tokens(_ident_tokens(identifier)):
         return []
     hits = store.search_drivers(identifier)
@@ -397,7 +443,10 @@ def _lookup_drivers_single(store: OpennessStore, identifier: str) -> list[Upstre
                 if key not in seen:
                     hits.append(lc_hit)
                     seen.add(key)
-    return [h for h in hits if _matches_driver_identity(identifier, h)]
+    predicate = (
+        _matches_soc_alias_driver_identity if strict_soc_identity else _matches_driver_identity
+    )
+    return [h for h in hits if predicate(identifier, h)]
 
 
 def _lookup_drivers(store: OpennessStore, identifier: str) -> list[UpstreamDriverEntry]:
@@ -406,8 +455,9 @@ def _lookup_drivers(store: OpennessStore, identifier: str) -> list[UpstreamDrive
         return []
     merged: list[UpstreamDriverEntry] = []
     seen: set[tuple[UpstreamRepoName, str, int, str]] = set()
-    for cand in candidates:
-        for hit in _lookup_drivers_single(store, cand):
+    for idx, cand in enumerate(candidates):
+        strict_soc = idx > 0 or _is_curated_soc_candidate(cand)
+        for hit in _lookup_drivers_single(store, cand, strict_soc_identity=strict_soc):
             key = (hit.repo, hit.file_path, hit.line_start, hit.compatible_string)
             if key not in seen:
                 seen.add(key)
@@ -441,7 +491,19 @@ def _lookup_whence(store: OpennessStore, identifier: str) -> list[WhenceEntry]:
     for cand in candidates:
         if not _has_non_generic_tokens(_ident_tokens(cand)):
             continue
-        for raw in store.search_whence(cand):
+        raw_hits = store.search_whence(cand)
+        if "," in cand:
+            suffix = cand.split(",", 1)[1].strip()
+            if suffix and _has_non_generic_tokens(_ident_tokens(suffix)):
+                seen_raw = {
+                    (r.driver_name, r.commit_sha, r.line_start, r.line_end) for r in raw_hits
+                }
+                for extra in store.search_whence(suffix):
+                    rkey = (extra.driver_name, extra.commit_sha, extra.line_start, extra.line_end)
+                    if rkey not in seen_raw:
+                        raw_hits.append(extra)
+                        seen_raw.add(rkey)
+        for raw in raw_hits:
             matched = _match_whence_for_identifier(cand, raw)
             if matched is None:
                 continue

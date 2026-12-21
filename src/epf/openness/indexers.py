@@ -894,6 +894,7 @@ def _record_whence_file(
             return None
         return active_comment_scope
     if active_comment_scope is not None:
+        soc_scopes.append(active_comment_scope)
         scopes_for_file = file_soc_scopes.setdefault(fw_path, [])
         if active_comment_scope not in scopes_for_file:
             scopes_for_file.append(active_comment_scope)
@@ -941,7 +942,6 @@ def parse_whence_text(text: str, commit_sha: str) -> list[WhenceEntry]:
                 scope = _extract_soc_scope_from_comment(stripped)
                 if scope is not None:
                     active_comment_scope = scope
-                    soc_scopes.append(scope)
                 continue
 
             match = _WHENCE_FIELD_RE.match(line)

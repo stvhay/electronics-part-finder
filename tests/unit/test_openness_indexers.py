@@ -562,6 +562,71 @@ SPDX-License-Identifier: LicenseRef-LICENSE.qcom
     assert q6.soc_scopes == ["qcom/sc7280", "qcom/sm8250", "qcom/qcm6490"]
 
 
+def test_verify_blc_p1_5_whence_orphan_superseded_and_blank_line_comments() -> None:
+    """P1-5: Superseded, blank-line-separated, and orphan comments never pollute soc_scopes."""
+    whence = """\
+--------------------------------------------------------------------------
+Driver: superseded_file_drv
+# qcom/sc7280
+File: qcom/sm8250/adsp.mbn
+File: qcom/unscoped_common.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: superseded_link_drv
+# qcom/sc7280
+Link: qcom/sm8250/ipa_fws.mbn -> ../common/ipa_fws.mbn
+File: qcom/unscoped_after_link.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: blank_line_comment_drv
+# qcom/sc7280
+
+File: qcom/unscoped_blank.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: orphan_comment_drv
+File: qcom/sm8250/cdsp.mbn
+# qcom/sc7280
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: genuine_comment_scoped_drv
+# qcom/qcm6490
+File: qcom/shared_qcm6490.bin
+Link: qcom/shared_qcm6490_link.bin -> shared_qcm6490.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+"""
+    entries = parse_whence_text(whence, FW_SHA)
+    by_name = {e.driver_name: e for e in entries}
+
+    # Superseded by different path-scoped File:
+    sf = by_name["superseded_file_drv"]
+    assert sf.soc_scopes == ["qcom/sm8250"]
+    assert sf.file_soc_scopes == {"qcom/sm8250/adsp.mbn": ["qcom/sm8250"]}
+
+    # Superseded by different path-scoped Link:
+    sl = by_name["superseded_link_drv"]
+    assert sl.soc_scopes == ["qcom/sm8250"]
+    assert sl.file_soc_scopes == {"qcom/sm8250/ipa_fws.mbn": ["qcom/sm8250"]}
+
+    # Blank line clears active comment scope before any file inherits it:
+    bl = by_name["blank_line_comment_drv"]
+    assert bl.soc_scopes == []
+    assert bl.file_soc_scopes == {}
+
+    # Orphan comment before Licence: with zero inheriting files:
+    oc = by_name["orphan_comment_drv"]
+    assert oc.soc_scopes == ["qcom/sm8250"]
+    assert oc.file_soc_scopes == {"qcom/sm8250/cdsp.mbn": ["qcom/sm8250"]}
+
+    # Genuine comment-scoped File: and Link: without path-derived scope inherit it:
+    gc = by_name["genuine_comment_scoped_drv"]
+    assert gc.soc_scopes == ["qcom/qcm6490"]
+    assert gc.file_soc_scopes == {
+        "qcom/shared_qcm6490.bin": ["qcom/qcm6490"],
+        "qcom/shared_qcm6490_link.bin": ["qcom/qcm6490"],
+    }
+
+
 @pytest.mark.live
 def test_fu012_live_upstream_sync_smoke(tmp_path: Path) -> None:
     """FU-012: Opt-in live sparse upstream sync smoke test (requires EPF_RUN_LIVE_TESTS=1)."""

@@ -254,15 +254,15 @@ def _assert_global_scope(scope: Scope, *, label: str) -> Scope:
 
 
 def _validate_optional_sha256(value: Any, *, field_name: str) -> str | None:
+    if isinstance(value, str) and not value.isascii():
+        raise PackIntegrityError(
+            f"Invalid SHA-256 in {field_name!r}: non-ASCII characters are forbidden."
+        )
     cleaned = _blank_to_none(value)
     if cleaned is None:
         return None
     if not isinstance(cleaned, str):
         raise PackIntegrityError(f"Field {field_name!r} must be a 64-hex SHA-256 string.")
-    if not cleaned.isascii():
-        raise PackIntegrityError(
-            f"Invalid SHA-256 in {field_name!r}: non-ASCII characters are forbidden."
-        )
     try:
         return validate_sha256(cleaned)
     except BlobError as exc:
@@ -271,11 +271,10 @@ def _validate_optional_sha256(value: Any, *, field_name: str) -> str | None:
 
 def _digests_equal(actual: str, expected: str, *, field_name: str) -> bool:
     """Compare two hex digests in constant time, rejecting non-ASCII cleanly."""
-    try:
-        actual_bytes = actual.strip().lower().encode("ascii")
-        expected_bytes = expected.strip().lower().encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise PackIntegrityError(f"Invalid non-ASCII checksum in {field_name!r}.") from exc
+    if not actual.isascii() or not expected.isascii():
+        raise PackIntegrityError(f"Invalid non-ASCII checksum in {field_name!r}.")
+    actual_bytes = actual.strip().lower().encode("ascii")
+    expected_bytes = expected.strip().lower().encode("ascii")
     return hmac.compare_digest(actual_bytes, expected_bytes)
 
 
@@ -988,13 +987,21 @@ class SpecPackManifest(_PortableModel):
     payload_sha256: str | None = None
     counts: dict[str, int] = Field(default_factory=dict)
 
-    @field_validator("files", mode="after")
+    @field_validator("files", mode="before")
     @classmethod
-    def _val_files(cls, value: dict[str, str]) -> dict[str, str]:
+    def _val_files(cls, value: Any) -> dict[str, str]:
+        if not isinstance(value, dict):
+            raise PackIntegrityError(
+                "manifest.files must be a JSON object mapping filenames to SHA-256 checksums."
+            )
         out: dict[str, str] = {}
         for name, digest in value.items():
-            if name != "pack.json":
+            if not isinstance(name, str) or name != "pack.json":
                 raise PackIntegrityError(f"Unexpected file entry in manifest.files: {name!r}")
+            if not isinstance(digest, str):
+                raise PackIntegrityError(
+                    f"Invalid manifest checksum for {name!r}: expected SHA-256 string."
+                )
             if not digest.isascii():
                 raise PackIntegrityError(
                     f"Invalid manifest checksum for {name!r}: non-ASCII characters are forbidden."
@@ -1366,58 +1373,52 @@ def _preflight_payload_nda_ownership(
 def _preflight_destination_scope_collisions(
     payload: SpecPackPayload,
     global_db: Database | None,
+    *,
+    project_db: Database | None = None,
 ) -> None:
-    """Reject importing global rows whose IDs collide with existing scope='project' rows."""
-    if global_db is None:
-        return
-    conn = global_db.connection
-    if payload.claims and _table_exists(global_db, "spec_claims"):
-        for claim in payload.claims:
-            row = conn.execute(
-                "SELECT scope FROM spec_claims WHERE claim_id = ?",
-                (claim.claim_id,),
-            ).fetchone()
-            if row is not None and str(row["scope"]).strip().lower() != Scope.GLOBAL.value:
-                raise NdaPackExportError(
-                    f"Cross-scope collision on spec_claims.claim_id={claim.claim_id!r}: "
-                    f"existing destination scope is {row['scope']!r}."
-                )
+    """Reject importing global rows whose IDs collide with project rows in global or project DB."""
+    id_checks: tuple[tuple[str, str, list[str]], ...] = (
+        ("spec_claims", "claim_id", [c.claim_id for c in payload.claims]),
+        ("pinmaps", "pinmap_id", [p.pinmap_id for p in payload.pinmaps]),
+        (
+            "design_collateral",
+            "collateral_id",
+            [d.collateral_id for d in payload.design_collateral],
+        ),
+        ("behavioral_curves", "curve_id", [b.curve_id for b in payload.behavioral_curves]),
+    )
 
-    if payload.pinmaps and _table_exists(global_db, "pinmaps"):
-        for pm in payload.pinmaps:
-            row = conn.execute(
-                "SELECT scope FROM pinmaps WHERE pinmap_id = ?",
-                (pm.pinmap_id,),
-            ).fetchone()
-            if row is not None and str(row["scope"]).strip().lower() != Scope.GLOBAL.value:
-                raise NdaPackExportError(
-                    f"Cross-scope collision on pinmaps.pinmap_id={pm.pinmap_id!r}: "
-                    f"existing destination scope is {row['scope']!r}."
-                )
+    if global_db is not None:
+        gconn = global_db.connection
+        for table, id_col, ids in id_checks:
+            if not ids or not _table_exists(global_db, table):
+                continue
+            for item_id in ids:
+                row = gconn.execute(
+                    f"SELECT scope FROM {table} WHERE {id_col} = ?",
+                    (item_id,),
+                ).fetchone()
+                if row is not None and str(row["scope"]).strip().lower() != Scope.GLOBAL.value:
+                    raise NdaPackExportError(
+                        f"Cross-scope collision on {table}.{id_col}={item_id!r}: "
+                        f"existing destination scope is {row['scope']!r}."
+                    )
 
-    if payload.design_collateral and _table_exists(global_db, "design_collateral"):
-        for col in payload.design_collateral:
-            row = conn.execute(
-                "SELECT scope FROM design_collateral WHERE collateral_id = ?",
-                (col.collateral_id,),
-            ).fetchone()
-            if row is not None and str(row["scope"]).strip().lower() != Scope.GLOBAL.value:
-                raise NdaPackExportError(
-                    f"Cross-scope collision on design_collateral.collateral_id="
-                    f"{col.collateral_id!r}: existing destination scope is {row['scope']!r}."
-                )
-
-    if payload.behavioral_curves and _table_exists(global_db, "behavioral_curves"):
-        for curve in payload.behavioral_curves:
-            row = conn.execute(
-                "SELECT scope FROM behavioral_curves WHERE curve_id = ?",
-                (curve.curve_id,),
-            ).fetchone()
-            if row is not None and str(row["scope"]).strip().lower() != Scope.GLOBAL.value:
-                raise NdaPackExportError(
-                    f"Cross-scope collision on behavioral_curves.curve_id={curve.curve_id!r}: "
-                    f"existing destination scope is {row['scope']!r}."
-                )
+    if project_db is not None:
+        pconn = project_db.connection
+        for table, id_col, ids in id_checks:
+            if not ids or not _table_exists(project_db, table):
+                continue
+            for item_id in ids:
+                row = pconn.execute(
+                    f"SELECT scope FROM {table} WHERE {id_col} = ?",
+                    (item_id,),
+                ).fetchone()
+                if row is not None:
+                    raise NdaPackExportError(
+                        f"Project-overlay ID collision on {table}.{id_col}={item_id!r}: "
+                        f"existing project database row has scope {row['scope']!r}."
+                    )
 
 
 def _resolve_pack_format(out_path: Path, pack_format: str | None) -> str:
@@ -2623,7 +2624,7 @@ def import_spec_pack(
         global_blobs=global_blobs,
         context="import",
     )
-    _preflight_destination_scope_collisions(payload, global_db)
+    _preflight_destination_scope_collisions(payload, global_db, project_db=project_db)
 
     # Pre-materialize every domain object upfront so no conversion can fail mid-transaction.
     domain_claims = [c.to_domain() for c in payload.claims]
