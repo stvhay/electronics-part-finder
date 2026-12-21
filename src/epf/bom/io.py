@@ -374,7 +374,19 @@ def _parse_refdes_tokens(raw: str | Sequence[Any], context: str) -> list[str]:
         tokens = [str(tok).strip() for tok in raw if str(tok).strip()]
     if not tokens:
         raise BomSchemaError(f"Missing required reference designator(s) in {context}")
-    return sorted(set(tokens))
+    seen: set[str] = set()
+    dups: set[str] = set()
+    for tok in tokens:
+        key = tok.upper()
+        if key in seen:
+            dups.add(tok)
+        else:
+            seen.add(key)
+    if dups:
+        raise BomSchemaError(
+            f"Duplicate reference designator(s) in {context}: {', '.join(sorted(dups))}"
+        )
+    return sorted(tokens)
 
 
 def _parse_dnp(raw: Any, context: str) -> bool:
@@ -1249,6 +1261,10 @@ def import_bom(
 class _ResolvedLine:
     line: BomLine
     is_nda: bool
+    mpn: str
+    value: str | None
+    group: str | None
+    bus_segment: str | None
     manufacturer: str
     package_code: str
     category: str
@@ -1327,8 +1343,15 @@ def _select_digikey_sku(
 ) -> str:
     for key, sku in line.preferred_skus.items():
         if key.strip().lower() in ("digikey", "dk") and sku.strip():
-            return sku.strip()
-    dk_offers = [o for o in offers if o.provider.strip().lower() == "digikey"]
+            cleaned = sku.strip()
+            if contains_private_path(cleaned):
+                continue
+            return cleaned
+    dk_offers = [
+        o
+        for o in offers
+        if o.provider.strip().lower() == "digikey" and not contains_private_path(o.distributor_sku)
+    ]
     if not dk_offers:
         return ""
     dk_offers.sort(
@@ -1347,23 +1370,43 @@ def _select_lcsc_and_tier(
     offers: Sequence[DistributorOffer],
     jlcpcb_catalog: JlcpcbCatalog | None,
 ) -> tuple[str, PcbaTier]:
+    explicit_mfr_norm: str | None = None
+    if line.manufacturer and line.manufacturer.strip():
+        cand_mfr = canonicalize_manufacturer(line.manufacturer)
+        explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
+
     preferred_lcsc = ""
     for key, sku in line.preferred_skus.items():
         if key.strip().lower() in ("lcsc", "jlcpcb") and sku.strip():
+            raw_sku = sku.strip()
+            if contains_private_path(raw_sku):
+                continue
             try:
-                preferred_lcsc = format_lcsc_code(sku)
+                preferred_lcsc = format_lcsc_code(raw_sku)
             except ValueError:
-                preferred_lcsc = sku.strip().upper()
+                preferred_lcsc = raw_sku.upper()
             break
 
-    lcsc_offers = [o for o in offers if o.provider.strip().lower() in ("lcsc", "jlcpcb")]
+    lcsc_offers = [
+        o
+        for o in offers
+        if o.provider.strip().lower() in ("lcsc", "jlcpcb")
+        and not contains_private_path(o.distributor_sku)
+    ]
     if preferred_lcsc:
         for offer in lcsc_offers:
             if offer.distributor_sku.strip().upper() == preferred_lcsc:
                 return (preferred_lcsc, offer.pcba_tier)
         if jlcpcb_catalog is not None and jlcpcb_catalog.exists:
             cand = jlcpcb_catalog.get_by_lcsc(preferred_lcsc)
-            if cand is not None and cand.offers:
+            if (
+                cand is not None
+                and cand.offers
+                and (
+                    explicit_mfr_norm is None
+                    or cand.part.manufacturer_norm in (explicit_mfr_norm, "unknown")
+                )
+            ):
                 return (preferred_lcsc, cand.offers[0].pcba_tier)
         return (preferred_lcsc, PcbaTier.NONE)
 
@@ -1380,10 +1423,6 @@ def _select_lcsc_and_tier(
         return (chosen.distributor_sku.strip().upper(), chosen.pcba_tier)
 
     if jlcpcb_catalog is not None and jlcpcb_catalog.exists:
-        explicit_mfr_norm: str | None = None
-        if line.manufacturer and line.manufacturer.strip():
-            cand_mfr = canonicalize_manufacturer(line.manufacturer)
-            explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
         candidates = (
             jlcpcb_catalog.lookup_by_mpn(line.mpn, line.manufacturer) if line.manufacturer else []
         )
@@ -1423,17 +1462,17 @@ def _resolve_line(
 
     if line.scope == Scope.PROJECT:
         part, offers = _lookup_part_readonly(project_db, line.mpn, line.manufacturer)
-        if part is None:
-            part, offers = _lookup_part_readonly(global_db, line.mpn, line.manufacturer)
-        elif not offers and global_db is not None:
-            _, global_offers = _lookup_part_readonly(global_db, line.mpn, line.manufacturer)
-            offers = global_offers
     else:
         part, offers = _lookup_part_readonly(global_db, line.mpn, line.manufacturer)
 
     is_nda = line.scope == Scope.PROJECT or (
         part is not None and (part.is_custom_nda or part.scope == Scope.PROJECT)
     )
+
+    safe_mpn = sanitize_private_text(line.mpn, replacement="redacted") or "redacted"
+    safe_value = sanitize_private_text(line.value, replacement=None)
+    safe_group = sanitize_private_text(line.group, replacement=None)
+    safe_bus_segment = sanitize_private_text(line.bus_segment, replacement=None)
 
     manufacturer = line.manufacturer or (
         part.manufacturer_display if part is not None and part.manufacturer_display else ""
@@ -1452,7 +1491,11 @@ def _resolve_line(
     digikey_sku = _select_digikey_sku(line, offers)
     if contains_private_path(digikey_sku):
         digikey_sku = ""
-    lcsc_code, pcba_tier = _select_lcsc_and_tier(line, offers, jlcpcb_catalog)
+    lcsc_code, pcba_tier = _select_lcsc_and_tier(
+        line,
+        offers,
+        None if is_nda else jlcpcb_catalog,
+    )
     if contains_private_path(lcsc_code):
         lcsc_code = ""
         pcba_tier = PcbaTier.NONE
@@ -1460,6 +1503,10 @@ def _resolve_line(
     return _ResolvedLine(
         line=line,
         is_nda=is_nda,
+        mpn=safe_mpn,
+        value=safe_value,
+        group=safe_group,
+        bus_segment=safe_bus_segment,
         manufacturer=manufacturer,
         package_code=package_code,
         category=category,
@@ -1567,7 +1614,7 @@ def export_bom_digikey_csv(
         rows.append(
             [
                 resolved.digikey_sku,
-                line.mpn,
+                resolved.mpn,
                 resolved.manufacturer,
                 str(order_qty),
                 line.line_id,
@@ -1641,7 +1688,7 @@ def export_bom_jlcpcb_csv(
                 f"Line {line.line_id} ({line.mpn}): NDA/project-scoped metadata redacted."
             )
 
-        comment = line.value or line.mpn
+        comment = resolved.value or resolved.mpn
         rows.append(
             [
                 comment,
@@ -1650,7 +1697,7 @@ def export_bom_jlcpcb_csv(
                 resolved.lcsc_code,
                 tier_label,
                 str(order_qty),
-                line.mpn,
+                resolved.mpn,
             ]
         )
 
@@ -1697,11 +1744,11 @@ def export_bom_kicad_csv(
         rows.append(
             [
                 line.line_id,
-                line.value or line.mpn,
+                resolved.value or resolved.mpn,
                 resolved.package_code,
                 str(line.qty_per_board),
                 resolved.manufacturer,
-                line.mpn,
+                resolved.mpn,
                 "DNP" if line.dnp else "",
                 resolved.description,
             ]
@@ -1777,7 +1824,7 @@ def export_bom_csv(
                 line.line_id,
                 str(line.qty_per_board),
                 str(row_build_qty),
-                line.mpn,
+                resolved.mpn,
                 resolved.manufacturer,
                 resolved.package_code,
                 resolved.category,
@@ -1786,7 +1833,7 @@ def export_bom_csv(
                 resolved.digikey_sku,
                 resolved.lcsc_code,
                 tier_label,
-                line.bus_segment or "",
+                resolved.bus_segment or "",
                 ",".join(line.all_i2c_addresses()),
                 "" if line.io_voltage_v is None else f"{line.io_voltage_v:g}",
             ]
@@ -1862,19 +1909,19 @@ def export_bom_json(
             {
                 "attrition_qty": attrition_qty,
                 "build_qty": order_qty,
-                "bus_segment": line.bus_segment,
+                "bus_segment": resolved.bus_segment,
                 "category": resolved.category or None,
                 "description": resolved.description or None,
                 "digikey_sku": resolved.digikey_sku or None,
                 "dnp": line.dnp,
-                "group": line.group,
+                "group": resolved.group,
                 "i2c_address": line.i2c_address,
                 "i2c_addresses": line.all_i2c_addresses(),
                 "io_voltage_v": line.io_voltage_v,
                 "lcsc_code": resolved.lcsc_code or None,
                 "line_id": line.line_id,
                 "manufacturer": resolved.manufacturer or None,
-                "mpn": line.mpn,
+                "mpn": resolved.mpn,
                 "nda_redacted": resolved.is_nda,
                 "notes": None if resolved.is_nda else sanitize_private_text(line.notes),
                 "package_code": resolved.package_code or None,
@@ -1882,7 +1929,7 @@ def export_bom_json(
                 "qty_per_board": line.qty_per_board,
                 "refdes": list(line.refdes),
                 "scope": line.scope.value,
-                "value": line.value,
+                "value": resolved.value,
             }
         )
 

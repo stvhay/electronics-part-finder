@@ -18,6 +18,7 @@ from epf.bom.models import (
     PcbaFeeSchedule,
     RiskFlagCode,
     compute_attrition,
+    contains_private_path,
     load_bom_yaml,
     load_constraints_yaml,
     normalize_i2c_address,
@@ -99,7 +100,7 @@ def test_bom_and_constraints_yaml_roundtrip_and_errors(tmp_path: Path) -> None:
         project_name="open-phone-rev1",
         lines=[
             BomLine(
-                refdes="C2, C1, C1",  # type: ignore[arg-type]
+                refdes="C2, C1",  # type: ignore[arg-type]
                 mpn="CL05A106MQ5NUNC",
                 package_code="0402",
                 category="capacitors",
@@ -174,3 +175,14 @@ def test_bom_document_rejects_duplicate_refdes_across_lines() -> None:
                 BomLine(refdes=["u1"], mpn="BB202"),
             ],
         )
+
+
+def test_case_insensitive_private_paths_and_intraline_duplicate_refdes() -> None:
+    assert contains_private_path("FILE:///USERS/ALICE/X") is True
+    assert contains_private_path(".EPF/BLOBS/PRIVATE") is True
+    assert contains_private_path(".EPF/LOCAL.SQLITE") is True
+
+    with pytest.raises(ValidationError, match="Duplicate reference designator"):
+        BomLine(refdes="U1, U1", mpn="AA101")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="Duplicate reference designator"):
+        BomLine(refdes=["C1", "c1"], mpn="X")

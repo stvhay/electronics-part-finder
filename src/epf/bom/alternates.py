@@ -557,13 +557,20 @@ def find_alternates(
         )
 
     raw_candidates: list[PartCandidate] = []
-    sources_by_mpn: dict[str, set[str]] = {}
-    approved_mpns: set[str] = set()
+    sources_by_part: dict[tuple[str, str], set[str]] = {}
+    approved_specs: list[tuple[str, str | None]] = []
     warnings: list[str] = []
     degraded = False
 
-    def _record_source(mpn_norm_val: str, src_label: str) -> None:
-        sources_by_mpn.setdefault(mpn_norm_val, set()).add(src_label)
+    def _record_source(mpn_norm_val: str, mfr_norm_val: str | None, src_label: str) -> None:
+        key = (normalize_mpn(mpn_norm_val), (mfr_norm_val or "").strip().lower())
+        sources_by_part.setdefault(key, set()).add(src_label)
+
+    def _is_approved_candidate(cand_mpn_keys: set[str], cand_mfr_norm: str) -> bool:
+        for a_mpn, a_mfr in approved_specs:
+            if a_mpn in cand_mpn_keys and (a_mfr is None or cand_mfr_norm in (a_mfr, "unknown")):
+                return True
+        return False
 
     # ------------------------------------------------------------------------
     # Source 1: bom_line.approved_alternates (flagged approved=True)
@@ -573,14 +580,23 @@ def find_alternates(
             alt_mpn_norm = normalize_mpn(alt_ref.mpn)
             if not alt_mpn_norm:
                 continue
-            approved_mpns.add(alt_mpn_norm)
-            _record_source(alt_mpn_norm, "approved_alternate")
+            alt_explicit_mfr: str | None = None
+            if alt_ref.manufacturer and alt_ref.manufacturer.strip():
+                cand_mfr = canonicalize_manufacturer(alt_ref.manufacturer)
+                alt_explicit_mfr = cand_mfr if cand_mfr != "unknown" else None
+            approved_specs.append((alt_mpn_norm, alt_explicit_mfr))
             resolved = _lookup_local_candidate(
                 alt_ref.mpn,
                 manufacturer=alt_ref.manufacturer,
                 global_db=global_db,
                 project_db=project_db,
                 jlcpcb_catalog=jlcpcb_catalog,
+            )
+            _record_source(
+                alt_mpn_norm,
+                alt_explicit_mfr
+                or (resolved.part.manufacturer_norm if resolved is not None else ""),
+                "approved_alternate",
             )
             if resolved is not None:
                 if resolved.part.package_code is None and alt_ref.package_code is not None:
@@ -651,7 +667,9 @@ def find_alternates(
                         project_db=project_db,
                         jlcpcb_catalog=jlcpcb_catalog,
                     )
-                    _record_source(cand.part.mpn_norm, prov.provider_name)
+                    _record_source(
+                        cand.part.mpn_norm, cand.part.manufacturer_norm, prov.provider_name
+                    )
                     raw_candidates.append(cand)
 
     # ------------------------------------------------------------------------
@@ -666,7 +684,7 @@ def find_alternates(
             family_id=primary_part.family_id if primary_part is not None else None,
             limit=neighbor_limit,
         ):
-            _record_source(cand.part.mpn_norm, "project_kb")
+            _record_source(cand.part.mpn_norm, cand.part.manufacturer_norm, "project_kb")
             raw_candidates.append(cand)
 
     if global_db is not None:
@@ -677,7 +695,7 @@ def find_alternates(
             family_id=primary_part.family_id if primary_part is not None else None,
             limit=neighbor_limit,
         ):
-            _record_source(cand.part.mpn_norm, "local_kb")
+            _record_source(cand.part.mpn_norm, cand.part.manufacturer_norm, "local_kb")
             raw_candidates.append(cand)
 
     # ------------------------------------------------------------------------
@@ -715,7 +733,7 @@ def find_alternates(
                     )
 
             for cand in jlc_hits:
-                _record_source(cand.part.mpn_norm, "jlcpcb")
+                _record_source(cand.part.mpn_norm, cand.part.manufacturer_norm, "jlcpcb")
                 local_extra = _lookup_local_candidate(
                     cand.part.mpn_display,
                     manufacturer=(
@@ -805,7 +823,7 @@ def find_alternates(
                 normalize_mpn(part.mpn_norm),
                 normalize_mpn(part.mpn_display),
             }
-            is_approved = bool(cand_mpn_keys & approved_mpns)
+            is_approved = _is_approved_candidate(cand_mpn_keys, part.manufacturer_norm)
 
             rank_score = _compute_rank_score(
                 approved=is_approved,
@@ -815,9 +833,11 @@ def find_alternates(
                 pcba_tier=pcba_tier,
             )
 
+            cand_mfr_key = (part.manufacturer_norm or "").strip().lower()
             recorded_sources: set[str] = set()
             for key in cand_mpn_keys:
-                recorded_sources.update(sources_by_mpn.get(key, set()))
+                recorded_sources.update(sources_by_part.get((key, cand_mfr_key), set()))
+                recorded_sources.update(sources_by_part.get((key, ""), set()))
             cand_sources = sorted(recorded_sources | {o.provider.lower() for o in cand.offers})
 
             reports.append(

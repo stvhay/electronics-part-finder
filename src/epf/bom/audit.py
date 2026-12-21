@@ -163,7 +163,12 @@ def _resolve_line_artifacts(
     project_db: Database | None,
     jlcpcb_catalog: JlcpcbCatalog | None = None,
 ) -> tuple[CanonicalPart, list[DistributorOffer], list[SpecClaim], bool]:
-    """Resolve part, offers, and active claims strictly read-only (project over global)."""
+    """Resolve part, offers, and active claims strictly isolated by line scope."""
+    explicit_mfr_norm: str | None = None
+    if line.manufacturer and line.manufacturer.strip():
+        cand_mfr = canonicalize_manufacturer(line.manufacturer)
+        explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
+
     proj_part = (
         _find_part_readonly(project_db, line.mpn, line.manufacturer)
         if (project_db is not None and line.scope == Scope.PROJECT)
@@ -171,7 +176,7 @@ def _resolve_line_artifacts(
     )
     glob_part = (
         _find_part_readonly(global_db, line.mpn, line.manufacturer)
-        if global_db is not None
+        if (global_db is not None and line.scope != Scope.PROJECT)
         else None
     )
 
@@ -191,7 +196,7 @@ def _resolve_line_artifacts(
                 seen_claims.add(c.claim_id)
                 claims.append(c)
 
-    if glob_part is not None and global_db is not None:
+    if glob_part is not None and global_db is not None and line.scope != Scope.PROJECT:
         for o in _load_offers_readonly(global_db, glob_part.part_id):
             key = (o.provider, o.distributor_sku)
             if key not in seen_offers:
@@ -205,19 +210,22 @@ def _resolve_line_artifacts(
     primary = proj_part or glob_part
     found_in_store = primary is not None
 
-    # Consult offline JLCPCB catalog read-only when available.
-    if jlcpcb_catalog is not None and jlcpcb_catalog.status().exists:
+    # Consult offline JLCPCB catalog read-only for global lines only.
+    if (
+        line.scope != Scope.PROJECT
+        and jlcpcb_catalog is not None
+        and jlcpcb_catalog.status().exists
+    ):
         jlc_hits = []
         lcsc_pref = line.preferred_skus.get("lcsc") or line.preferred_skus.get("jlcpcb")
         if lcsc_pref:
             by_sku = jlcpcb_catalog.get_by_lcsc(lcsc_pref)
-            if by_sku is not None:
+            if by_sku is not None and (
+                explicit_mfr_norm is None
+                or by_sku.part.manufacturer_norm in (explicit_mfr_norm, "unknown")
+            ):
                 jlc_hits.append(by_sku)
         if not jlc_hits:
-            explicit_mfr_norm: str | None = None
-            if line.manufacturer and line.manufacturer.strip():
-                cand_mfr = canonicalize_manufacturer(line.manufacturer)
-                explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
             jlc_hits = jlcpcb_catalog.lookup_by_mpn(
                 normalize_mpn(line.mpn),
                 manufacturer_norm=(
@@ -691,8 +699,8 @@ def check_bus_consistency(
                     pinmap = _lookup_pinmap_readonly(
                         part.base_electrical_key,
                         part.package_code,
-                        global_db=global_db,
-                        project_db=project_db,
+                        global_db=None if line.scope == Scope.PROJECT else global_db,
+                        project_db=project_db if line.scope == Scope.PROJECT else None,
                     )
                     if pinmap is not None:
                         pin_domains = _extract_pinmap_io_voltages(
@@ -1397,11 +1405,13 @@ def audit_bom(
             # ----------------------------------------------------------------
             # Domain 3: Silicon Truth & ECAD (4 flags)
             # ----------------------------------------------------------------
+            line_gdb = None if line.scope == Scope.PROJECT else global_db
+            line_pdb = project_db if line.scope == Scope.PROJECT else None
             pinmap = _lookup_pinmap_readonly(
                 part.base_electrical_key,
                 part.package_code,
-                global_db=global_db,
-                project_db=project_db,
+                global_db=line_gdb,
+                project_db=line_pdb,
             )
             pinmap_min_trust = (
                 effective_min_trust
@@ -1565,15 +1575,17 @@ def audit_bom(
             ecad_report = check_ecad_readiness(
                 line.mpn,
                 package_code=ecad_pkg or None,
-                global_db=global_db,
-                project_db=project_db,
+                global_db=line_gdb,
+                project_db=line_pdb,
+                scope=line.scope,
             )
             if ecad_report.ecad_ref is None and ecad_pkg:
                 fallback_ecad = check_ecad_readiness(
                     line.mpn,
                     package_code="",
-                    global_db=global_db,
-                    project_db=project_db,
+                    global_db=line_gdb,
+                    project_db=line_pdb,
+                    scope=line.scope,
                 )
                 if fallback_ecad.ecad_ref is not None:
                     ecad_report = fallback_ecad

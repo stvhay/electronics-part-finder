@@ -1169,3 +1169,143 @@ def test_importers_reject_duplicate_refdes(tmp_path: Path) -> None:
     )
     with pytest.raises(BomSchemaError, match="Duplicate reference designator"):
         import_bom_json(dup_json)
+
+    intraline_csv = tmp_path / "dup_intra.csv"
+    intraline_csv.write_text('RefDes,MPN,Qty\n"U1,U1",AA101,2\n', encoding="utf-8")
+    with pytest.raises(BomSchemaError, match="Duplicate reference designator"):
+        import_bom_csv(intraline_csv)
+
+
+def test_io_r2_lcsc_case_insensitive_paths_metadata_and_project_isolation(
+    tmp_path: Path,
+) -> None:
+    global_path, project_path = _seed_global_and_project_dbs(tmp_path)
+    catalog = _build_offline_jlcpcb_catalog(tmp_path)
+    try:
+        with Database(global_path) as gdb_rw, Database(project_path) as pdb_rw:
+            # Global placeholder with same MPN as a project part that has NO offers.
+            pub_same = CanonicalPart(
+                part_id="part-pub-iso",
+                manufacturer_norm="acme",
+                manufacturer_display="Acme",
+                mpn_norm="ISO-NDA-1",
+                mpn_display="ISO-NDA-1",
+                base_electrical_key="acme:ISO-NDA-1",
+                scope=Scope.GLOBAL,
+            )
+            gdb_rw.upsert_part(pub_same)
+            gdb_rw.upsert_offer(
+                DistributorOffer(
+                    part_id=pub_same.part_id,
+                    provider="digikey",
+                    distributor_sku="DK-PUBLIC-LEAK",
+                    moq=1,
+                    order_multiple=1,
+                    stock_qty=50,
+                    price_breaks=[PriceBreak(qty=1, unit_price=Decimal("1.00"))],
+                    fetched_at=datetime.now(UTC),
+                )
+            )
+            gdb_rw.upsert_offer(
+                DistributorOffer(
+                    part_id=pub_same.part_id,
+                    provider="lcsc",
+                    distributor_sku="C9100",
+                    moq=1,
+                    order_multiple=1,
+                    stock_qty=50,
+                    pcba_tier=PcbaTier.BASIC,
+                    price_breaks=[PriceBreak(qty=1, unit_price=Decimal("0.50"))],
+                    fetched_at=datetime.now(UTC),
+                )
+            )
+
+            # Empty project-only part (no offers!) + LCSC file-URI offer on MODEM-X99-NDA
+            priv_empty = CanonicalPart(
+                part_id="part-priv-iso",
+                manufacturer_norm="acme",
+                manufacturer_display="Acme",
+                mpn_norm="ISO-NDA-1",
+                mpn_display="ISO-NDA-1",
+                base_electrical_key="acme:ISO-NDA-1",
+                scope=Scope.PROJECT,
+                is_custom_nda=True,
+            )
+            pdb_rw.upsert_part(priv_empty)
+            modem = pdb_rw.find_part_by_mpn("confidential_rf", "MODEM-X99-NDA")
+            assert modem is not None
+            pdb_rw.connection.execute(
+                "DELETE FROM distributor_offers WHERE part_id = ?",
+                (modem.part_id,),
+            )
+            pdb_rw.upsert_offer(
+                DistributorOffer(
+                    part_id=modem.part_id,
+                    provider="lcsc",
+                    distributor_sku="file:///Users/alice/x",
+                    moq=1,
+                    order_multiple=1,
+                    stock_qty=10,
+                    pcba_tier=PcbaTier.EXTENDED,
+                    price_breaks=[PriceBreak(qty=1, unit_price=Decimal("3.00"))],
+                    fetched_at=datetime.now(UTC),
+                )
+            )
+
+        bom = BomDocument(
+            project_name="r2-io",
+            lines=[
+                BomLine(
+                    refdes=["U1"],
+                    mpn="MODEM-X99-NDA",
+                    manufacturer="Confidential RF Corp",
+                    scope=Scope.PROJECT,
+                    value="~/secret/val",
+                    group="../nda/group",
+                    bus_segment="C:/proj/bus",
+                ),
+                BomLine(
+                    refdes=["U2"],
+                    mpn="MODEM-X99-NDA",
+                    manufacturer="Confidential RF Corp",
+                    scope=Scope.PROJECT,
+                    preferred_skus={"lcsc": ".epf/blobs/private"},
+                ),
+                BomLine(
+                    refdes=["U3"],
+                    mpn="ISO-NDA-1",
+                    manufacturer="Acme",
+                    scope=Scope.PROJECT,
+                ),
+            ],
+        )
+
+        with (
+            Database(global_path, read_only=True) as gdb_ro,
+            Database(project_path, read_only=True) as pdb_ro,
+        ):
+            for fmt in (
+                BomExportFormat.JSON,
+                BomExportFormat.CSV,
+                BomExportFormat.JLCPCB,
+                BomExportFormat.KICAD,
+                BomExportFormat.DIGIKEY,
+            ):
+                res = export_bom(
+                    bom,
+                    fmt,
+                    build_qty=1,
+                    global_db=gdb_ro,
+                    project_db=pdb_ro,
+                    jlcpcb_catalog=catalog,
+                )
+                upper = res.content.upper()
+                assert "FILE:///" not in upper, fmt.value
+                assert ".EPF/BLOBS" not in upper, fmt.value
+                assert "~/SECRET/VAL" not in upper, fmt.value
+                assert "../NDA/GROUP" not in upper, fmt.value
+                assert "C:/PROJ/BUS" not in upper, fmt.value
+                assert "DK-PUBLIC-LEAK" not in upper, fmt.value
+                assert "C9100" not in upper, fmt.value
+    finally:
+        catalog.close()

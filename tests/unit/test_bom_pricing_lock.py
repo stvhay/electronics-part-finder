@@ -1536,3 +1536,103 @@ def test_pricing_lock_glue_r2_isolation_paths_mfr_catalog_and_eur(tmp_path: Path
             assert u1_lock.tier_allocations["10"].distributor_sku == "redacted"
     finally:
         corrupt_jlc.close()
+
+
+def test_pricing_lock_r2_preferred_sku_mfr_guard_and_fx_lock_diff(tmp_path: Path) -> None:
+    global_db_path = tmp_path / "kb.sqlite"
+    with Database(global_db_path) as gdb:
+        gdb.migrate()
+        acme = _make_part(
+            gdb,
+            manufacturer_norm="acme",
+            manufacturer_display="Acme",
+            mpn="CC106",
+            package_code="QFN-8",
+        )
+        gdb.upsert_offer(
+            _make_offer(
+                acme.part_id,
+                provider="digikey",
+                sku="DK-CC106",
+                stock_qty=100,
+                breaks=[(1, "1.00")],
+            )
+        )
+        gdb.upsert_offer(
+            _make_offer(
+                acme.part_id,
+                provider="lcsc",
+                sku="C9101",
+                stock_qty=100,
+                pcba_tier=PcbaTier.BASIC,
+                breaks=[(1, "0.40")],
+            )
+        )
+        eur_part = _make_part(
+            gdb,
+            manufacturer_norm="nxp",
+            manufacturer_display="NXP",
+            mpn="EURONLY2",
+            package_code="QFN-8",
+        )
+        gdb.upsert_offer(
+            _make_offer(
+                eur_part.part_id,
+                provider="farnell",
+                sku="FN-EUR-2",
+                stock_qty=100,
+                breaks=[(1, "100.00")],
+                currency="EUR",
+            )
+        )
+
+    bom_pref = BomDocument(
+        project_name="r2-pref",
+        lines=[
+            BomLine(
+                refdes=["U1"],
+                mpn="CC106",
+                manufacturer="Texas Instruments",
+                preferred_skus={"digikey": "DK-CC106", "lcsc": "C9101"},
+            )
+        ],
+    )
+    bom_eur = BomDocument(
+        project_name="r2-fx-diff",
+        lines=[BomLine(refdes=["U1"], mpn="EURONLY2", manufacturer="NXP")],
+    )
+
+    with Database(global_db_path, read_only=True) as gdb_ro:
+        # Preferred SKUs belonging to Acme MUST NOT satisfy Texas Instruments line
+        pref_pricing = price_bom_ladder(bom_pref, build_quantities=[5], global_db=gdb_ro)
+        u1_pref = pref_pricing.tiers[0].lines[0]
+        assert u1_pref.unpriced is True
+        assert u1_pref.allocation is None
+
+        # Foreign-currency unit price change (EUR 100.00 -> 0.42) under USD lock MUST appear in diff
+        p_old = price_bom_ladder(bom_eur, build_quantities=[5], global_db=gdb_ro, now=FIXED_NOW)
+        lock_old = build_bom_lockfile(bom_eur, pricing=p_old, global_db=gdb_ro, locked_at=FIXED_NOW)
+
+    with Database(global_db_path) as gdb_rw:
+        eur_part_rw = gdb_rw.find_part_by_mpn("nxp", "EURONLY2")
+        assert eur_part_rw is not None
+        gdb_rw.upsert_offer(
+            _make_offer(
+                eur_part_rw.part_id,
+                provider="farnell",
+                sku="FN-EUR-2",
+                stock_qty=100,
+                breaks=[(1, "0.42")],
+                currency="EUR",
+            )
+        )
+
+    with Database(global_db_path, read_only=True) as gdb_ro2:
+        p_new = price_bom_ladder(bom_eur, build_quantities=[5], global_db=gdb_ro2, now=FIXED_NOW)
+        lock_new = build_bom_lockfile(
+            bom_eur, pricing=p_new, global_db=gdb_ro2, locked_at=FIXED_NOW
+        )
+
+    diff = diff_bom_lockfiles(lock_old, lock_new)
+    assert diff.has_changes is True
+    assert any(e.kind == "price_changed" and e.field == "tier:5" for e in diff.entries)

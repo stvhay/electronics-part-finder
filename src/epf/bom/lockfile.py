@@ -667,7 +667,9 @@ def diff_bom_lockfiles(old: BomLockfile, new: BomLockfile) -> BomLockDiffReport:
             set(old_line.tier_amortized_per_board)
             | set(new_line.tier_amortized_per_board)
             | set(old_line.tier_cash_outlay)
-            | set(new_line.tier_cash_outlay),
+            | set(new_line.tier_cash_outlay)
+            | set(old_line.tier_allocations)
+            | set(new_line.tier_allocations),
             key=_tier_sort_key,
         )
         for t_key in tier_keys:
@@ -675,30 +677,67 @@ def diff_bom_lockfiles(old: BomLockfile, new: BomLockfile) -> BomLockDiffReport:
             new_amort = new_line.tier_amortized_per_board.get(t_key)
             old_outlay = old_line.tier_cash_outlay.get(t_key)
             new_outlay = new_line.tier_cash_outlay.get(t_key)
-            if old_amort != new_amort or old_outlay != new_outlay:
+            old_alloc = old_line.tier_allocations.get(t_key)
+            new_alloc = new_line.tier_allocations.get(t_key)
+            old_alloc_sig = (
+                (old_alloc.currency.upper(), old_alloc.unit_price, old_alloc.total_outlay)
+                if old_alloc is not None
+                else None
+            )
+            new_alloc_sig = (
+                (new_alloc.currency.upper(), new_alloc.unit_price, new_alloc.total_outlay)
+                if new_alloc is not None
+                else None
+            )
+            if old_amort != new_amort or old_outlay != new_outlay or old_alloc_sig != new_alloc_sig:
+                old_val: dict[str, Any] = {
+                    "amortized_per_board": (str(old_amort) if old_amort is not None else None),
+                    "cash_outlay": str(old_outlay) if old_outlay is not None else None,
+                }
+                new_val: dict[str, Any] = {
+                    "amortized_per_board": (str(new_amort) if new_amort is not None else None),
+                    "cash_outlay": str(new_outlay) if new_outlay is not None else None,
+                }
+                if old_alloc_sig != new_alloc_sig:
+                    old_val["allocation"] = (
+                        {
+                            "currency": old_alloc_sig[0],
+                            "unit_price": str(old_alloc_sig[1]),
+                            "total_outlay": str(old_alloc_sig[2]),
+                        }
+                        if old_alloc_sig is not None
+                        else None
+                    )
+                    new_val["allocation"] = (
+                        {
+                            "currency": new_alloc_sig[0],
+                            "unit_price": str(new_alloc_sig[1]),
+                            "total_outlay": str(new_alloc_sig[2]),
+                        }
+                        if new_alloc_sig is not None
+                        else None
+                    )
+                    summary = (
+                        f"Allocation price changed on {line_id} @ qty={t_key}: "
+                        f"{old_alloc_sig} -> {new_alloc_sig} "
+                        f"(totals: amortized {old_amort} -> {new_amort}, "
+                        f"outlay {old_outlay} -> {new_outlay})."
+                    )
+                else:
+                    summary = (
+                        f"Price changed on {line_id} @ qty={t_key}: "
+                        f"amortized {old_amort} -> {new_amort}, "
+                        f"outlay {old_outlay} -> {new_outlay}."
+                    )
                 entries.append(
                     BomLockDiffEntry(
                         line_id=line_id,
                         kind="price_changed",
                         field=f"tier:{t_key}",
-                        old_value={
-                            "amortized_per_board": (
-                                str(old_amort) if old_amort is not None else None
-                            ),
-                            "cash_outlay": str(old_outlay) if old_outlay is not None else None,
-                        },
-                        new_value={
-                            "amortized_per_board": (
-                                str(new_amort) if new_amort is not None else None
-                            ),
-                            "cash_outlay": str(new_outlay) if new_outlay is not None else None,
-                        },
+                        old_value=old_val,
+                        new_value=new_val,
                         breaking=False,
-                        summary=(
-                            f"Price changed on {line_id} @ qty={t_key}: "
-                            f"amortized {old_amort} -> {new_amort}, "
-                            f"outlay {old_outlay} -> {new_outlay}."
-                        ),
+                        summary=summary,
                     )
                 )
 

@@ -875,6 +875,34 @@ def test_m5_glue_r2_cli_and_ro_zero_sidecars(
     with OpennessStore(open_path):
         pass
 
+    src_jlc = _write_cdfer_db(
+        tmp_path / "src_jlc_wal.sqlite",
+        [
+            {
+                "lcsc": 888001,
+                "mfr": "REG500",
+                "manufacturer": "Texas Instruments",
+                "category": "Power Management (PMIC)",
+                "subcategory": "DC-DC Converters",
+                "package": "SOT23-5",
+                "library_type": "base",
+                "basic": 1,
+                "stock": 5000,
+                "price": "1-99:0.4500",
+            }
+        ],
+    )
+    jlc_path = epf_home / "catalogs" / "jlcpcb.sqlite"
+    JlcpcbCatalogSyncer().sync_catalog(
+        catalog_path=jlc_path,
+        source_file=src_jlc,
+        now=datetime(2026, 12, 20, 12, 0, tzinfo=UTC),
+    )
+    # Convert offline catalog to WAL mode and close cleanly (0 sidecars on disk).
+    jlc_conn = sqlite3.connect(str(jlc_path), isolation_level=None)
+    jlc_conn.execute("PRAGMA journal_mode = WAL;")
+    jlc_conn.close()
+
     # Selector-free rule & combined-selector rule agreement between bom check and part alternates
     bom_doc = BomDocument(
         project_name="glue-r2",
@@ -919,7 +947,7 @@ def test_m5_glue_r2_cli_and_ro_zero_sidecars(
             p: (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns) for p in paths
         }
 
-    db_paths = [kb_path, proj_db_path, open_path]
+    db_paths = [kb_path, proj_db_path, open_path, jlc_path]
     for dbp in db_paths:
         assert not Path(f"{dbp}-wal").exists()
         assert not Path(f"{dbp}-shm").exists()
@@ -989,6 +1017,8 @@ def test_m5_glue_r2_cli_and_ro_zero_sidecars(
     # Run remaining offline read-only commands and verify zero sidecars + unchanged hash/mtime
     for args in (
         ["bom", "export", "--format", "json", "--bom", str(bom_yaml), "--json"],
+        ["bom", "export", "--format", "csv", "--bom", str(bom_yaml), "--json"],
+        ["bom", "export", "--format", "jlcpcb", "--bom", str(bom_yaml), "--json"],
         ["bom", "price", "--qty", "5", "--bom", str(bom_yaml), "--json"],
         [
             "bom",
@@ -1008,6 +1038,20 @@ def test_m5_glue_r2_cli_and_ro_zero_sidecars(
             str(c_combined),
             "--out",
             str(proj / "bom.lock.json"),
+            "--json",
+        ],
+        [
+            "part",
+            "alternates",
+            "REG500",
+            "--bom",
+            str(bom_yaml),
+            "--bom-line",
+            "U1",
+            "--constraints",
+            str(c_combined),
+            "--source",
+            "auto",
             "--json",
         ],
     ):

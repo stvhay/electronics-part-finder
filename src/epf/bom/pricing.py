@@ -260,6 +260,8 @@ def _fetch_preferred_sku_offers_from_db(
     preferred_skus: dict[str, str],
     fallback_mpn: str,
     fallback_mfr: str,
+    *,
+    explicit_mfr_norm: str | None = None,
 ) -> list[tuple[DistributorOffer, str, str]]:
     """Read-only lookup of explicit preferred SKUs from ``distributor_offers``."""
     if not preferred_skus or not _table_exists(db, "distributor_offers"):
@@ -282,6 +284,12 @@ def _fetch_preferred_sku_offers_from_db(
         if row is None:
             continue
         part = db.get_part(str(row["part_id"]))
+        if (
+            explicit_mfr_norm is not None
+            and part is not None
+            and part.manufacturer_norm not in (explicit_mfr_norm, "unknown")
+        ):
+            continue
         offers = db.get_offers_for_part(str(row["part_id"]))
         for offer in offers:
             if (
@@ -349,7 +357,11 @@ def _collect_offers_readonly(
                 _add(0, offer, part.mpn_display, part.manufacturer_norm, Scope.PROJECT)
         if preferred_skus:
             for offer, o_mpn, o_mfr in _fetch_preferred_sku_offers_from_db(
-                project_db, preferred_skus, mpn, fallback_mfr
+                project_db,
+                preferred_skus,
+                mpn,
+                fallback_mfr,
+                explicit_mfr_norm=explicit_mfr_norm,
             ):
                 _add(0, offer, o_mpn, o_mfr, Scope.PROJECT)
 
@@ -371,7 +383,11 @@ def _collect_offers_readonly(
                 _add(1, offer, part.mpn_display, part.manufacturer_norm, o_scope)
         if preferred_skus:
             for offer, o_mpn, o_mfr in _fetch_preferred_sku_offers_from_db(
-                global_db, preferred_skus, mpn, fallback_mfr
+                global_db,
+                preferred_skus,
+                mpn,
+                fallback_mfr,
+                explicit_mfr_norm=explicit_mfr_norm,
             ):
                 _add(1, offer, o_mpn, o_mfr, Scope.GLOBAL)
 
@@ -381,7 +397,10 @@ def _collect_offers_readonly(
                 for prov, sku in sorted(preferred_skus.items()):
                     if prov.strip().lower() in _JLCPCB_PROVIDERS:
                         cand = jlcpcb_catalog.get_by_lcsc(sku)
-                        if cand is not None:
+                        if cand is not None and (
+                            explicit_mfr_norm is None
+                            or cand.part.manufacturer_norm in (explicit_mfr_norm, "unknown")
+                        ):
                             for offer in cand.offers:
                                 _add(
                                     2,

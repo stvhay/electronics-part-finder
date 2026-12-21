@@ -822,10 +822,18 @@ def test_audit_bom_errata_ack_lifecycle_severity_second_source_and_strict(tmp_pa
         )
         proj_db.upsert_part(pb)
         proj_db.upsert_offer(_make_offer(pb.part_id, provider="digikey", sku="DK-B", stock_qty=100))
-        # Approved alternate provides stocked second source for Part B.
-        pb_alt = _make_part(mfr_norm="acme", mpn="CUSTOM-PMIC-ALT", package_code="QFN-4")
-        db.upsert_part(pb_alt)
-        db.upsert_offer(_make_offer(pb_alt.part_id, provider="mouser", sku="MS-ALT", stock_qty=100))
+        # Approved alternate provides stocked second source for Part B (project-scoped).
+        pb_alt = _make_part(
+            mfr_norm="acme",
+            mpn="CUSTOM-PMIC-ALT",
+            package_code="QFN-4",
+            scope=Scope.PROJECT,
+            is_custom_nda=True,
+        )
+        proj_db.upsert_part(pb_alt)
+        proj_db.upsert_offer(
+            _make_offer(pb_alt.part_id, provider="mouser", sku="MS-ALT", stock_qty=100)
+        )
         upsert_pinmap(
             proj_db,
             _make_pinmap(
@@ -1677,3 +1685,140 @@ def test_audit_glue_r2_same_line_dual_supply_max_only_and_mfr_mismatch(
         assert "<= 1.8 V" in v_err[0].message
     finally:
         db.close()
+
+
+def test_audit_and_alternates_r2_isolation_mfr_lcsc_and_approved_mfr(tmp_path: Path) -> None:
+    gdb = _new_db(tmp_path / "kb.sqlite")
+    pdb = _new_db(tmp_path / "local.sqlite")
+    try:
+        # 1. Global placeholder AA101 (Acme) with I2C claim 0x50 + offer
+        pub_aa = _make_part(
+            mfr_norm="acme",
+            mfr_display="Acme",
+            mpn="AA101",
+            category="power_ics",
+            package_code="QFN-8",
+        )
+        gdb.upsert_part(pub_aa)
+        gdb.upsert_offer(_make_offer(pub_aa.part_id, sku="DK-PUB", stock_qty=100))
+        gdb.insert_claim(
+            _make_claim(
+                pub_aa.base_electrical_key,
+                "i2c_address",
+                {"value": "0x50"},
+                value_type=ValueType.ENUM,
+            )
+        )
+        # 2. Empty project-scoped AA101 (no offers, no claims)
+        priv_aa = _make_part(
+            mfr_norm="acme",
+            mfr_display="Acme",
+            mpn="AA101",
+            category="power_ics",
+            package_code="QFN-8",
+            scope=Scope.PROJECT,
+            is_custom_nda=True,
+        )
+        pdb.upsert_part(priv_aa)
+
+        # 3. Primary part for alternate check where TI AA101 is approved (Acme AA101 is NOT)
+        prim = _make_part(
+            mfr_norm="texas_instruments",
+            mfr_display="Texas Instruments",
+            mpn="PRIM1",
+            category="power_ics",
+            package_code="QFN-8",
+        )
+        gdb.upsert_part(prim)
+
+        # 4. Offline JLCPCB catalog with Acme CC106 (C9101)
+        jlc_cat = _build_jlcpcb_catalog(
+            tmp_path,
+            [
+                (
+                    9101,
+                    "Power Management (PMIC)",
+                    "DC-DC Converters",
+                    "CC106",
+                    "QFN-8",
+                    8,
+                    "Acme",
+                    1,
+                    0,
+                    "Acme buck",
+                    "",
+                    500,
+                    "1-99:0.42",
+                    1766200000,
+                    "{}",
+                    "base",
+                    "{}",
+                    "{}",
+                )
+            ],
+        )
+        try:
+            # Project-scoped AA101 MUST NOT inherit global 0x50 claim -> 0 collisions with U2
+            # TI CC106 with preferred Acme LCSC C9101 MUST NOT resolve Acme offer in audit_bom
+            bom = BomDocument(
+                project_name="r2-audit",
+                lines=[
+                    BomLine(
+                        refdes=["U1"],
+                        mpn="AA101",
+                        manufacturer="Acme",
+                        scope=Scope.PROJECT,
+                        bus_segment="I2C1_1V8",
+                    ),
+                    BomLine(
+                        refdes=["U2"],
+                        mpn="PEER",
+                        bus_segment="I2C1_1V8",
+                        i2c_address="0x50",
+                    ),
+                    BomLine(
+                        refdes=["U3"],
+                        mpn="CC106",
+                        manufacturer="Texas Instruments",
+                        preferred_skus={"lcsc": "C9101"},
+                    ),
+                ],
+            )
+            audit_res = audit_bom(
+                bom,
+                global_db=gdb,
+                project_db=pdb,
+                jlcpcb_catalog=jlc_cat,
+                now=_NOW,
+            )
+            assert RiskFlagCode.I2C_ADDRESS_COLLISION not in {f.code for f in audit_res.all_flags}
+            u3_audit = next(la for la in audit_res.lines if la.line_id == "U3")
+            assert u3_audit.source_providers == []
+
+            # Approving Texas Instruments AA101 MUST NOT mark Acme AA101 as approved
+            prim_line = BomLine(
+                refdes=["U4"],
+                mpn="PRIM1",
+                manufacturer="Texas Instruments",
+                category="power_ics",
+                approved_alternates=[
+                    BomAlternateRef(mpn="AA101", manufacturer="Texas Instruments")
+                ],
+            )
+            alt_res = find_alternates(
+                "PRIM1",
+                global_db=gdb,
+                project_db=pdb,
+                jlcpcb_catalog=jlc_cat,
+                bom_line=prim_line,
+            )
+            acme_cands = [c for c in alt_res.candidates if c.manufacturer_norm == "acme"]
+            assert acme_cands
+            for cand in acme_cands:
+                assert cand.approved is False
+                assert "approved_alternate" not in cand.sources
+        finally:
+            jlc_cat.close()
+    finally:
+        pdb.close()
+        gdb.close()

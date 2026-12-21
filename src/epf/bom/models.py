@@ -38,7 +38,8 @@ _PRIVATE_PATH_RE = re.compile(
     r"\\\\[^\s'\"<>\\]+\\[^\s'\"<>]+|"
     r"(?:^|[\s'\"(,=])(?:/[A-Za-z0-9._-]+){2,}|"
     r"(?:^|[\s'\"(,=])[A-Za-z]:[/\\][^\s'\"<>]+|"
-    r"\.epf[/\\](?:blobs|local\.sqlite)[^\s'\"<>]*)"
+    r"\.epf[/\\](?:blobs|local\.sqlite)[^\s'\"<>]*)",
+    re.IGNORECASE,
 )
 
 
@@ -182,7 +183,19 @@ def _normalize_refdes_value(raw: str | Iterable[Any]) -> list[str]:
         tokens = [str(tok).strip() for tok in raw if str(tok).strip()]
     if not tokens:
         raise ValueError("refdes must contain at least one reference designator")
-    return sorted(set(tokens))
+    seen: set[str] = set()
+    dups: set[str] = set()
+    for tok in tokens:
+        key = tok.upper()
+        if key in seen:
+            dups.add(tok)
+        else:
+            seen.add(key)
+    if dups:
+        raise ValueError(
+            f"Duplicate reference designator(s) within line: {', '.join(sorted(dups))}"
+        )
+    return sorted(tokens)
 
 
 class AttritionRule(EpfModel):

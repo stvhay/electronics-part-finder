@@ -166,9 +166,7 @@ _VENDOR_PUNCT_RE = re.compile(r"[()\[\]{},./\\\-_]+")
 _NON_ASCII_RE = re.compile(r"[^\x20-\x7E]+")
 
 _PRICE_BREAK_RE = re.compile(r"^(\d+)-(\d*):(\d+(?:\.\d+)?)$")
-_PKG_PREFIX_RE = re.compile(
-    r"^(01005|0201|0402|0603|0805|1206|1210|1806|1812|2010|2220|2512)\b"
-)
+_PKG_PREFIX_RE = re.compile(r"^(01005|0201|0402|0603|0805|1206|1210|1806|1812|2010|2220|2512)\b")
 
 _CAP_DESC_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*([pnuµμm])F\b")
 _RES_DESC_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*([mMkKµμu]?)\s*(?:Ω|ω|ohm)\b")
@@ -293,9 +291,8 @@ def requires_jlcpcb_datasheet_headers(url: str | None) -> bool:
     hostname = (parsed.hostname or "").lower()
     path = (parsed.path or "").lower()
     return (
-        (hostname == "jlcpcb.com" or hostname.endswith(".jlcpcb.com"))
-        and "/api/file/downloadbyfilesystemaccessid/" in path
-    )
+        hostname == "jlcpcb.com" or hostname.endswith(".jlcpcb.com")
+    ) and "/api/file/downloadbyfilesystemaccessid/" in path
 
 
 def format_lcsc_code(raw_lcsc: int | str) -> str:
@@ -521,10 +518,7 @@ def parse_price_csv(raw: str | None) -> list[PriceBreak]:
         existing = by_qty.get(qty)
         if existing is None or price < existing:
             by_qty[qty] = price
-    return [
-        PriceBreak(qty=qty, unit_price=by_qty[qty], currency="USD")
-        for qty in sorted(by_qty)
-    ]
+    return [PriceBreak(qty=qty, unit_price=by_qty[qty], currency="USD") for qty in sorted(by_qty)]
 
 
 def parse_attrition_json(raw: str | None) -> dict[str, int]:
@@ -1368,8 +1362,7 @@ def _validate_upstream_sqlite(src_conn: sqlite3.Connection) -> tuple[str, str, s
 
     try:
         meta_rows = {
-            str(r[0]): str(r[1])
-            for r in src_conn.execute("SELECT key, value FROM meta").fetchall()
+            str(r[0]): str(r[1]) for r in src_conn.execute("SELECT key, value FROM meta").fetchall()
         }
     except sqlite3.DatabaseError as exc:
         raise CatalogSyncError(f"Upstream SQLite schema drift reading 'meta': {exc}") from exc
@@ -1386,14 +1379,9 @@ def _validate_upstream_sqlite(src_conn: sqlite3.Connection) -> tuple[str, str, s
     elif "components" in tables:
         comp_table = "components"
     else:
-        raise CatalogSyncError(
-            "Upstream SQLite schema drift: missing 'jlc_components' table."
-        )
+        raise CatalogSyncError("Upstream SQLite schema drift: missing 'jlc_components' table.")
 
-    cols = {
-        str(r[1])
-        for r in src_conn.execute(f"PRAGMA table_info({comp_table})").fetchall()
-    }
+    cols = {str(r[1]) for r in src_conn.execute(f"PRAGMA table_info({comp_table})").fetchall()}
     missing = sorted(_REQUIRED_UPSTREAM_COLUMNS - cols)
     if missing:
         raise CatalogSyncError(
@@ -1410,8 +1398,7 @@ def _validate_upstream_sqlite(src_conn: sqlite3.Connection) -> tuple[str, str, s
 
 def _dump_price_breaks_json(breaks: list[PriceBreak]) -> str:
     payload = [
-        {"qty": pb.qty, "unit_price": str(pb.unit_price), "currency": pb.currency}
-        for pb in breaks
+        {"qty": pb.qty, "unit_price": str(pb.unit_price), "currency": pb.currency} for pb in breaks
     ]
     return orjson.dumps(payload, option=orjson.OPT_SORT_KEYS).decode("utf-8")
 
@@ -1442,10 +1429,17 @@ def _load_price_breaks_json(raw: str) -> list[PriceBreak]:
     return out
 
 
+def _readonly_sqlite_uri(path: Path) -> str:
+    resolved = path.resolve()
+    has_wal_sidecar = Path(f"{resolved}-wal").exists() or Path(f"{resolved}-shm").exists()
+    query = "mode=ro" if has_wal_sidecar else "mode=ro&immutable=1"
+    return f"file:{quote(str(resolved))}?{query}"
+
+
 def _read_existing_meta(catalog_path: Path) -> dict[str, str]:
     if not catalog_path.is_file():
         return {}
-    uri = f"file:{quote(str(catalog_path.resolve()))}?mode=ro"
+    uri = _readonly_sqlite_uri(catalog_path)
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(uri, uri=True)
@@ -1656,7 +1650,7 @@ class JlcpcbCatalogSyncer:
         synced_at: datetime,
         last_source_mtime: datetime | None,
     ) -> CatalogSyncResult:
-        src_uri = f"file:{quote(str(upstream_path.resolve()))}?mode=ro"
+        src_uri = _readonly_sqlite_uri(upstream_path)
         src_conn: sqlite3.Connection | None = None
         dst_conn: sqlite3.Connection | None = None
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1808,17 +1802,14 @@ class JlcpcbCatalogSyncer:
                 price_csv = str(raw_price or "").strip()
                 price_breaks = parse_price_csv(price_csv)
                 price_breaks_json = _dump_price_breaks_json(price_breaks)
-                unit_price_qty1 = (
-                    float(price_breaks[0].unit_price) if price_breaks else None
-                )
+                unit_price_qty1 = float(price_breaks[0].unit_price) if price_breaks else None
                 attrition = parse_attrition_json(raw_attrition)
-                attrition_json = orjson.dumps(
-                    attrition, option=orjson.OPT_SORT_KEYS
-                ).decode("utf-8")
+                attrition_json = orjson.dumps(attrition, option=orjson.OPT_SORT_KEYS).decode(
+                    "utf-8"
+                )
                 moq = max(
                     1,
-                    attrition.get("minPurchaseNum")
-                    or (price_breaks[0].qty if price_breaks else 1),
+                    attrition.get("minPurchaseNum") or (price_breaks[0].qty if price_breaks else 1),
                 )
                 order_multiple = 1
 
@@ -1847,9 +1838,9 @@ class JlcpcbCatalogSyncer:
                 if family_table is None and attrs_dict:
                     # Keep compact attributes for unmaterialized families so queries can inspect.
                     extra_payload["attributes"] = attrs_dict
-                extra_json = orjson.dumps(
-                    extra_payload, option=orjson.OPT_SORT_KEYS
-                ).decode("utf-8")
+                extra_json = orjson.dumps(extra_payload, option=orjson.OPT_SORT_KEYS).decode(
+                    "utf-8"
+                )
 
                 parts_batch.append(
                     (
@@ -2260,7 +2251,7 @@ class JlcpcbCatalog:
                 f"Offline JLCPCB catalog not found at {self.catalog_path}; "
                 "run `epf catalog sync --provider jlcpcb`."
             )
-        uri = f"file:{quote(str(self.catalog_path.resolve()))}?mode=ro"
+        uri = _readonly_sqlite_uri(self.catalog_path)
         conn = sqlite3.connect(uri, uri=True)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON;")
