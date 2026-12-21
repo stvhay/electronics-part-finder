@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -36,7 +35,7 @@ from epf.core.units import (
     derive_base_electrical_key,
     normalize_mpn,
 )
-from epf.sourcing.arrow import scrub_provider_payload, scrub_provider_text
+from epf.sourcing.arrow import redact_http_logs, scrub_provider_payload, scrub_provider_text
 from epf.sourcing.base import (
     MissingCredentialsError,
     PartCandidate,
@@ -70,50 +69,6 @@ _STORE_CURRENCY: dict[str, str] = {
 }
 
 _API_KEY_QUERY_RE = re.compile(r"(callInfo\.apiKey=|apiKey=)[^&\s'\"\)\]]+", re.IGNORECASE)
-
-
-class _FarnellApiKeyRedactionFilter(logging.Filter):
-    """Ensure httpx/httpcore logs never expose Farnell ``callInfo.apiKey=...`` queries."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str) and "apikey=" in record.msg.lower():
-            record.msg = sanitize_farnell_text(record.msg)
-        if record.args:
-            if isinstance(record.args, tuple):
-                changed = False
-                new_args: list[Any] = []
-                for arg in record.args:
-                    text = str(arg)
-                    if "apikey=" in text.lower():
-                        new_args.append(sanitize_farnell_text(text))
-                        changed = True
-                    else:
-                        new_args.append(arg)
-                if changed:
-                    record.args = tuple(new_args)
-            elif isinstance(record.args, dict):
-                changed = False
-                new_dict: dict[str, Any] = {}
-                for k, val in record.args.items():
-                    text = str(val)
-                    if "apikey=" in text.lower():
-                        new_dict[k] = sanitize_farnell_text(text)
-                        changed = True
-                    else:
-                        new_dict[k] = val
-                if changed:
-                    record.args = new_dict
-        return True
-
-
-def _install_http_log_redaction() -> None:
-    for logger_name in ("httpx", "httpcore"):
-        log = logging.getLogger(logger_name)
-        if not any(isinstance(f, _FarnellApiKeyRedactionFilter) for f in log.filters):
-            log.addFilter(_FarnellApiKeyRedactionFilter())
-
-
-_install_http_log_redaction()
 
 
 def sanitize_farnell_text(text: str, secret: str | None = None) -> str:
@@ -320,11 +275,12 @@ class FarnellAdapter:
             "callInfo.responseDataFormat": "JSON",
         }
         try:
-            resp = self._http.get(
-                self.base_url,
-                params=params,
-                headers={"Accept": "application/json"},
-            )
+            with redact_http_logs([secret_raw]):
+                resp = self._http.get(
+                    self.base_url,
+                    params=params,
+                    headers={"Accept": "application/json"},
+                )
         except httpx.HTTPError as exc:
             raise UpstreamError(
                 FARNELL_PROVIDER,
@@ -598,27 +554,23 @@ class FarnellAdapter:
             elif cand.part.mpn_norm == ident_norm:
                 mpn_matches.append(cand)
 
+        all_mfrs = {c.part.manufacturer_norm for c in sku_matches} | {
+            c.part.manufacturer_norm for c in mpn_matches
+        }
+        if len(all_mfrs) > 1:
+            raise PartNotFoundError(
+                FARNELL_PROVIDER,
+                ident,
+                detail=(
+                    f"Ambiguous multi-manufacturer match on Farnell for {ident!r} "
+                    f"({', '.join(sorted(all_mfrs))})."
+                ),
+            )
+
         if sku_matches:
-            mfrs = {c.part.manufacturer_norm for c in sku_matches}
-            if len(mfrs) > 1:
-                raise PartNotFoundError(
-                    FARNELL_PROVIDER,
-                    ident,
-                    detail=f"Ambiguous multi-manufacturer SKU match on Farnell for {ident!r}.",
-                )
             return sku_matches[0]
 
         if mpn_matches:
-            mfrs = {c.part.manufacturer_norm for c in mpn_matches}
-            if len(mfrs) > 1:
-                raise PartNotFoundError(
-                    FARNELL_PROVIDER,
-                    ident,
-                    detail=(
-                        f"Ambiguous multi-manufacturer MPN match on Farnell for {ident!r} "
-                        f"({', '.join(sorted(mfrs))})."
-                    ),
-                )
             return mpn_matches[0]
 
         self.budgeter.record_negative_cache(

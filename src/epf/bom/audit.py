@@ -98,6 +98,43 @@ _PROTOCOL_PIN_HINTS: dict[str, tuple[str, ...]] = {
 _IO_DOMAIN_HINTS: tuple[str, ...] = ("VDDIO", "VIO", "IO", "DVDD", "I2C", "SPI", "UART")
 
 
+def _normalize_line_identity(mpn: str, manufacturer: str | None) -> tuple[str, str | None]:
+    """Parse and validate canonical ``<manufacturer>:<mpn>`` prefixes on BOM lines."""
+    raw_mpn = mpn.strip()
+    mfg_disp = (manufacturer or "").strip()
+
+    if ":" not in raw_mpn:
+        return raw_mpn, (mfg_disp or None)
+
+    prefix, suffix = raw_mpn.split(":", 1)
+    prefix_clean = prefix.strip()
+    suffix_clean = suffix.strip()
+    if not prefix_clean or not suffix_clean or not normalize_mpn(suffix_clean):
+        raise ValueError(
+            f"Malformed canonical part key {raw_mpn!r}; expected '<manufacturer>:<mpn>'."
+        )
+
+    prefix_norm = canonicalize_manufacturer(prefix_clean)
+    if prefix_norm == "unknown":
+        raise ValueError(
+            f"Invalid manufacturer prefix in canonical key {raw_mpn!r}; "
+            "provide a concrete manufacturer name."
+        )
+
+    if mfg_disp:
+        mfg_norm = canonicalize_manufacturer(mfg_disp)
+        if mfg_norm != "unknown" and mfg_norm != prefix_norm:
+            raise ValueError(
+                f"Conflicting manufacturer for BOM line {raw_mpn!r}: "
+                f"key prefix specifies {prefix_norm!r} but manufacturer is {mfg_norm!r}."
+            )
+        resolved_mfg = mfg_disp if mfg_norm != "unknown" else prefix_clean
+    else:
+        resolved_mfg = prefix_clean
+
+    return suffix_clean, resolved_mfg
+
+
 def _resolve_line_artifacts(
     line: BomLine,
     *,
@@ -106,10 +143,11 @@ def _resolve_line_artifacts(
     jlcpcb_catalog: JlcpcbCatalog | None = None,
 ) -> tuple[CanonicalPart, list[DistributorOffer], list[SpecClaim], bool]:
     """Resolve part, offers, and active claims strictly isolated by line scope."""
+    resolved_mpn, resolved_mfg = _normalize_line_identity(line.mpn, line.manufacturer)
     is_project = line.scope == Scope.PROJECT
     primary, offers, claims = collect_part_artifacts_readonly(
-        line.mpn,
-        manufacturer=line.manufacturer,
+        resolved_mpn,
+        manufacturer=resolved_mfg,
         global_db=None if is_project else global_db,
         project_db=project_db if is_project else None,
         jlcpcb_catalog=None if is_project else jlcpcb_catalog,
@@ -118,20 +156,14 @@ def _resolve_line_artifacts(
     found_in_store = primary is not None
 
     if primary is None:
-        raw_mpn = line.mpn.strip()
-        mfg_disp = (line.manufacturer or "").strip()
-        if not mfg_disp and ":" in raw_mpn:
-            prefix, suffix = raw_mpn.split(":", 1)
-            if prefix.strip() and suffix.strip():
-                mfg_disp = prefix.strip()
-                raw_mpn = suffix.strip()
+        mfg_disp = resolved_mfg or ""
         mfg_norm = canonicalize_manufacturer(mfg_disp) if mfg_disp else "unknown"
-        mpn_norm = normalize_mpn(raw_mpn)
+        mpn_norm = normalize_mpn(resolved_mpn)
         primary = CanonicalPart(
             manufacturer_norm=mfg_norm,
             manufacturer_display=mfg_disp or "unknown",
             mpn_norm=mpn_norm,
-            mpn_display=raw_mpn,
+            mpn_display=resolved_mpn,
             base_electrical_key=derive_base_electrical_key(mfg_norm, mpn_norm, line.category),
             category=line.category,
             package_code=line.package_code,

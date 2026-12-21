@@ -39,7 +39,7 @@ from epf.core.units import (
     derive_base_electrical_key,
     normalize_mpn,
 )
-from epf.sourcing.arrow import scrub_provider_payload, scrub_provider_text
+from epf.sourcing.arrow import redact_http_logs, scrub_provider_payload, scrub_provider_text
 from epf.sourcing.base import (
     MissingCredentialsError,
     PartCandidate,
@@ -462,26 +462,28 @@ class NexarAdapter:
                 assert file_tok is not None
                 return file_tok.access_token
 
+        oauth_secrets = [client_id.reveal(), client_secret.reveal(), *self._seen_tokens]
         try:
-            resp = self._http.post(
-                self.token_url,
-                data={
-                    "grant_type": "client_credentials",
-                    "client_id": client_id.reveal(),
-                    "client_secret": client_secret.reveal(),
-                    "scope": "supply.domain",
-                },
-                headers={
-                    "Accept": "application/json",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-            )
+            with redact_http_logs(oauth_secrets):
+                resp = self._http.post(
+                    self.token_url,
+                    data={
+                        "grant_type": "client_credentials",
+                        "client_id": client_id.reveal(),
+                        "client_secret": client_secret.reveal(),
+                        "scope": "supply.domain",
+                    },
+                    headers={
+                        "Accept": "application/json",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
         except httpx.HTTPError as exc:
             raise UpstreamError(
                 NEXAR_PROVIDER,
                 _sanitize_text(
                     f"Nexar OAuth2 token request failed: {exc.__class__.__name__}",
-                    [client_id.reveal(), client_secret.reveal()],
+                    oauth_secrets,
                 ),
             ) from None
 
@@ -506,18 +508,59 @@ class NexarAdapter:
                 status_code=resp.status_code,
             ) from None
 
-        access_token = str(body.get("access_token") or "") if isinstance(body, dict) else ""
-        if not access_token:
+        if not isinstance(body, dict):
             raise UpstreamError(
                 NEXAR_PROVIDER,
-                "Nexar OAuth2 response omitted access_token.",
+                "Nexar OAuth2 endpoint returned unexpected non-object response.",
                 status_code=resp.status_code,
             )
 
-        expires_in = int(body.get("expires_in") or 3600)
+        raw_access_token = body.get("access_token")
+        if not isinstance(raw_access_token, str) or not raw_access_token.strip():
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                "Nexar OAuth2 response omitted or contained invalid access_token.",
+                status_code=resp.status_code,
+            )
+        access_token = raw_access_token.strip()
+
+        raw_expires_in = body.get("expires_in")
+        if raw_expires_in is None:
+            expires_in = 3600
+        elif isinstance(raw_expires_in, bool) or not isinstance(raw_expires_in, (int, str)):
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                "Nexar OAuth2 response contained invalid expires_in.",
+                status_code=resp.status_code,
+            )
+        else:
+            try:
+                expires_in = int(raw_expires_in)
+            except (TypeError, ValueError):
+                raise UpstreamError(
+                    NEXAR_PROVIDER,
+                    "Nexar OAuth2 response contained invalid expires_in.",
+                    status_code=resp.status_code,
+                ) from None
+            if expires_in <= 0:
+                raise UpstreamError(
+                    NEXAR_PROVIDER,
+                    "Nexar OAuth2 response contained invalid expires_in.",
+                    status_code=resp.status_code,
+                )
+
+        try:
+            expires_at = self._now() + timedelta(seconds=expires_in)
+        except OverflowError:
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                "Nexar OAuth2 response contained invalid expires_in.",
+                status_code=resp.status_code,
+            ) from None
+
         cached = _CachedToken(
             access_token=SecretValue(access_token),
-            expires_at=self._now() + timedelta(seconds=expires_in),
+            expires_at=expires_at,
         )
         self._cached_token = cached
         self._save_token_to_file(cached)
@@ -538,19 +581,20 @@ class NexarAdapter:
         self._seen_tokens.add(token.reveal())
         secrets = [client_id.reveal(), client_secret.reveal(), *self._seen_tokens]
 
-        def _post(tok: SecretValue) -> httpx.Response:
-            return self._http.post(
-                self.base_url,
-                json={"query": query, "variables": variables},
-                headers={
-                    "Authorization": f"Bearer {tok.reveal()}",
-                    "Accept": "application/json",
-                    "Content-Type": "application/json",
-                },
-            )
+        def _post(tok: SecretValue, active_secrets: Sequence[str]) -> httpx.Response:
+            with redact_http_logs(active_secrets):
+                return self._http.post(
+                    self.base_url,
+                    json={"query": query, "variables": variables},
+                    headers={
+                        "Authorization": f"Bearer {tok.reveal()}",
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                    },
+                )
 
         try:
-            resp = _post(token)
+            resp = _post(token, secrets)
         except httpx.HTTPError as exc:
             raise UpstreamError(
                 NEXAR_PROVIDER,
@@ -560,9 +604,9 @@ class NexarAdapter:
         if resp.status_code == 401:
             token = self._get_access_token(client_id, client_secret, force_refresh=True)
             self._seen_tokens.add(token.reveal())
-            secrets.append(token.reveal())
+            secrets = [client_id.reveal(), client_secret.reveal(), *self._seen_tokens]
             try:
-                resp = _post(token)
+                resp = _post(token, secrets)
             except httpx.HTTPError as exc:
                 raise UpstreamError(
                     NEXAR_PROVIDER,
@@ -879,30 +923,25 @@ class NexarAdapter:
             elif cand.part.mpn_norm == req_mpn_norm:
                 mpn_matches.append(cand)
 
+        all_mfrs = {c.part.manufacturer_norm for c, _ in sku_matches} | {
+            c.part.manufacturer_norm for c in mpn_matches
+        }
+        if len(all_mfrs) > 1:
+            return (
+                None,
+                [],
+                (
+                    f"Ambiguous multi-manufacturer match on Nexar for {ident!r} "
+                    f"({', '.join(sorted(all_mfrs))})."
+                ),
+                True,
+            )
+
         if sku_matches:
-            mfrs = {c.part.manufacturer_norm for c, _ in sku_matches}
-            if len(mfrs) > 1:
-                return (
-                    None,
-                    [],
-                    f"Ambiguous multi-manufacturer SKU match on Nexar for {ident!r}.",
-                    True,
-                )
             cand0, offers0 = sku_matches[0]
             return cand0, offers0, None, False
 
         if mpn_matches:
-            mfrs = {c.part.manufacturer_norm for c in mpn_matches}
-            if len(mfrs) > 1:
-                return (
-                    None,
-                    [],
-                    (
-                        f"Ambiguous multi-manufacturer MPN match on Nexar for {ident!r} "
-                        f"({', '.join(sorted(mfrs))})."
-                    ),
-                    True,
-                )
             return mpn_matches[0], list(mpn_matches[0].offers), None, False
 
         return None, [], f"No exact MPN or SKU match on Nexar for {ident!r}.", False

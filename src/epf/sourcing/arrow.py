@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -74,7 +76,22 @@ _LEAD_TIME_RE = re.compile(
 )
 
 
-def _expand_secret_variants(secrets: Sequence[str], *, min_len: int = 4) -> list[str]:
+_ACTIVE_HTTP_SECRETS: ContextVar[tuple[str, ...]] = ContextVar(
+    "epf_active_http_secrets",
+    default=(),
+)
+_HTTP_LOG_LOGGER_NAMES: tuple[str, ...] = (
+    "httpx",
+    "httpcore",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+    "httpcore.socks",
+)
+
+
+def _expand_secret_variants(secrets: Sequence[str], *, min_len: int = 1) -> list[str]:
     """Expand credentials into raw, quote, and quote_plus variants (longest first)."""
     variants: list[str] = []
     seen: set[str] = set()
@@ -93,7 +110,7 @@ def scrub_provider_text(
     text: str,
     secrets: Sequence[str] = (),
     *,
-    min_secret_len: int = 4,
+    min_secret_len: int = 1,
 ) -> str:
     """Redact query/bearer tokens and literal/URL-encoded credential strings from text."""
     cleaned = _CRED_QUERY_RE.sub(r"\1[REDACTED]", text)
@@ -109,9 +126,10 @@ def scrub_provider_payload(
     secrets: Sequence[str] = (),
     *,
     drop_sensitive_keys: bool = True,
+    min_secret_len: int = 1,
 ) -> Any:
     """Recursively scrub credentials across dict keys and string values before model creation."""
-    variants = _expand_secret_variants(secrets, min_len=4)
+    variants = _expand_secret_variants(secrets, min_len=min_secret_len)
 
     def _scrub_str(val: str) -> str:
         cleaned = _CRED_QUERY_RE.sub(r"\1[REDACTED]", val)
@@ -148,56 +166,86 @@ class _ArrowSecretRedactionFilter(logging.Filter):
     """Ensure httpx/httpcore logs never expose provider API keys, logins, or bearer tokens."""
 
     @staticmethod
-    def _needs_scrub(text: str) -> bool:
-        low = text.lower()
-        return any(
-            marker in low
-            for marker in (
-                "apikey=",
-                "api_key=",
-                "login=",
-                "bearer ",
-                "access_token=",
-                "client_secret=",
-            )
+    def _scrub_arg(arg: Any, active_secrets: tuple[str, ...]) -> tuple[Any, bool]:
+        if arg is None or isinstance(arg, (int, float, bool)):
+            return arg, False
+        text = (
+            arg.decode("utf-8", errors="replace")
+            if isinstance(arg, (bytes, bytearray))
+            else str(arg)
         )
+        scrubbed = scrub_provider_text(text, active_secrets, min_secret_len=1)
+        if scrubbed != text:
+            return scrubbed, True
+        return arg, False
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str) and self._needs_scrub(record.msg):
-            record.msg = scrub_provider_text(record.msg)
+        active_secrets = _ACTIVE_HTTP_SECRETS.get()
+
         if record.args:
             if isinstance(record.args, tuple):
                 changed = False
                 new_args: list[Any] = []
                 for arg in record.args:
-                    text = str(arg)
-                    if self._needs_scrub(text):
-                        new_args.append(scrub_provider_text(text))
-                        changed = True
-                    else:
-                        new_args.append(arg)
+                    scrubbed_arg, did_change = self._scrub_arg(arg, active_secrets)
+                    new_args.append(scrubbed_arg)
+                    changed = changed or did_change
                 if changed:
                     record.args = tuple(new_args)
             elif isinstance(record.args, dict):
                 changed = False
                 new_dict: dict[str, Any] = {}
                 for k, val in record.args.items():
-                    text = str(val)
-                    if self._needs_scrub(text):
-                        new_dict[k] = scrub_provider_text(text)
-                        changed = True
-                    else:
-                        new_dict[k] = val
+                    scrubbed_val, did_change = self._scrub_arg(val, active_secrets)
+                    new_dict[k] = scrubbed_val
+                    changed = changed or did_change
                 if changed:
                     record.args = new_dict
+
+            try:
+                rendered = record.getMessage()
+            except Exception:
+                if isinstance(record.msg, str):
+                    record.msg = scrub_provider_text(record.msg, active_secrets, min_secret_len=1)
+            else:
+                scrubbed_rendered = scrub_provider_text(rendered, active_secrets, min_secret_len=1)
+                if scrubbed_rendered != rendered:
+                    record.msg = scrubbed_rendered
+                    record.args = None
+        elif isinstance(record.msg, str):
+            scrubbed_msg = scrub_provider_text(record.msg, active_secrets, min_secret_len=1)
+            if scrubbed_msg != record.msg:
+                record.msg = scrubbed_msg
+        elif record.msg is not None:
+            text = str(record.msg)
+            scrubbed_msg = scrub_provider_text(text, active_secrets, min_secret_len=1)
+            if scrubbed_msg != text:
+                record.msg = scrubbed_msg
         return True
 
 
 def _install_http_log_redaction() -> None:
-    for logger_name in ("httpx", "httpcore"):
+    names = set(_HTTP_LOG_LOGGER_NAMES)
+    for existing_name in list(logging.Logger.manager.loggerDict):
+        if existing_name.startswith(("httpx.", "httpcore.")):
+            names.add(existing_name)
+    for logger_name in names:
         log = logging.getLogger(logger_name)
         if not any(isinstance(f, _ArrowSecretRedactionFilter) for f in log.filters):
             log.addFilter(_ArrowSecretRedactionFilter())
+
+
+@contextmanager
+def redact_http_logs(secrets: Sequence[str]) -> Iterator[None]:
+    """Bind active request secrets for httpx/httpcore log redaction within this context."""
+    _install_http_log_redaction()
+    existing = _ACTIVE_HTTP_SECRETS.get()
+    merged = tuple(dict.fromkeys([*existing, *(s for s in secrets if s)]))
+    token = _ACTIVE_HTTP_SECRETS.set(merged)
+    try:
+        yield
+    finally:
+        _ACTIVE_HTTP_SECRETS.reset(token)
 
 
 _install_http_log_redaction()
@@ -431,11 +479,12 @@ class ArrowAdapter:
             **params,
         }
         try:
-            resp = self._http.get(
-                f"{self.base_url}{path}",
-                params=query_params,
-                headers={"Accept": "application/json"},
-            )
+            with redact_http_logs(raw_secrets):
+                resp = self._http.get(
+                    f"{self.base_url}{path}",
+                    params=query_params,
+                    headers={"Accept": "application/json"},
+                )
         except httpx.HTTPError as exc:
             raise UpstreamError(
                 ARROW_PROVIDER,
@@ -749,27 +798,23 @@ class ArrowAdapter:
             elif cand.part.mpn_norm == ident_norm:
                 mpn_matches.append(cand)
 
+        all_mfrs = {c.part.manufacturer_norm for c, _ in sku_matches} | {
+            c.part.manufacturer_norm for c in mpn_matches
+        }
+        if len(all_mfrs) > 1:
+            raise PartNotFoundError(
+                ARROW_PROVIDER,
+                ident,
+                detail=(
+                    f"Ambiguous multi-manufacturer match on Arrow for {ident!r} "
+                    f"({', '.join(sorted(all_mfrs))})."
+                ),
+            )
+
         if sku_matches:
-            mfrs = {c.part.manufacturer_norm for c, _ in sku_matches}
-            if len(mfrs) > 1:
-                raise PartNotFoundError(
-                    ARROW_PROVIDER,
-                    ident,
-                    detail=f"Ambiguous multi-manufacturer SKU match on Arrow for {ident!r}.",
-                )
             return sku_matches[0]
 
         if mpn_matches:
-            mfrs = {c.part.manufacturer_norm for c in mpn_matches}
-            if len(mfrs) > 1:
-                raise PartNotFoundError(
-                    ARROW_PROVIDER,
-                    ident,
-                    detail=(
-                        f"Ambiguous multi-manufacturer MPN match on Arrow for {ident!r} "
-                        f"({', '.join(sorted(mfrs))})."
-                    ),
-                )
             return mpn_matches[0], list(mpn_matches[0].offers)
 
         self.budgeter.record_negative_cache(
@@ -917,6 +962,7 @@ __all__ = [
     "ArrowAdapter",
     "normalize_arrow_lifecycle",
     "normalize_arrow_packaging",
+    "redact_http_logs",
     "sanitize_arrow_text",
     "scrub_provider_payload",
     "scrub_provider_text",

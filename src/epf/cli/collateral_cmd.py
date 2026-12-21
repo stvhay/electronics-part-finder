@@ -356,7 +356,7 @@ def collateral_list(
             manufacturer=manufacturer,
             global_db=global_db,
             project_db=project_db,
-            require_canonical=False,
+            require_canonical=True,
         )
         items = list_collateral(
             global_db,

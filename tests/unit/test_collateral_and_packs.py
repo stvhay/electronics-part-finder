@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import io
 import json
+import sqlite3
 import tarfile
 from pathlib import Path
 from typing import Any
@@ -1855,3 +1856,482 @@ def test_f9_unresolved_errata_identity_lifecycle_and_bom_strict_gate(
         )
         assert any(f.code == RiskFlagCode.ERRATA_UNACKNOWLEDGED for f in ti_rep.all_flags)
         assert not ti_rep.ok
+
+
+# =============================================================================
+# Verify-M7c R2 Closure Tests: F2, F4, F9
+# =============================================================================
+
+
+@pytest.mark.parametrize("fmt", ["json", "tar.gz"])
+@pytest.mark.parametrize(
+    ("provider", "fixture_name"),
+    [
+        ("arrow", "search_buck.json"),
+        ("nexar", "multi_match_imu.json"),
+        ("farnell", "search_mcu.json"),
+    ],
+)
+def test_f2_r2_ancillary_fields_and_containers_rejected_across_all_value_types(
+    tmp_path: Path,
+    fmt: str,
+    provider: str,
+    fixture_name: str,
+) -> None:
+    """F2 R2: Reject opaque payloads/non-strings in ancillary fields across all ValueTypes."""
+    fixtures_dir = Path(__file__).resolve().parents[1] / "fixtures" / "sourcing"
+    dist_payload = json.loads((fixtures_dir / provider / fixture_name).read_text(encoding="utf-8"))
+    base_key = "stmicroelectronics:STM32U575RIT6"
+    writer = _write_json_pack if fmt == "json" else _write_tar_pack
+
+    def _claim_dict(vtype: ValueType, vjson: dict[str, Any], *, idx: int) -> dict[str, Any]:
+        return SpecClaim(
+            claim_id=f"cl-f2r2-{vtype.value}-{idx}",
+            scope=Scope.GLOBAL,
+            subject_key=base_key,
+            package_code="LQFP-64",
+            attr_key=f"attr_{vtype.value}_{idx}",
+            value_type=vtype,
+            value_json=vjson,
+            source_tier=SourceTier.DATASHEET_VERIFIED,
+            source_ref=SourceRef(source_doc_sha256="a" * 64, page_num=5),
+            extractor_id="test-extractor",
+            verification_status=VerificationStatus.HUMAN_VERIFIED,
+        ).model_dump(mode="json")
+
+    base_value_jsons: dict[ValueType, tuple[dict[str, Any], tuple[str, ...]]] = {
+        ValueType.SCALAR: ({"value": 3.3, "unit": "V"}, ("note",)),
+        ValueType.RANGE: ({"min": 1.71, "max": 3.6, "unit": "V"}, ("note",)),
+        ValueType.BOOL: ({"value": True}, ("note",)),
+        ValueType.ENUM: ({"value": "LQFP-64"}, ("note",)),
+        ValueType.LIST: ({"values": ["UART", "SPI"]}, ("note", "unit")),
+        ValueType.CURVE: ({"points": [[0.1, 0.85], [0.5, 0.92]]}, ("note", "x_unit", "y_unit")),
+        ValueType.TABLE: (
+            {"headers": ["mode", "idd_ua"], "rows": [["run", 1200], ["stop", 2]]},
+            ("note",),
+        ),
+    }
+
+    dst_db = _new_db(tmp_path / "dst_f2r2.sqlite")
+    case_idx = 0
+    for vtype, (valid_base, ancillary_keys) in base_value_jsons.items():
+        for anc_key in ancillary_keys:
+            for bad_val in (dist_payload, [dist_payload]):
+                case_idx += 1
+                bad_vjson = {**valid_base, anc_key: bad_val}
+
+                # 1. Export rejects it from DB.
+                src_db = _new_db(tmp_path / f"src_{case_idx}.sqlite")
+                src_db.upsert_part(_make_part())
+                src_db.insert_claim(
+                    SpecClaim(
+                        claim_id=f"cl-exp-{case_idx}",
+                        scope=Scope.GLOBAL,
+                        subject_key=base_key,
+                        package_code="LQFP-64",
+                        attr_key=f"attr_{case_idx}",
+                        value_type=vtype,
+                        value_json=bad_vjson,
+                        source_tier=SourceTier.DATASHEET_VERIFIED,
+                        source_ref=SourceRef(source_doc_sha256="a" * 64, page_num=5),
+                        extractor_id="test-extractor",
+                        verification_status=VerificationStatus.HUMAN_VERIFIED,
+                    )
+                )
+                with pytest.raises(ToSViolationError):
+                    export_spec_pack(src_db, tmp_path / f"exp_{case_idx}.{fmt}", pack_format=fmt)
+                src_db.close()
+
+                # 2. Verify and import reject crafted valid-checksum pack.
+                crafted = writer(
+                    tmp_path / f"crafted_{case_idx}.{fmt}",
+                    {
+                        "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                        "claims": [_claim_dict(vtype, bad_vjson, idx=case_idx)],
+                    },
+                )
+                with pytest.raises(ToSViolationError):
+                    verify_spec_pack(crafted)
+                with pytest.raises(ToSViolationError):
+                    import_spec_pack(crafted, dst_db)
+
+            # Non-string scalar ancillary value rejected with PackIntegrityError.
+            case_idx += 1
+            non_str_vjson = {**valid_base, anc_key: 12345}
+            crafted_non_str = writer(
+                tmp_path / f"nonstr_{case_idx}.{fmt}",
+                {
+                    "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                    "claims": [_claim_dict(vtype, non_str_vjson, idx=case_idx)],
+                },
+            )
+            with pytest.raises(PackIntegrityError):
+                verify_spec_pack(crafted_non_str)
+            with pytest.raises(PackIntegrityError):
+                import_spec_pack(crafted_non_str, dst_db)
+
+            # Private path in ancillary string rejected with NdaPackExportError.
+            case_idx += 1
+            priv_vjson = {**valid_base, anc_key: "/Users/alice/nda/datasheet.pdf"}
+            crafted_priv = writer(
+                tmp_path / f"priv_{case_idx}.{fmt}",
+                {
+                    "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                    "claims": [_claim_dict(vtype, priv_vjson, idx=case_idx)],
+                },
+            )
+            with pytest.raises(NdaPackExportError):
+                verify_spec_pack(crafted_priv)
+            with pytest.raises(NdaPackExportError):
+                import_spec_pack(crafted_priv, dst_db)
+
+    # Also check crafted non-string/container 'unit' on SCALAR and RANGE.
+    for vtype, bad_vjson in (
+        (ValueType.SCALAR, {"value": 3.3, "unit": dist_payload}),
+        (ValueType.RANGE, {"min": 1.8, "max": 3.6, "unit": dist_payload}),
+        (ValueType.LIST, {"values": ["UART", dist_payload]}),
+        (ValueType.TABLE, {"headers": ["k"], "rows": [[dist_payload]]}),
+        (ValueType.TABLE, {"headers": ["k"], "rows": [{"k": dist_payload}]}),
+        (ValueType.TABLE, {"headers": ["offers"], "rows": [{"offers": "cheap"}]}),
+    ):
+        case_idx += 1
+        raw_claim = _claim_dict(ValueType.BOOL, {"value": True}, idx=case_idx)
+        raw_claim["value_type"] = vtype.value
+        raw_claim["value_json"] = bad_vjson
+        crafted_bad = writer(
+            tmp_path / f"struct_{case_idx}.{fmt}",
+            {
+                "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                "claims": [raw_claim],
+            },
+        )
+        with pytest.raises((ToSViolationError, PackIntegrityError)):
+            verify_spec_pack(crafted_bad)
+        with pytest.raises((ToSViolationError, PackIntegrityError)):
+            import_spec_pack(crafted_bad, dst_db)
+
+    # Valid scalar annotations & flat engineering arrays/tables/curves succeed round-trip.
+    valid_db = _new_db(tmp_path / "valid_f2r2.sqlite")
+    valid_db.upsert_part(_make_part())
+    valid_claims: list[tuple[ValueType, dict[str, Any]]] = [
+        (ValueType.SCALAR, {"value": 3.3, "unit": "V", "note": "Nominal rail"}),
+        (ValueType.RANGE, {"min": 1.71, "max": 3.6, "unit": "V", "note": "VDD range"}),
+        (ValueType.BOOL, {"value": True, "note": "5V tolerant"}),
+        (ValueType.ENUM, {"value": "LQFP-64", "note": "ECOPACK2"}),
+        (ValueType.LIST, {"values": ["UART", "SPI", "I2C"], "unit": "bus", "note": "Peripherals"}),
+        (
+            ValueType.CURVE,
+            {"points": [[0.1, 0.85], [0.5, 0.92]], "x_unit": "A", "y_unit": "1", "note": "25C"},
+        ),
+        (
+            ValueType.TABLE,
+            {
+                "headers": ["mode", "idd_ua"],
+                "rows": [["run", 1200], ["stop", 2]],
+                "note": "Typical 3.3V",
+            },
+        ),
+    ]
+    for i, (vt, vj) in enumerate(valid_claims):
+        valid_db.insert_claim(
+            SpecClaim(
+                claim_id=f"cl-valid-{i}",
+                scope=Scope.GLOBAL,
+                subject_key=base_key,
+                package_code="LQFP-64",
+                attr_key=f"valid_attr_{i}",
+                value_type=vt,
+                value_json=vj,
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+                source_ref=SourceRef(source_doc_sha256="b" * 64, page_num=10 + i),
+                extractor_id="test-extractor",
+                verification_status=VerificationStatus.HUMAN_VERIFIED,
+            )
+        )
+    valid_pack = tmp_path / f"valid_all_types.{fmt}"
+    exp = export_spec_pack(valid_db, valid_pack, pack_format=fmt)
+    assert exp.counts["claims"] == len(valid_claims)
+    assert verify_spec_pack(valid_pack).ok is True
+    imp = import_spec_pack(valid_pack, dst_db)
+    assert imp.imported["claims"] == len(valid_claims)
+
+    valid_db.close()
+    dst_db.close()
+
+
+def test_f4_r2_rollback_preserves_concurrent_openness_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4 R2: Failed import rollback never unlinks an independently created OpennessStore DB."""
+    from epf.silicon_truth import spec_pack as sp_mod
+
+    base_key = "stmicroelectronics:STM32U575RIT6"
+    pack_path = _write_json_pack(
+        tmp_path / "concurrent_pack.json",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "claims": [_make_claim(base_key, "idd_run_a", 0.012, "A").model_dump(mode="json")],
+            "pinmaps": [_make_pinmap(base_key).model_dump(mode="json")],
+            "openness_overrides": [
+                OpennessOverride(
+                    identifier="STM32U575RIT6",
+                    openness_class=OpennessClass.OPEN_NO_BLOB,
+                    evidence_url_or_ref="https://example.invalid/imported",
+                ).model_dump(mode="json")
+            ],
+        },
+    )
+
+    # Case 1: Separate writer creates & commits OpennessStore at KB BEGIN IMMEDIATE,
+    # and a SQLite BEFORE INSERT trigger aborts the claim insert.
+    dst_db = _new_db(tmp_path / "dst_concurrent_1.sqlite")
+    openness_path = tmp_path / "concurrent_openness_1.sqlite"
+    assert not openness_path.exists()
+
+    dst_db.connection.execute(
+        """
+        CREATE TRIGGER abort_claim_insert
+        BEFORE INSERT ON spec_claims
+        BEGIN
+            SELECT RAISE(ABORT, 'simulated claim insert failure');
+        END
+        """
+    )
+
+    writer_ran = False
+
+    def _trace_cb(sql: str) -> None:
+        nonlocal writer_ran
+        if not writer_ran and sql.strip().upper() == "BEGIN IMMEDIATE":
+            writer_ran = True
+            with OpennessStore(openness_path) as other_writer:
+                other_writer.put_override(
+                    OpennessOverride(
+                        identifier="CONCURRENT_WRITER_PART",
+                        openness_class=OpennessClass.OPEN_NO_BLOB,
+                        evidence_url_or_ref="https://example.invalid/concurrent-writer",
+                    )
+                )
+
+    dst_db.connection.set_trace_callback(_trace_cb)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="simulated claim insert failure"):
+            import_spec_pack(pack_path, dst_db, openness_db_path=openness_path, dry_run=False)
+    finally:
+        dst_db.connection.set_trace_callback(None)
+
+    assert writer_ran is True
+    assert dst_db.connection.execute("SELECT COUNT(*) FROM spec_claims").fetchone()[0] == 0
+    assert dst_db.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0] == 0
+    assert openness_path.exists()
+    with OpennessStore(openness_path, read_only=True) as check_store:
+        overrides = check_store.list_overrides()
+        assert [ov.identifier for ov in overrides] == ["CONCURRENT_WRITER_PART"]
+        assert check_store.get_override("CONCURRENT_WRITER_PART") is not None
+        assert check_store.get_override("STM32U575RIT6") is None
+    dst_db.close()
+
+    # Case 2: Concurrent writer creates OpennessStore at BEGIN IMMEDIATE AND failure happens
+    # after import opens OpennessStore and begins its own transaction.
+    dst_db2 = _new_db(tmp_path / "dst_concurrent_2.sqlite")
+    openness_path2 = tmp_path / "concurrent_openness_2.sqlite"
+    assert not openness_path2.exists()
+    writer_ran2 = False
+
+    def _trace_cb2(sql: str) -> None:
+        nonlocal writer_ran2
+        if not writer_ran2 and sql.strip().upper() == "BEGIN IMMEDIATE":
+            writer_ran2 = True
+            with OpennessStore(openness_path2) as other_writer:
+                other_writer.put_override(
+                    OpennessOverride(
+                        identifier="CONCURRENT_WRITER_PART_2",
+                        openness_class=OpennessClass.OPEN_NO_BLOB,
+                        evidence_url_or_ref="https://example.invalid/concurrent-writer-2",
+                    )
+                )
+
+    def _boom_override(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("Injected override write failure")
+
+    dst_db2.connection.set_trace_callback(_trace_cb2)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(sp_mod, "_put_override_in_conn", _boom_override)
+            with pytest.raises(RuntimeError, match="Injected override write failure"):
+                import_spec_pack(pack_path, dst_db2, openness_db_path=openness_path2, dry_run=False)
+    finally:
+        dst_db2.connection.set_trace_callback(None)
+
+    assert writer_ran2 is True
+    assert dst_db2.connection.execute("SELECT COUNT(*) FROM spec_claims").fetchone()[0] == 0
+    assert dst_db2.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0] == 0
+    assert openness_path2.exists()
+    with OpennessStore(openness_path2, read_only=True) as check_store2:
+        overrides2 = check_store2.list_overrides()
+        assert [ov.identifier for ov in overrides2] == ["CONCURRENT_WRITER_PART_2"]
+        assert check_store2.get_override("STM32U575RIT6") is None
+    dst_db2.close()
+
+
+def test_f9_r2_canonical_key_with_manufacturer_and_collateral_list_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9 R2: Normalize canonical keys even with manufacturer; reject unresolved list MPNs."""
+    epf_home = tmp_path / "epf_home"
+    proj_root = tmp_path / "proj"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no_config.toml"))
+
+    cli_app = typer.Typer()
+    register_collateral_commands(cli_app)
+    runner = CliRunner()
+
+    # 1. `epf collateral list UNKNOWN999` rejects unresolved bare MPN with ExitCode.USAGE_ERROR (2).
+    res_unknown_list = runner.invoke(
+        cli_app,
+        ["collateral", "list", "UNKNOWN999", "--project-root", str(proj_root), "--json"],
+    )
+    assert res_unknown_list.exit_code == int(ExitCode.USAGE_ERROR), res_unknown_list.stdout
+
+    # Qualified canonical key or --manufacturer succeeds with count 0.
+    res_qual_list = runner.invoke(
+        cli_app,
+        [
+            "collateral",
+            "list",
+            "TI:UNKNOWN999",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_qual_list.exit_code == 0, res_qual_list.stdout
+    assert orjson.loads(res_qual_list.stdout)["data"]["count"] == 0
+
+    # 2. Record critical erratum pre-discovery via canonical key TI:TPS62840YBGR.
+    res_add = runner.invoke(
+        cli_app,
+        [
+            "collateral",
+            "add",
+            "TI:TPS62840YBGR",
+            "--type",
+            "errata",
+            "--severity",
+            "critical",
+            "--doc-code",
+            "TI-ERR-840",
+            "--title",
+            "Burst mode overshoot",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_add.exit_code == 0, res_add.stdout
+    assert (
+        orjson.loads(res_add.stdout)["data"]["base_electrical_key"]
+        == "texas_instruments:TPS62840YBG"
+    )
+
+    # 3. Pre-discovery: BOM with canonical key AND redundant matching manufacturer catches erratum!
+    with Database(epf_home / "kb.sqlite", read_only=True) as ro_db:
+        for mpn_val, mfr_val in (
+            ("TI:TPS62840YBGR", "TI"),
+            ("TI:TPS62840YBGR", "Texas Instruments"),
+            ("TI:TPS62840YBGT", "TI"),
+            ("texas_instruments:TPS62840YBGR", "TI"),
+        ):
+            rep = audit_bom(
+                BomDocument(lines=[BomLine(refdes=["U1"], mpn=mpn_val, manufacturer=mfr_val)]),
+                global_db=ro_db,
+                strict=True,
+            )
+            err_flags = [f for f in rep.all_flags if f.code == RiskFlagCode.ERRATA_UNACKNOWLEDGED]
+            assert len(err_flags) == 1, (mpn_val, mfr_val)
+            assert err_flags[0].details["doc_code"] == "TI-ERR-840"
+            assert not rep.ok
+
+            # Acknowledgement clears the erratum cleanly.
+            rep_ack = audit_bom(
+                BomDocument(
+                    lines=[
+                        BomLine(
+                            refdes=["U1"],
+                            mpn=mpn_val,
+                            manufacturer=mfr_val,
+                            acknowledged_errata=["TI-ERR-840"],
+                        )
+                    ]
+                ),
+                global_db=ro_db,
+                strict=True,
+            )
+            assert not any(f.code == RiskFlagCode.ERRATA_UNACKNOWLEDGED for f in rep_ack.all_flags)
+            assert rep_ack.ok
+
+        # Conflicting manufacturer, unknown prefix, and malformed keys raise ValueError.
+        for bad_mpn, bad_mfr in (
+            ("TI:TPS62840YBGR", "ST"),
+            ("TI:TPS62840YBGR", "STMicroelectronics"),
+            ("unknown:TPS62840YBGR", None),
+            ("unknown:TPS62840YBGR", "TI"),
+            (":TPS62840YBGR", "TI"),
+            ("TI:", "TI"),
+        ):
+            with pytest.raises(ValueError):
+                audit_bom(
+                    BomDocument(lines=[BomLine(refdes=["U1"], mpn=bad_mpn, manufacturer=bad_mfr)]),
+                    global_db=ro_db,
+                    strict=True,
+                )
+
+    # 4. Post-discovery: insert TPS62840YBGR into DB; TI:TPS62840YBGR + manufacturer="TI" resolves
+    #    the persisted part (including reel variant TPS62840YBGT) and enforces errata strictly.
+    with Database(epf_home / "kb.sqlite") as rw_db:
+        rw_db.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="texas_instruments",
+                manufacturer_display="Texas Instruments",
+                mpn_norm="TPS62840YBGR",
+                mpn_display="TPS62840YBGR",
+                base_electrical_key="texas_instruments:TPS62840YBG",
+                package_code="DSBGA-6",
+                category="power_ics",
+            )
+        )
+
+    with Database(epf_home / "kb.sqlite", read_only=True) as ro_db:
+        post_rep = audit_bom(
+            BomDocument(lines=[BomLine(refdes=["U1"], mpn="TI:TPS62840YBGR", manufacturer="TI")]),
+            global_db=ro_db,
+            strict=True,
+        )
+        assert any(f.code == RiskFlagCode.ERRATA_UNACKNOWLEDGED for f in post_rep.all_flags)
+        assert not post_rep.ok
+
+        post_reel_rep = audit_bom(
+            BomDocument(lines=[BomLine(refdes=["U1"], mpn="TI:TPS62840YBGT", manufacturer="TI")]),
+            global_db=ro_db,
+            strict=True,
+        )
+        assert any(f.code == RiskFlagCode.ERRATA_UNACKNOWLEDGED for f in post_reel_rep.all_flags)
+        assert not post_reel_rep.ok
+
+        post_ack = audit_bom(
+            BomDocument(
+                lines=[
+                    BomLine(
+                        refdes=["U1"],
+                        mpn="TI:TPS62840YBGR",
+                        manufacturer="TI",
+                        acknowledged_errata=["TI-ERR-840"],
+                    )
+                ]
+            ),
+            global_db=ro_db,
+            strict=True,
+        )
+        assert not any(f.code == RiskFlagCode.ERRATA_UNACKNOWLEDGED for f in post_ack.all_flags)
+        assert post_ack.ok

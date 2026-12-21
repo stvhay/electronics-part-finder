@@ -314,6 +314,9 @@ def _validate_portable_conditions(raw: Any, *, field_path: str) -> dict[str, Por
     return out
 
 
+_ANCILLARY_STRING_KEYS: frozenset[str] = frozenset({"note", "unit", "x_unit", "y_unit"})
+
+
 def _validate_portable_value_json(
     value_type: ValueType,
     value_json: Any,
@@ -341,41 +344,107 @@ def _validate_portable_value_json(
             raise ToSViolationError(
                 f"Unexpected key {key!r} in {value_type.value} SpecClaim value_json."
             )
+        if key in _ANCILLARY_STRING_KEYS:
+            if isinstance(val, (dict, list, tuple)):
+                raise ToSViolationError(
+                    f"Nested container not allowed at value_json.{key} for {value_type.value}."
+                )
+            if val is not None and not isinstance(val, str):
+                raise PackIntegrityError(
+                    f"Ancillary field value_json.{key} must be a scalar string or null "
+                    f"for {value_type.value}."
+                )
+            continue
         if value_type in (ValueType.SCALAR, ValueType.RANGE, ValueType.BOOL, ValueType.ENUM):
             if isinstance(val, (dict, list, tuple)):
                 raise ToSViolationError(
                     f"Nested container not allowed at value_json.{key} for {value_type.value}."
                 )
-        elif value_type == ValueType.LIST and key in ("values", "value"):
-            if not isinstance(val, list) or any(isinstance(it, (dict, list, tuple)) for it in val):
-                raise ToSViolationError(
-                    "LIST claim items must be flat scalars in portable spec packs."
+            if (
+                value_type in (ValueType.SCALAR, ValueType.RANGE)
+                and key in ("value", "typical", "min", "max")
+                and val is not None
+                and not _is_finite_number(val)
+            ):
+                raise PackIntegrityError(
+                    f"{value_type.value} claim {key!r} must be a finite number or null."
                 )
+        elif value_type == ValueType.LIST and key in ("values", "value"):
+            if not isinstance(val, list):
+                raise PackIntegrityError(f"LIST claim {key!r} must be a list.")
+            for idx, item in enumerate(val):
+                if isinstance(item, (dict, list, tuple)):
+                    raise ToSViolationError(
+                        f"LIST claim {key}[{idx}] must be a flat scalar in portable spec packs."
+                    )
+                if item is not None and not isinstance(item, (str, int, float, bool)):
+                    raise PackIntegrityError(f"Unsupported scalar value at LIST {key}[{idx}].")
+                if isinstance(item, float) and not math.isfinite(item):
+                    raise PackIntegrityError(f"Non-finite float at LIST {key}[{idx}].")
         elif value_type == ValueType.CURVE:
             if key == "points":
                 _validate_curve_points(val, field_path="$.value_json.points")
-            elif key in ("x", "y") and (
-                not isinstance(val, list) or any(not _is_finite_number(v) for v in val)
-            ):
-                raise PackIntegrityError(f"CURVE claim {key!r} must be a list of finite numbers.")
+            elif key in ("x", "y"):
+                if not isinstance(val, list):
+                    raise PackIntegrityError(
+                        f"CURVE claim {key!r} must be a list of finite numbers."
+                    )
+                for idx, item in enumerate(val):
+                    if isinstance(item, (dict, list, tuple)):
+                        raise ToSViolationError(
+                            f"Nested container not allowed at CURVE value_json.{key}[{idx}]."
+                        )
+                    if not _is_finite_number(item):
+                        raise PackIntegrityError(
+                            f"CURVE claim {key}[{idx}] must be a finite number."
+                        )
         elif value_type == ValueType.TABLE:
             if key == "headers":
-                if not isinstance(val, list) or any(not isinstance(h, str) for h in val):
+                if not isinstance(val, list):
                     raise PackIntegrityError("TABLE claim 'headers' must be a list of strings.")
+                for idx, h in enumerate(val):
+                    if isinstance(h, (dict, list, tuple)):
+                        raise ToSViolationError(
+                            f"Nested container not allowed at TABLE headers[{idx}]."
+                        )
+                    if not isinstance(h, str):
+                        raise PackIntegrityError("TABLE claim 'headers' must be a list of strings.")
             elif key == "rows":
                 if not isinstance(val, list):
                     raise PackIntegrityError("TABLE claim 'rows' must be a list.")
                 for r_idx, row in enumerate(val):
                     if isinstance(row, list):
-                        if any(isinstance(cell, (dict, list, tuple)) for cell in row):
-                            raise ToSViolationError(
-                                f"Nested container not allowed in TABLE row[{r_idx}]."
-                            )
+                        for c_idx, cell in enumerate(row):
+                            if isinstance(cell, (dict, list, tuple)):
+                                raise ToSViolationError(
+                                    f"Nested container not allowed in TABLE row[{r_idx}][{c_idx}]."
+                                )
+                            if cell is not None and not isinstance(cell, (str, int, float, bool)):
+                                raise PackIntegrityError(
+                                    f"Unsupported scalar cell in TABLE row[{r_idx}][{c_idx}]."
+                                )
+                            if isinstance(cell, float) and not math.isfinite(cell):
+                                raise PackIntegrityError(
+                                    f"Non-finite float in TABLE row[{r_idx}][{c_idx}]."
+                                )
                     elif isinstance(row, dict):
-                        if any(isinstance(cell, (dict, list, tuple)) for cell in row.values()):
-                            raise ToSViolationError(
-                                f"Nested container not allowed in TABLE row[{r_idx}]."
-                            )
+                        for col_key, cell in row.items():
+                            if not isinstance(col_key, str):
+                                raise PackIntegrityError(
+                                    f"TABLE row[{r_idx}] keys must be strings."
+                                )
+                            if isinstance(cell, (dict, list, tuple)):
+                                raise ToSViolationError(
+                                    f"Nested container not allowed in TABLE row[{r_idx}].{col_key}."
+                                )
+                            if cell is not None and not isinstance(cell, (str, int, float, bool)):
+                                raise PackIntegrityError(
+                                    f"Unsupported scalar cell in TABLE row[{r_idx}].{col_key}."
+                                )
+                            if isinstance(cell, float) and not math.isfinite(cell):
+                                raise PackIntegrityError(
+                                    f"Non-finite float in TABLE row[{r_idx}].{col_key}."
+                                )
                     else:
                         raise PackIntegrityError(
                             f"TABLE claim row[{r_idx}] must be a flat list or flat scalar object."
@@ -2478,11 +2547,6 @@ def import_spec_pack(
     now = utc_now()
     conn = global_db.connection
     ostore: OpennessStore | None = None
-    openness_existed = (
-        openness_db_path is not None
-        and str(openness_db_path) != ":memory:"
-        and openness_db_path.exists()
-    )
 
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -2530,12 +2594,6 @@ def import_spec_pack(
             ostore._conn.execute("ROLLBACK")
         if conn.in_transaction:
             conn.execute("ROLLBACK")
-        if ostore is not None:
-            ostore.close()
-            ostore = None
-        if not openness_existed and openness_db_path is not None:
-            for suffix in ("", "-wal", "-shm"):
-                Path(f"{openness_db_path}{suffix}").unlink(missing_ok=True)
         raise
     finally:
         if ostore is not None:

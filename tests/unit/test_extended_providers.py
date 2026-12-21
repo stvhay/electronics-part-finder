@@ -978,3 +978,487 @@ def test_f8_exact_identity_matching_disambiguation_and_nexar_seller_skus(tmp_pat
         assert {o.distributor_sku for o in ps.offers} == {"3682951", "1004"}
         assert ps.missing_skus == ["UNRELATED_ONLY"]
     farnell_db.close()
+
+
+# =============================================================================
+# Verify-M7c R2 Closure Tests: F6, F8
+# =============================================================================
+
+
+def test_f6_r2_oauth_validation_http_reason_phrase_logs_and_short_secrets(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F6 R2: Safe OAuth parsing, reason-phrase log scrubbing, and short (<4 char) redaction."""
+    caplog.set_level(logging.DEBUG)
+
+    # 1. Malformed Nexar OAuth2 expires_in & access_token never leak payloads.
+    secret_sentinel = "OAUTH_SECRET_ECHO_999"
+    bad_oauth_bodies: list[Any] = [
+        {"access_token": "valid-tok-1", "expires_in": secret_sentinel},
+        {"access_token": "valid-tok-1", "expires_in": True},
+        {"access_token": "valid-tok-1", "expires_in": False},
+        {"access_token": "valid-tok-1", "expires_in": 0},
+        {"access_token": "valid-tok-1", "expires_in": -60},
+        {"access_token": "valid-tok-1", "expires_in": 3.5},
+        {"access_token": "valid-tok-1", "expires_in": 10**20},
+        {"access_token": "valid-tok-1", "expires_in": {"leaked": secret_sentinel}},
+        {"access_token": "", "expires_in": 3600},
+        {"access_token": "   ", "expires_in": 3600},
+        {"access_token": 12345, "expires_in": 3600},
+        ["not", "an", "object", secret_sentinel],
+    ]
+    for idx, body_obj in enumerate(bad_oauth_bodies):
+        db_bad = _new_db(tmp_path, f"nexar_oauth_bad_{idx}.sqlite")
+
+        def _bad_oauth_handler(_req: httpx.Request, _body: Any = body_obj) -> httpx.Response:
+            return httpx.Response(200, json=_body)
+
+        with NexarAdapter(
+            db_bad,
+            client_id="cid-f6r2",
+            client_secret=secret_sentinel,
+            transport=httpx.MockTransport(_bad_oauth_handler),
+        ) as nexar_bad:
+            with pytest.raises(UpstreamError) as exc_info:
+                nexar_bad.search(SearchRequest(query="BMI270"))
+            _assert_no_sentinels(
+                str(exc_info.value),
+                [secret_sentinel],
+                context=f"nexar.bad_oauth[{idx}]",
+            )
+            assert exc_info.value.__cause__ is None
+        db_bad.close()
+
+    # 2. HTTP reason phrases echoing raw & URL-encoded credentials (WITHOUT marker prefixes)
+    #    across Arrow, Farnell, and Nexar (OAuth + initial bearer + refreshed bearer).
+    arw_login = "ARW/LOG+77"
+    arw_key = "ARW/KEY+88"
+    arw_db = _new_db(tmp_path, "arrow_reason.sqlite")
+
+    def _arrow_reason_handler(_req: httpx.Request) -> httpx.Response:
+        reason = f"UpstreamFail {arw_key} {quote(arw_login, safe='')}".encode()
+        return httpx.Response(502, extensions={"reason_phrase": reason}, text="fail")
+
+    with ArrowAdapter(
+        arw_db,
+        api_login=arw_login,
+        api_key=arw_key,
+        transport=httpx.MockTransport(_arrow_reason_handler),
+    ) as arrow_r:
+        with pytest.raises(UpstreamError) as a_err:
+            arrow_r.get_part("TPS62840")
+        _assert_no_sentinels(str(a_err.value), [arw_login, arw_key], context="arrow.reason.err")
+    arw_db.close()
+
+    fnl_key = "FNL/KEY+99"
+    fnl_db = _new_db(tmp_path, "farnell_reason.sqlite")
+
+    def _farnell_reason_handler(_req: httpx.Request) -> httpx.Response:
+        reason = f"GatewayErr {fnl_key} {quote_plus(fnl_key)}".encode()
+        return httpx.Response(502, extensions={"reason_phrase": reason}, text="fail")
+
+    with FarnellAdapter(
+        fnl_db,
+        api_key=fnl_key,
+        transport=httpx.MockTransport(_farnell_reason_handler),
+    ) as farnell_r:
+        with pytest.raises(UpstreamError) as f_err:
+            farnell_r.get_part("STM32U575RIT6")
+        _assert_no_sentinels(str(f_err.value), [fnl_key], context="farnell.reason.err")
+    fnl_db.close()
+
+    nx_cid = "NX/CID+11"
+    nx_sec = "NX/SEC+22"
+    nx_tok1 = "NX_TOK_INITIAL_111"
+    nx_tok2 = "NX_TOK_REFRESHED_222"
+    nx_db = _new_db(tmp_path, "nexar_reason.sqlite")
+    nx_tok_calls = 0
+    nx_gql_calls = 0
+
+    def _nexar_reason_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal nx_tok_calls, nx_gql_calls
+        if str(req.url).endswith("/connect/token"):
+            nx_tok_calls += 1
+            reason = f"TokenOK {nx_cid} {quote(nx_sec, safe='')}".encode()
+            tok_val = nx_tok1 if nx_tok_calls == 1 else nx_tok2
+            return httpx.Response(
+                200,
+                extensions={"reason_phrase": reason},
+                json={"access_token": tok_val, "expires_in": 3600},
+            )
+        nx_gql_calls += 1
+        if nx_gql_calls == 1:
+            reason = f"Expired {nx_tok1} {nx_sec}".encode()
+            return httpx.Response(401, extensions={"reason_phrase": reason}, json={})
+        reason = f"BadGql {nx_tok2} {quote(nx_tok2, safe='')}".encode()
+        return httpx.Response(502, extensions={"reason_phrase": reason}, json={})
+
+    with NexarAdapter(
+        nx_db,
+        client_id=nx_cid,
+        client_secret=nx_sec,
+        transport=httpx.MockTransport(_nexar_reason_handler),
+    ) as nexar_r:
+        with pytest.raises(UpstreamError) as n_err:
+            nexar_r.search(SearchRequest(query="BMI270"))
+        _assert_no_sentinels(
+            str(n_err.value),
+            [nx_cid, nx_sec, nx_tok1, nx_tok2],
+            context="nexar.reason.err",
+        )
+    nx_db.close()
+
+    # 3. Short (<4 char) credential sentinels scrubbed across payloads, errors, and HTTP logs.
+    short_login = "q7"
+    short_key = "z/9"
+    short_fnl = "x+8"
+    short_cid = "j3"
+    short_sec = "w/4"
+    short_tok = "v7k"
+
+    short_arw_db = _new_db(tmp_path, "short_arrow.sqlite")
+
+    def _short_arw_handler(_req: httpx.Request) -> httpx.Response:
+        short_desc = f"Buck {short_key} {quote(short_key, safe='')} {short_login}"
+        resale_entry = {"minQty": 1, "price": "1.0"}
+        return httpx.Response(
+            200,
+            extensions={"reason_phrase": f"OK {short_key} {short_login}".encode()},
+            json={
+                "itemserviceresult": {
+                    "metadata": {"totalResults": 1},
+                    "data": [
+                        {
+                            "PartList": [
+                                {
+                                    "partNum": "TPS62840DLCR",
+                                    "manufacturer": {"mfrName": "Texas Instruments"},
+                                    "desc": short_desc,
+                                    "InvOrg": {
+                                        "webSites": [
+                                            {
+                                                "sources": [
+                                                    {
+                                                        "currency": "USD",
+                                                        "sourceParts": [
+                                                            {
+                                                                "sourcePartId": "ARW-1",
+                                                                "Availability": [{"fohQty": 10}],
+                                                                "Prices": {
+                                                                    "resaleList": [resale_entry]
+                                                                },
+                                                            }
+                                                        ],
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ],
+                }
+            },
+        )
+
+    with ArrowAdapter(
+        short_arw_db,
+        api_login=short_login,
+        api_key=short_key,
+        transport=httpx.MockTransport(_short_arw_handler),
+    ) as s_arw:
+        res_s_arw = s_arw.get_part("TPS62840DLCR", raw=True)
+        _assert_no_sentinels(
+            res_s_arw.model_dump_json(),
+            [short_login, short_key],
+            context="short.arrow.payload",
+        )
+    short_arw_db.close()
+
+    short_fnl_db = _new_db(tmp_path, "short_farnell.sqlite")
+
+    def _short_fnl_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            extensions={"reason_phrase": f"OK {short_fnl}".encode()},
+            json={
+                "keywordSearchReturn": {
+                    "numberOfResults": 1,
+                    "products": [
+                        {
+                            "sku": "3682951",
+                            "translatedManufacturerPartNumber": "STM32U575RIT6",
+                            "vendorName": "STMicroelectronics",
+                            "displayName": f"MCU {short_fnl} {quote_plus(short_fnl)}",
+                            "stock": {"level": 50},
+                            "prices": [{"from": 1, "cost": 4.5}],
+                        }
+                    ],
+                }
+            },
+        )
+
+    with FarnellAdapter(
+        short_fnl_db,
+        api_key=short_fnl,
+        transport=httpx.MockTransport(_short_fnl_handler),
+    ) as s_fnl:
+        res_s_fnl = s_fnl.get_part("STM32U575RIT6", raw=True)
+        _assert_no_sentinels(
+            res_s_fnl.model_dump_json(),
+            [short_fnl],
+            context="short.farnell.payload",
+        )
+    short_fnl_db.close()
+
+    short_nx_db = _new_db(tmp_path, "short_nexar.sqlite")
+
+    def _short_nx_handler(req: httpx.Request) -> httpx.Response:
+        if str(req.url).endswith("/connect/token"):
+            return httpx.Response(
+                200,
+                extensions={"reason_phrase": f"OK {short_cid} {short_sec}".encode()},
+                json={"access_token": short_tok, "expires_in": 3600},
+            )
+        return httpx.Response(
+            200,
+            extensions={"reason_phrase": f"OK {short_tok}".encode()},
+            json={
+                "data": {
+                    "supSearchMpn": {
+                        "hits": 1,
+                        "results": [
+                            {
+                                "part": {
+                                    "mpn": "BMI270",
+                                    "shortDescription": f"IMU {short_cid} {short_sec} {short_tok}",
+                                    "manufacturer": {"name": "Bosch Sensortec"},
+                                    "sellers": [],
+                                }
+                            }
+                        ],
+                    }
+                }
+            },
+        )
+
+    with NexarAdapter(
+        short_nx_db,
+        client_id=short_cid,
+        client_secret=short_sec,
+        transport=httpx.MockTransport(_short_nx_handler),
+    ) as s_nx:
+        res_s_nx = s_nx.search(SearchRequest(query="BMI270", raw=True))
+        _assert_no_sentinels(
+            res_s_nx.model_dump_json(),
+            [short_cid, short_sec, short_tok],
+            context="short.nexar.payload",
+        )
+    short_nx_db.close()
+
+    # Also verify httpcore sublogger & dict-args log records scrub active secrets cleanly.
+    from epf.sourcing.arrow import redact_http_logs
+
+    with redact_http_logs([short_key, arw_key]):
+        logging.getLogger("httpcore.http11").debug(
+            "receive_response_headers reason=%(reason)s",
+            {"reason": f"Bad {short_key} {arw_key}"},
+        )
+
+    all_sentinels = [
+        secret_sentinel,
+        arw_login,
+        arw_key,
+        fnl_key,
+        nx_cid,
+        nx_sec,
+        nx_tok1,
+        nx_tok2,
+        short_login,
+        short_key,
+        short_fnl,
+        short_cid,
+        short_sec,
+        short_tok,
+    ]
+    _assert_no_sentinels(caplog.text, all_sentinels, context="httpx_httpcore_logs")
+
+
+@pytest.mark.parametrize("ti_first", [True, False])
+def test_f8_r2_sku_precedence_never_hides_multi_manufacturer_ambiguity(
+    tmp_path: Path,
+    ti_first: bool,
+) -> None:
+    """F8 R2: Mixed SKU+MPN multi-manufacturer LM358 is ambiguous in both result orders."""
+
+    # --- 1. Arrow ---
+    arrow_db = _new_db(tmp_path, f"arrow_f8r2_{ti_first}.sqlite")
+
+    def _arrow_rec(mpn: str, mfr: str, sku: str) -> dict[str, Any]:
+        return {
+            "partNum": mpn,
+            "manufacturer": {"mfrName": mfr},
+            "InvOrg": {
+                "webSites": [
+                    {
+                        "sources": [
+                            {
+                                "currency": "USD",
+                                "sourceParts": [
+                                    {
+                                        "sourcePartId": sku,
+                                        "Availability": [{"fohQty": 100}],
+                                        "Prices": {"resaleList": [{"minQty": 1, "price": "1.0"}]},
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            },
+            "crossReferences": [{"partNum": "ALT-358", "manufacturer": mfr}],
+        }
+
+    def arrow_handler(request: httpx.Request) -> httpx.Response:
+        tok = request.url.params.get("search_token", "")
+        if tok == "LM358":
+            ti = _arrow_rec("LM358", "Texas Instruments", "LM358")
+            st = _arrow_rec("LM358", "STMicroelectronics", "ST-358")
+            parts = [ti, st] if ti_first else [st, ti]
+        elif tok == "UNAMBIG":
+            parts = [_arrow_rec("UNAMBIG", "Texas Instruments", "ARW-UNAMBIG")]
+        elif tok == "TI-SINGLE":
+            parts = [
+                _arrow_rec("TI-SINGLE", "Texas Instruments", "TI-SINGLE"),
+                _arrow_rec("TI-SINGLE", "Texas Instruments", "TI-SINGLE-CT"),
+            ]
+        else:
+            parts = []
+        return httpx.Response(200, json={"itemserviceresult": {"data": [{"PartList": parts}]}})
+
+    with ArrowAdapter(
+        arrow_db,
+        api_login="login1234",
+        api_key="key1234",
+        transport=httpx.MockTransport(arrow_handler),
+    ) as arrow:
+        with pytest.raises(PartNotFoundError, match="Ambiguous"):
+            arrow.get_part("LM358")
+        with pytest.raises(PartNotFoundError, match="Ambiguous"):
+            arrow.get_substitutions("LM358")
+        ps_arw = arrow.get_pricing_stock(["LM358", "UNAMBIG"])
+        assert [o.distributor_sku for o in ps_arw.offers] == ["ARW-UNAMBIG"]
+        assert ps_arw.missing_skus == ["LM358"]
+        # Single-manufacturer SKU precedence remains intact.
+        assert arrow.get_part("TI-SINGLE").part.manufacturer_norm == "texas_instruments"
+    arrow_db.close()
+
+    # --- 2. Nexar ---
+    nexar_db = _new_db(tmp_path, f"nexar_f8r2_{ti_first}.sqlite")
+
+    def _nexar_part(mpn: str, mfr: str, seller: str, sku: str) -> dict[str, Any]:
+        return {
+            "mpn": mpn,
+            "manufacturer": {"name": mfr},
+            "similarParts": [{"mpn": "SIM-358", "manufacturer": {"name": mfr}}],
+            "sellers": [
+                {
+                    "company": {"name": seller},
+                    "offers": [
+                        {
+                            "sku": sku,
+                            "inventoryLevel": 250,
+                            "prices": [{"quantity": 1, "price": 0.50, "currency": "USD"}],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def nexar_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/connect/token"):
+            return httpx.Response(200, json={"access_token": "tok-f8r2-1234", "expires_in": 3600})
+        body = json.loads(request.content.decode("utf-8"))
+        queries = body.get("variables", {}).get("queries", [])
+        out_matches: list[dict[str, Any]] = []
+        for q in queries:
+            if (q.get("sku") == "LM358" and q.get("seller") == "DigiKey") or q.get(
+                "mpn"
+            ) == "LM358":
+                ti = _nexar_part("LM358", "Texas Instruments", "DigiKey", "LM358")
+                st = _nexar_part("LM358", "STMicroelectronics", "DigiKey", "ST-358")
+                parts = [ti, st] if ti_first else [st, ti]
+            elif q.get("mpn") == "UNAMBIG":
+                parts = [_nexar_part("UNAMBIG", "Texas Instruments", "DigiKey", "DK-UNAMBIG")]
+            else:
+                parts = []
+            out_matches.append({"hits": len(parts), "parts": parts})
+        return httpx.Response(200, json={"data": {"supMultiMatch": out_matches}})
+
+    with NexarAdapter(
+        nexar_db,
+        client_id="cid1234",
+        client_secret="sec1234",
+        transport=httpx.MockTransport(nexar_handler),
+    ) as nexar:
+        with pytest.raises(PartNotFoundError, match="Ambiguous"):
+            nexar.get_part("LM358")
+        with pytest.raises(PartNotFoundError, match="Ambiguous"):
+            nexar.get_substitutions("LM358")
+        ps_nx = nexar.get_pricing_stock(["LM358", "UNAMBIG"])
+        assert [o.distributor_sku for o in ps_nx.offers] == ["DigiKey:DK-UNAMBIG"]
+        assert ps_nx.missing_skus == ["LM358"]
+        # Explicitly seller-qualified SKU remains unambiguously selectable.
+        qual = nexar.get_part("DigiKey:LM358")
+        assert qual.part.manufacturer_norm == "texas_instruments"
+        assert [o.distributor_sku for o in qual.offers] == ["DigiKey:LM358"]
+    nexar_db.close()
+
+    # --- 3. Farnell ---
+    farnell_db = _new_db(tmp_path, f"farnell_f8r2_{ti_first}.sqlite")
+
+    def _farnell_rec(mpn: str, mfr: str, sku: str) -> dict[str, Any]:
+        return {
+            "sku": sku,
+            "translatedManufacturerPartNumber": mpn,
+            "vendorName": mfr,
+            "stock": {"level": 50},
+            "prices": [{"from": 1, "cost": 1.0}],
+            "alternativeProducts": [
+                {
+                    "sku": "8888888",
+                    "translatedManufacturerPartNumber": "ALT-F358",
+                    "vendorName": mfr,
+                }
+            ],
+        }
+
+    def farnell_handler(request: httpx.Request) -> httpx.Response:
+        term = request.url.params.get("term", "")
+        if term == "manuPartNum:LM358":
+            ti = _farnell_rec("LM358", "Texas Instruments", "LM358")
+            st = _farnell_rec("LM358", "STMicroelectronics", "ST-358")
+            prods = [ti, st] if ti_first else [st, ti]
+        elif term == "manuPartNum:UNAMBIG":
+            prods = [_farnell_rec("UNAMBIG", "Texas Instruments", "9001")]
+        else:
+            prods = []
+        return httpx.Response(
+            200, json={"keywordSearchReturn": {"numberOfResults": len(prods), "products": prods}}
+        )
+
+    with FarnellAdapter(
+        farnell_db,
+        api_key="fnl-key-1234",
+        transport=httpx.MockTransport(farnell_handler),
+    ) as farnell:
+        with pytest.raises(PartNotFoundError, match="Ambiguous"):
+            farnell.get_part("LM358")
+        with pytest.raises(PartNotFoundError, match="Ambiguous"):
+            farnell.get_substitutions("LM358")
+        ps_fnl = farnell.get_pricing_stock(["LM358", "UNAMBIG"])
+        assert [o.distributor_sku for o in ps_fnl.offers] == ["9001"]
+        assert ps_fnl.missing_skus == ["LM358"]
+    farnell_db.close()
