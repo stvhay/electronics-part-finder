@@ -266,3 +266,70 @@ def test_mcp_client_config_snippets_parse_cleanly() -> None:
         raw = path.read_text(encoding="utf-8")
         assert "/Users/" not in raw, path.name
         assert "/home/" not in raw, path.name
+
+
+def test_enforce_payload_budget_huge_metadata_dict_hard_cap() -> None:
+    huge_meta = {
+        f"meta_key_{i:04d}_{'k' * 20}": f"value_{i:04d}_" + ("V" * 200) for i in range(500)
+    }
+    envelope = {
+        "ok": True,
+        "data": {
+            "pinmap": {
+                "base_electrical_key": "acme:BIG",
+                "metadata": huge_meta,
+                "pins": [{"pin_number": str(i), "pin_name": f"P{i}"} for i in range(50)],
+            }
+        },
+        "warnings": [],
+        "meta": {"schema_version": "1", "timing_ms": 12},
+    }
+    for cap in (4096, 65_536):
+        bounded = enforce_payload_budget(envelope, max_bytes=cap)
+        raw = orjson.dumps(bounded, option=orjson.OPT_SORT_KEYS)
+        assert len(raw) <= cap, f"cap={cap} got={len(raw)}"
+        assert bounded["ok"] is True
+        assert bounded["data"]["truncated"] is True
+
+
+def test_symbol_verify_blank_min_trust_over_mcp_returns_structured_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "epf_home"
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("EPF_HOME", str(home))
+    monkeypatch.setenv("EPF_CONFIG", str(cfg))
+    monkeypatch.chdir(tmp_path)
+
+    server = create_mcp_server(profile=McpProfile.SILICON, project_root=tmp_path)
+
+    async def _run() -> tuple[bool, dict[str, Any] | None]:
+        async with create_client_server_memory_streams() as (client_streams, server_streams):
+            c_read, c_write = client_streams
+            s_read, s_write = server_streams
+            ll = server._lowlevel_server
+            task = asyncio.create_task(ll.run(s_read, s_write, ll.create_initialization_options()))
+            try:
+                async with ClientSession(c_read, c_write) as session:
+                    await session.initialize()
+                    res = await session.call_tool(
+                        "symbol_verify",
+                        {
+                            "mpn": "ANY",
+                            "package": "QFN-4",
+                            "symbol_data": {"mpn": "ANY", "package": "QFN-4", "pins": []},
+                            "min_trust": "",
+                        },
+                    )
+                    sc = res.structured_content
+                    return (bool(res.is_error), sc if isinstance(sc, dict) else None)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    is_error, payload = asyncio.run(_run())
+    assert is_error is False
+    assert payload is not None
+    assert payload["ok"] is False
+    assert "min_trust" in payload["data"]["error"]

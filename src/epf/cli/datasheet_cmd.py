@@ -8,9 +8,7 @@ import time
 from pathlib import Path
 from typing import Annotated, Any
 
-import orjson
 import typer
-from pydantic import ValidationError
 
 from epf.cli.output import emit_envelope, should_emit_json
 from epf.core.blobs import BlobError, BlobStore, validate_sha256
@@ -27,7 +25,6 @@ from epf.core.models import (
     ExitCode,
     Scope,
     SpecClaim,
-    VerificationStatus,
 )
 from epf.silicon_truth.nda import add_custom_part, load_merged_part, promote_part
 from epf.silicon_truth.pdf_indexer import (
@@ -41,8 +38,14 @@ from epf.silicon_truth.pdf_indexer import (
     parse_page_spec,
     slice_datasheet,
 )
+from epf.silicon_truth.service import (
+    assert_global_claims_non_nda,
+    is_target_project_owned,
+    parse_claims_json_bytes,
+    resolve_doc_target,
+    resolve_subject_key,
+)
 from epf.silicon_truth.specs import (
-    ALLOWED_SPEC_PUT_TIERS,
     SpecService,
     SpecVerificationError,
 )
@@ -174,35 +177,13 @@ def _resolve_doc_target(
     project_db: Database | None,
     project_blobs: BlobStore | None,
 ) -> tuple[str, Database, BlobStore, CanonicalPart | None]:
-    """Resolve a target SHA-256 or MPN to ``(sha256, owning_db, owning_blobs, part)``."""
-    raw = target.strip()
-    if _is_sha256(raw):
-        digest = validate_sha256(raw)
-        if project_db is not None and project_blobs is not None:
-            has_proj_doc = (
-                project_db.connection.execute(
-                    "SELECT 1 FROM datasheet_documents WHERE sha256 = ?", (digest,)
-                ).fetchone()
-                is not None
-            )
-            if has_proj_doc or project_blobs.exists(digest):
-                return (digest, project_db, project_blobs, None)
-        if global_db is not None and global_blobs is not None:
-            return (digest, global_db, global_blobs, None)
-        raise ValueError(f"Datasheet {digest} not found in any existing database.")
-
-    part = load_merged_part(raw, global_db=global_db, project_db=project_db)
-    if part is None:
-        raise ValueError(f"Unknown part or SHA-256 digest: {target!r}")
-    if not part.primary_datasheet_sha256:
-        raise ValueError(
-            f"Part {part.mpn_display!r} has no stored datasheet SHA-256; run `epf datasheet fetch`."
-        )
-    if part.scope == Scope.PROJECT and project_db is not None and project_blobs is not None:
-        return (part.primary_datasheet_sha256, project_db, project_blobs, part)
-    if global_db is not None and global_blobs is not None:
-        return (part.primary_datasheet_sha256, global_db, global_blobs, part)
-    raise ValueError(f"Global database does not exist for part {part.mpn_display!r}.")
+    return resolve_doc_target(
+        target,
+        global_db=global_db,
+        global_blobs=global_blobs,
+        project_db=project_db,
+        project_blobs=project_blobs,
+    )
 
 
 def _resolve_subject_key(
@@ -211,10 +192,7 @@ def _resolve_subject_key(
     global_db: Database | None,
     project_db: Database | None,
 ) -> tuple[str, CanonicalPart | None]:
-    part = load_merged_part(target, global_db=global_db, project_db=project_db)
-    if part is not None:
-        return (part.base_electrical_key, part)
-    return (target.strip(), None)
+    return resolve_subject_key(target, global_db=global_db, project_db=project_db)
 
 
 def _load_claims_payload(
@@ -243,49 +221,11 @@ def _load_claims_payload(
     else:
         raise ValueError("Provide either --claims <json|@file> or --file <path>.")
 
-    try:
-        parsed = orjson.loads(raw_bytes)
-    except orjson.JSONDecodeError as exc:
-        raise ValueError(f"Malformed claims JSON: {exc}") from exc
-
-    raw_items: list[Any]
-    if isinstance(parsed, dict):
-        raw_items = [parsed]
-    elif isinstance(parsed, list):
-        raw_items = parsed
-    else:
-        raise ValueError("Claims JSON must be a claim object or a list of claim objects.")
-
-    claims: list[SpecClaim] = []
-    for item in raw_items:
-        if not isinstance(item, dict):
-            raise ValueError("Each entry in claims JSON must be an object.")
-        payload = dict(item)
-        payload.setdefault("subject_key", default_subject_key)
-        payload.setdefault("scope", default_scope.value)
-        try:
-            claim = SpecClaim.model_validate(payload)
-        except ValidationError as exc:
-            raise ValueError(f"Invalid SpecClaim schema: {exc}") from exc
-        if claim.source_tier not in ALLOWED_SPEC_PUT_TIERS:
-            raise SpecVerificationError(
-                "DISALLOWED_SOURCE_TIER",
-                (
-                    f"spec put only accepts source_tier in "
-                    f"{sorted(t.value for t in ALLOWED_SPEC_PUT_TIERS)}; "
-                    f"got {claim.source_tier.value!r}."
-                ),
-                details={
-                    "subject_key": claim.subject_key,
-                    "attr_key": claim.attr_key,
-                    "source_tier": claim.source_tier.value,
-                    "allowed_tiers": sorted(t.value for t in ALLOWED_SPEC_PUT_TIERS),
-                },
-            )
-        claims.append(
-            claim.model_copy(update={"verification_status": VerificationStatus.UNVERIFIED})
-        )
-    return claims
+    return parse_claims_json_bytes(
+        raw_bytes,
+        default_subject_key=default_subject_key,
+        default_scope=default_scope,
+    )
 
 
 @datasheet_app.command("fetch")
@@ -668,6 +608,7 @@ def datasheet_slice_cmd(
             include_tables=tables,
             render_png=png,
             max_pages=DEFAULT_MAX_SLICE_PAGES,
+            scope=Scope.PROJECT if resolved_in_project else Scope.GLOBAL,
         )
         emit_envelope(
             sliced.model_dump(mode="json"),
@@ -856,8 +797,13 @@ def spec_put_cmd(
             subject_key, part = _resolve_subject_key(target, global_db=None, project_db=project_db)
             eff_scope = Scope.PROJECT
         elif explicit_scope == Scope.GLOBAL:
+            project_db, project_blobs = _open_optional_project_store(
+                project_root, create=False, read_only=True
+            )
             global_db, global_blobs = _open_global_store()
-            subject_key, part = _resolve_subject_key(target, global_db=global_db, project_db=None)
+            subject_key, part = _resolve_subject_key(
+                target, global_db=global_db, project_db=project_db
+            )
             target_db, target_blobs = global_db, global_blobs
             eff_scope = Scope.GLOBAL
         else:
@@ -890,6 +836,17 @@ def spec_put_cmd(
             default_subject_key=subject_key,
             default_scope=eff_scope,
         )
+        if eff_scope == Scope.GLOBAL:
+            assert_global_claims_non_nda(
+                parsed_claims,
+                target_is_project_owned=(
+                    (part is not None and (part.scope == Scope.PROJECT or part.is_custom_nda))
+                    or is_target_project_owned(target, project_db=project_db)
+                ),
+                project_db=project_db,
+                project_blobs=project_blobs,
+                global_blobs=target_blobs,
+            )
         eff_category = category or (part.category if part is not None else None)
 
         result = SpecService.put_specs(

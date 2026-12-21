@@ -217,7 +217,11 @@ def run_part_alternates_service(
             if matched_line is None:
                 raise BomSchemaError(f"BOM line {bom_line!r} not found in {target_bom}.")
 
-            eff_c = constraints_path if constraints_path is not None else Path("constraints.yaml")
+            eff_c = (
+                constraints_path
+                if constraints_path is not None
+                else (target_bom.parent / "constraints.yaml")
+            )
             constraints_doc, _ = load_optional_constraints(
                 eff_c, explicit=constraints_path is not None
             )

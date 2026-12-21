@@ -64,7 +64,7 @@ from epf.sourcing.base import (
 )
 from epf.sourcing.dedup import deduplicate_candidates
 from epf.sourcing.jlcpcb import JlcpcbCatalog
-from epf.sourcing.query import evaluate_part, parse_constraint
+from epf.sourcing.query import evaluate_part, parse_constraint, query_matches_project_part
 
 _FAMILY_STEM_RE = re.compile(r"^([A-Z]{2,}[0-9]{2,})")
 
@@ -407,9 +407,13 @@ def find_alternates(
             else None
         )
     )
-    primary_is_project_nda = (bom_line is not None and bom_line.scope == Scope.PROJECT) or (
-        primary_part is not None
-        and (primary_part.scope == Scope.PROJECT or primary_part.is_custom_nda)
+    primary_is_project_nda = (
+        (bom_line is not None and bom_line.scope == Scope.PROJECT)
+        or (
+            primary_part is not None
+            and (primary_part.scope == Scope.PROJECT or primary_part.is_custom_nda)
+        )
+        or query_matches_project_part(project_db, queried_mpn)
     )
 
     primary_pinmap: PinMap | None = None

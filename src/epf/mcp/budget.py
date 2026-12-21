@@ -186,15 +186,58 @@ def _drop_list_to_empty(obj: Any, *, truncated_fields: set[str]) -> bool:
     return True
 
 
+def _cap_truncated_fields(truncated_fields: set[str], max_items: int = 12) -> list[str]:
+    """Bound truncated-field names so fallback metadata never exceeds payload limits."""
+    shortened = sorted(
+        {(name[:45] + "...") if len(name) > 48 else name for name in truncated_fields}
+    )
+    if len(shortened) <= max_items:
+        return shortened
+    extra = len(shortened) - max_items
+    return [*shortened[:max_items], f"...(+{extra} more)"]
+
+
+def _trim_large_dicts(obj: Any, *, max_keys: int, truncated_fields: set[str]) -> bool:
+    """Trim oversized mapping values (e.g. large metadata dicts) to at most ``max_keys``."""
+    changed = False
+
+    def _walk(node: Any, prefix: str) -> Any:
+        nonlocal changed
+        if isinstance(node, dict):
+            if prefix and len(node) > max_keys:
+                changed = True
+                truncated_fields.add(prefix)
+                keys = sorted(node.keys())[:max_keys]
+                return {k: _walk(node[k], f"{prefix}.{k}") for k in keys}
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if k in ("truncated", "truncated_fields"):
+                    out[k] = v
+                else:
+                    kp = f"{prefix}.{k}" if prefix else str(k)
+                    out[k] = _walk(v, kp)
+            return out
+        if isinstance(node, list):
+            return [_walk(item, f"{prefix}[{i}]") for i, item in enumerate(node)]
+        return node
+
+    mutated = _walk(obj, "")
+    if changed and isinstance(obj, dict) and isinstance(mutated, dict):
+        obj.clear()
+        obj.update(mutated)
+    return changed
+
+
 def _mark_truncated(envelope: dict[str, Any], truncated_fields: set[str], max_bytes: int) -> None:
+    capped = _cap_truncated_fields(truncated_fields, max_items=12)
     data = envelope.get("data")
     if isinstance(data, dict):
         data["truncated"] = True
-        data["truncated_fields"] = sorted(truncated_fields)
+        data["truncated_fields"] = capped
     warnings = envelope.get("warnings")
     msg = (
         f"PAYLOAD_TRUNCATED: MCP response exceeded max_payload_bytes={max_bytes}; "
-        f"trimmed fields: {', '.join(sorted(truncated_fields))}."
+        f"trimmed fields: {', '.join(capped)}."
     )
     if isinstance(warnings, list):
         replaced = False
@@ -260,6 +303,16 @@ def enforce_payload_budget(
         if _serialized_size(cleaned) <= max_bytes:
             return cleaned
 
+    # Phase 3b: trim oversized nested dicts (e.g., huge metadata maps).
+    for max_keys in (16, 4, 0):
+        data = cleaned.get("data")
+        if not isinstance(data, dict):
+            break
+        if _trim_large_dicts(data, max_keys=max_keys, truncated_fields=truncated_fields):
+            _mark_truncated(cleaned, truncated_fields, max_bytes)
+        if _serialized_size(cleaned) <= max_bytes:
+            return cleaned
+
     # Phase 4: empty the largest remaining shrinkable lists so the envelope stays valid JSON.
     for _ in range(24):
         data = cleaned.get("data")
@@ -271,9 +324,11 @@ def enforce_payload_budget(
         if _serialized_size(cleaned) <= max_bytes:
             return cleaned
 
-    # Final fallback: keep envelope structure valid and bounded.
+    # Final fallback: strictly bounded metadata and constant-size emergency envelope guarantee.
     if _serialized_size(cleaned) > max_bytes:
-        fallback_fields = sorted(truncated_fields or {"data"})
+        raw_meta = cleaned.get("meta")
+        schema_ver = str(raw_meta.get("schema_version", "1")) if isinstance(raw_meta, dict) else "1"
+        fallback_fields = _cap_truncated_fields(truncated_fields or {"data"}, max_items=8)
         cleaned = {
             "ok": bool(cleaned.get("ok", False)),
             "data": {
@@ -284,6 +339,14 @@ def enforce_payload_budget(
             "warnings": [
                 f"PAYLOAD_TRUNCATED: MCP response exceeded max_payload_bytes={max_bytes}."
             ],
-            "meta": cleaned.get("meta", {"schema_version": "1"}),
+            "meta": {"schema_version": schema_ver},
         }
+    if _serialized_size(cleaned) > max_bytes:
+        cleaned = {
+            "ok": bool(cleaned.get("ok", False)),
+            "data": {"truncated": True, "truncated_fields": ["data"]},
+            "warnings": ["PAYLOAD_TRUNCATED"],
+            "meta": {"schema_version": "1"},
+        }
+    assert _serialized_size(cleaned) <= max_bytes
     return cleaned

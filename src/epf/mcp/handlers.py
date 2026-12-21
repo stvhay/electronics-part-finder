@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
@@ -24,8 +25,8 @@ from epf.bom.service import (
     run_part_alternates_service,
 )
 from epf.core.blobs import BlobError, BlobStore
-from epf.core.config import ConfigError, expand_user_path, load_config
-from epf.core.db import Database, resolve_epf_home
+from epf.core.config import ConfigError
+from epf.core.db import Database
 from epf.core.models import (
     ConstraintVerdict,
     EnvelopeMeta,
@@ -34,7 +35,11 @@ from epf.core.models import (
     SourceTier,
 )
 from epf.core.status import build_doctor_report
-from epf.mcp.budget import DEFAULT_MAX_PAYLOAD_BYTES, enforce_payload_budget
+from epf.mcp.budget import (
+    DEFAULT_MAX_PAYLOAD_BYTES,
+    MIN_MAX_PAYLOAD_BYTES,
+    enforce_payload_budget,
+)
 from epf.openness.gate import check_openness, evaluate_part_openness
 from epf.openness.models import (
     OpennessCheckResult,
@@ -44,7 +49,6 @@ from epf.openness.models import (
 from epf.openness.store import OpennessStore, resolve_openness_db_path
 from epf.silicon_truth.nda import load_merged_part
 from epf.silicon_truth.pdf_indexer import (
-    DEFAULT_MAX_SLICE_PAGES,
     DatasheetError,
     DatasheetNotIndexedError,
     fetch_datasheet,
@@ -69,8 +73,12 @@ from epf.silicon_truth.pinmap_store import (
     upsert_pinmap,
 )
 from epf.silicon_truth.service import (
+    assert_global_claims_non_nda,
+    is_digest_project_only,
+    is_target_project_owned,
     resolve_doc_target,
     resolve_global_store_paths,
+    resolve_pinmap_put_scope,
     resolve_project_store_paths,
     resolve_subject_key,
     validate_spec_put_claims,
@@ -84,6 +92,8 @@ from epf.sourcing.service import (
     run_quota_report,
     run_search_service,
 )
+
+MCP_MAX_SLICE_PAGES = 10
 
 
 def _elapsed_ms(started: float) -> int:
@@ -137,6 +147,11 @@ def _resolve_root(project_root: str | None, default_root: Path | None) -> Path |
     if project_root is not None and project_root.strip():
         return Path(project_root).expanduser()
     return default_root
+
+
+def _resolve_project_file(raw: str, eff_root: Path | None) -> Path:
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() or eff_root is None else (eff_root / path)
 
 
 def _parse_scope(raw: str | None, *, default: Scope | None = None) -> Scope | None:
@@ -219,11 +234,6 @@ def _lookup_pinmap_for_mpn(
             return key, None
         return key, get_pinmap(global_db, key, package, scope=Scope.GLOBAL)
     return key, get_pinmap(primary, key, package, project_db=overlay)
-
-
-def _resolve_epf_home_safe() -> Path:
-    cfg = load_config()
-    return expand_user_path(cfg.epf_home if cfg.epf_home is not None else resolve_epf_home())
 
 
 # ---------------------------------------------------------------------------
@@ -377,19 +387,13 @@ def handle_part_alternates(
 
     resolved_bom_path: Path | None = None
     if bom_path is not None:
-        raw_bom = Path(bom_path).expanduser()
-        resolved_bom_path = (
-            raw_bom if raw_bom.is_absolute() or eff_root is None else (eff_root / raw_bom)
-        )
+        resolved_bom_path = _resolve_project_file(bom_path, eff_root)
     elif bom_line is not None and eff_root is not None:
         resolved_bom_path = eff_root / "bom.yaml"
 
     resolved_constraints_path: Path | None = None
     if constraints_path is not None:
-        raw_c = Path(constraints_path).expanduser()
-        resolved_constraints_path = (
-            raw_c if raw_c.is_absolute() or eff_root is None else (eff_root / raw_c)
-        )
+        resolved_constraints_path = _resolve_project_file(constraints_path, eff_root)
     elif bom_line is not None and eff_root is not None:
         base_dir = resolved_bom_path.parent if resolved_bom_path is not None else eff_root
         candidate_c = base_dir / "constraints.yaml"
@@ -425,7 +429,7 @@ def handle_datasheet_locate(
     limit: int = 5,
     url: str | None = None,
     fetch_if_missing: bool = False,
-    scope: str = "global",
+    scope: str | None = None,
     project_root: str | None = None,
     default_project_root: Path | None = None,
     max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
@@ -438,8 +442,7 @@ def handle_datasheet_locate(
             max_payload_bytes=max_payload_bytes,
         )
     try:
-        eff_scope = _parse_scope(scope, default=Scope.GLOBAL)
-        assert eff_scope is not None
+        explicit_scope = _parse_scope(scope, default=None)
         eff_root = _resolve_root(project_root, default_project_root)
     except ValueError as exc:
         return _error_envelope(str(exc), started=started, max_payload_bytes=max_payload_bytes)
@@ -449,12 +452,78 @@ def handle_datasheet_locate(
     fetched_new = False
     try:
         if fetch_if_missing or (url is not None and url.strip()):
+            g_path, g_blobs_dir = resolve_global_store_paths()
+            p_path, p_blobs_dir = resolve_project_store_paths(eff_root)
+
+            # Probe project ownership read-only BEFORE opening any writable DB.
+            ro_proj_db: Database | None = None
+            proj_blobs_probe = BlobStore(p_blobs_dir) if p_blobs_dir.is_dir() else None
+            glob_blobs_probe = BlobStore(g_blobs_dir) if g_blobs_dir.is_dir() else None
+            try:
+                if p_path.is_file():
+                    ro_proj_db = Database(p_path, read_only=True)
+                target_proj_owned = is_target_project_owned(
+                    target, project_db=ro_proj_db
+                ) or is_digest_project_only(
+                    target,
+                    project_db=ro_proj_db,
+                    project_blobs=proj_blobs_probe,
+                    global_blobs=glob_blobs_probe,
+                )
+                if target_proj_owned:
+                    if explicit_scope == Scope.GLOBAL:
+                        raise ValueError(
+                            "Cannot fetch/index datasheet for project-scoped/NDA target into "
+                            "global scope; use scope='project' or "
+                            "'epf part promote --confirm-public'."
+                        )
+                    eff_scope = Scope.PROJECT
+                else:
+                    eff_scope = explicit_scope if explicit_scope is not None else Scope.GLOBAL
+
+                # Guard against copying local project/NDA PDFs into global storage.
+                resolved_local_url: Path | None = None
+                if url is not None and url.strip():
+                    raw_url = url.strip()
+                    if not raw_url.lower().startswith(("http://", "https://")):
+                        resolved_local_url = _resolve_project_file(raw_url, eff_root).resolve()
+                        if eff_scope == Scope.GLOBAL:
+                            proj_dir_resolved = p_path.parent.resolve()
+                            proj_blobs_resolved = p_blobs_dir.resolve()
+                            if (
+                                ".epf" in resolved_local_url.parts
+                                or resolved_local_url.is_relative_to(proj_dir_resolved)
+                                or resolved_local_url.is_relative_to(proj_blobs_resolved)
+                            ):
+                                raise ValueError(
+                                    "Refusing to copy project-local NDA PDF into global storage; "
+                                    "use scope='project' or 'epf part promote --confirm-public'."
+                                )
+                            if resolved_local_url.is_file():
+                                digest_hex = hashlib.sha256(
+                                    resolved_local_url.read_bytes()
+                                ).hexdigest()
+                                if is_digest_project_only(
+                                    digest_hex,
+                                    project_db=ro_proj_db,
+                                    project_blobs=proj_blobs_probe,
+                                    global_blobs=glob_blobs_probe,
+                                ):
+                                    raise ValueError(
+                                        "Refusing to copy project-local NDA PDF into global "
+                                        "storage; use scope='project' or "
+                                        "'epf part promote --confirm-public'."
+                                    )
+            finally:
+                if ro_proj_db is not None:
+                    ro_proj_db.close()
+
             if eff_scope == Scope.PROJECT:
                 project_db, project_blobs = _open_optional_project_store(eff_root, create=True)
-                assert project_db is not None and project_blobs is not None
+                if project_db is None or project_blobs is None:
+                    raise ConfigError("Unable to open project-local database.")
                 target_db, target_blobs = project_db, project_blobs
             else:
-                g_path, g_blobs_dir = resolve_global_store_paths()
                 global_db = Database(g_path)
                 global_db.migrate()
                 global_blobs = BlobStore(g_blobs_dir)
@@ -466,19 +535,19 @@ def handle_datasheet_locate(
                     sha256, target_db, target_blobs, _part = resolve_doc_target(
                         target,
                         global_db=global_db,
-                        global_blobs=BlobStore(resolve_global_store_paths()[1])
-                        if global_db is not None
-                        else None,
+                        global_blobs=BlobStore(g_blobs_dir) if global_db is not None else None,
                         project_db=project_db,
-                        project_blobs=BlobStore(resolve_project_store_paths(eff_root)[1])
-                        if project_db is not None
-                        else None,
+                        project_blobs=BlobStore(p_blobs_dir) if project_db is not None else None,
                     )
                 except ValueError:
                     sha256 = None
 
             if sha256 is None:
-                fetch_src: str | None = url.strip() if url and url.strip() else None
+                fetch_src: str | Path | None = None
+                if url is not None and url.strip():
+                    fetch_src = (
+                        resolved_local_url if resolved_local_url is not None else url.strip()
+                    )
                 linked_part = load_merged_part(target, global_db=target_db, project_db=project_db)
                 if fetch_src is None and linked_part is not None:
                     fetch_src = linked_part.primary_datasheet_url
@@ -570,7 +639,7 @@ def handle_datasheet_slice(
             max_payload_bytes=max_payload_bytes,
         )
     try:
-        page_nums = parse_page_spec(pages, max_pages=DEFAULT_MAX_SLICE_PAGES)
+        page_nums = parse_page_spec(pages, max_pages=MCP_MAX_SLICE_PAGES)
         eff_root = _resolve_root(project_root, default_project_root)
     except ValueError as exc:
         return _error_envelope(str(exc), started=started, max_payload_bytes=max_payload_bytes)
@@ -642,7 +711,8 @@ def handle_datasheet_slice(
             dpi=dpi,
             include_tables=tables,
             render_png=render_png,
-            max_pages=DEFAULT_MAX_SLICE_PAGES,
+            max_pages=MCP_MAX_SLICE_PAGES,
+            scope=Scope.PROJECT if resolved_in_project else Scope.GLOBAL,
         )
         return _envelope(
             sliced.model_dump(mode="json"),
@@ -690,20 +760,27 @@ def handle_spec_put(
     try:
         if explicit_scope == Scope.PROJECT:
             project_db, project_blobs = _open_optional_project_store(eff_root, create=True)
-            assert project_db is not None and project_blobs is not None
+            if project_db is None or project_blobs is None:
+                raise ConfigError("Unable to open project-local database.")
             target_db, target_blobs = project_db, project_blobs
             subject_key, part = resolve_subject_key(target, global_db=None, project_db=project_db)
             eff_scope = Scope.PROJECT
+            proj_blobs_for_check: BlobStore | None = project_blobs
         elif explicit_scope == Scope.GLOBAL:
+            project_db, proj_blobs_for_check = _open_optional_project_store(
+                eff_root, create=False, read_only=True
+            )
             g_path, g_blobs_dir = resolve_global_store_paths()
             global_db = Database(g_path)
             global_db.migrate()
             global_blobs = BlobStore(g_blobs_dir)
-            subject_key, part = resolve_subject_key(target, global_db=global_db, project_db=None)
+            subject_key, part = resolve_subject_key(
+                target, global_db=global_db, project_db=project_db
+            )
             target_db, target_blobs = global_db, global_blobs
             eff_scope = Scope.GLOBAL
         else:
-            project_db, project_blobs = _open_optional_project_store(eff_root, create=False)
+            project_db, proj_blobs_for_check = _open_optional_project_store(eff_root, create=False)
             proj_part = (
                 load_merged_part(target, global_db=None, project_db=project_db)
                 if project_db is not None
@@ -711,11 +788,11 @@ def handle_spec_put(
             )
             if (
                 proj_part is not None
-                and proj_part.scope == Scope.PROJECT
+                and (proj_part.scope == Scope.PROJECT or proj_part.is_custom_nda)
                 and project_db is not None
-                and project_blobs is not None
+                and proj_blobs_for_check is not None
             ):
-                target_db, target_blobs = project_db, project_blobs
+                target_db, target_blobs = project_db, proj_blobs_for_check
                 subject_key, part = proj_part.base_electrical_key, proj_part
                 eff_scope = Scope.PROJECT
             else:
@@ -734,6 +811,17 @@ def handle_spec_put(
             default_subject_key=subject_key,
             default_scope=eff_scope,
         )
+        if eff_scope == Scope.GLOBAL:
+            assert_global_claims_non_nda(
+                parsed_claims,
+                target_is_project_owned=(
+                    (part is not None and (part.scope == Scope.PROJECT or part.is_custom_nda))
+                    or is_target_project_owned(target, project_db=project_db)
+                ),
+                project_db=project_db,
+                project_blobs=proj_blobs_for_check,
+                global_blobs=target_blobs,
+            )
         eff_category = category or (part.category if part is not None else None)
         result = SpecService.put_specs(
             parsed_claims,
@@ -890,24 +978,52 @@ def handle_pinmap_get(
     total_pins = len(payload["pins"])
     if not include_pins:
         payload["pins"] = []
-        payload["pin_total"] = total_pins
-        payload["pin_offset"] = pin_offset
-        payload["pin_limit"] = 0
-        payload["pins_truncated"] = total_pins > 0
     elif pin_offset > 0 or total_pins > pin_limit:
         payload["pins"] = payload["pins"][pin_offset : pin_offset + pin_limit]
-        payload["pin_total"] = total_pins
-        payload["pin_offset"] = pin_offset
-        payload["pin_limit"] = pin_limit
-        payload["pins_truncated"] = (pin_offset + len(payload["pins"])) < total_pins
 
-    return _envelope(
+    # Reserve space for paging metadata before running the budget pass so post-budget
+    # metadata accurately reflects the actual returned pin slice.
+    inner_budget = (
+        max(MIN_MAX_PAYLOAD_BYTES, max_payload_bytes - 256)
+        if total_pins > 0 and max_payload_bytes > MIN_MAX_PAYLOAD_BYTES + 256
+        else max_payload_bytes
+    )
+    env = _envelope(
         payload,
         ok=True,
         meta=EnvelopeMeta(cache_hit=True),
         started=started,
-        max_payload_bytes=max_payload_bytes,
+        max_payload_bytes=inner_budget,
     )
+
+    def _sync_paging_meta(target_env: dict[str, Any]) -> bool:
+        data = target_env.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("pins"), list):
+            return False
+        returned = len(data["pins"])
+        was_paged = (
+            (not include_pins)
+            or (pin_offset > 0)
+            or (total_pins > pin_limit)
+            or (returned < total_pins)
+            or bool(data.get("truncated"))
+        )
+        if not was_paged:
+            return False
+        has_more = (pin_offset + returned) < total_pins if include_pins else (total_pins > 0)
+        data["pin_total"] = total_pins
+        data["pin_offset"] = pin_offset
+        data["pin_returned"] = returned
+        data["pin_limit"] = 0 if not include_pins else pin_limit
+        data["pins_truncated"] = has_more
+        data["next_pin_offset"] = (pin_offset + returned) if (include_pins and has_more) else None
+        return True
+
+    if _sync_paging_meta(env):
+        env = enforce_payload_budget(env, max_bytes=max_payload_bytes)
+        if _sync_paging_meta(env):
+            env = enforce_payload_budget(env, max_bytes=max_payload_bytes)
+    return env
 
 
 def handle_pinmap_put(
@@ -915,7 +1031,7 @@ def handle_pinmap_put(
     mpn: str,
     package: str,
     pinmap: dict[str, Any],
-    scope: str = "global",
+    scope: str | None = None,
     merge: bool = False,
     project_root: str | None = None,
     default_project_root: Path | None = None,
@@ -923,12 +1039,20 @@ def handle_pinmap_put(
 ) -> dict[str, Any]:
     started = time.perf_counter()
     try:
-        resolved_scope = _parse_scope(scope, default=Scope.GLOBAL)
-        assert resolved_scope is not None
+        explicit_scope = _parse_scope(scope, default=None)
         eff_root = _resolve_root(project_root, default_project_root)
         global_db_path, global_blobs_dir = resolve_global_store_paths()
         project_db_path, project_blobs_dir = resolve_project_store_paths(eff_root)
-    except (ConfigError, RuntimeError, ValueError) as exc:
+        resolved_scope = resolve_pinmap_put_scope(
+            mpn,
+            package,
+            pinmap,
+            explicit_scope=explicit_scope,
+            project_db_path=project_db_path,
+            project_blobs_dir=project_blobs_dir,
+            global_blobs_dir=global_blobs_dir,
+        )
+    except (ConfigError, RuntimeError, ValueError, sqlite3.DatabaseError) as exc:
         return _error_envelope(str(exc), started=started, max_payload_bytes=max_payload_bytes)
 
     target_db_path = project_db_path if resolved_scope == Scope.PROJECT else global_db_path
@@ -1012,10 +1136,17 @@ def handle_symbol_verify(
             started=started,
             max_payload_bytes=max_payload_bytes,
         )
+    if not min_trust or not min_trust.strip():
+        return _error_envelope(
+            "min_trust must not be blank; expected a valid SourceTier.",
+            started=started,
+            max_payload_bytes=max_payload_bytes,
+        )
     try:
         resolved_scope = _parse_scope(scope, default=None)
         resolved_min_trust = _parse_min_trust(min_trust)
-        assert resolved_min_trust is not None
+        if resolved_min_trust is None:
+            raise ValueError("min_trust must not be blank; expected a valid SourceTier.")
         eff_root = _resolve_root(project_root, default_project_root)
         global_db_path, _gb = resolve_global_store_paths()
         project_db_path, _pb = resolve_project_store_paths(eff_root)
@@ -1072,7 +1203,7 @@ def handle_symbol_verify(
             assert symbol_path is not None
             report = verify_symbol_file(
                 pinmap,
-                Path(symbol_path).expanduser(),
+                _resolve_project_file(symbol_path, eff_root),
                 min_trust=resolved_min_trust,
                 strict=strict,
                 acknowledged_errata=ack_set,
@@ -1120,14 +1251,10 @@ def handle_openness_check(
         )
     try:
         policy_obj = get_policy(policy)
-        if db_path is not None:
-            target_db = Path(db_path).expanduser()
-        else:
-            try:
-                target_db = _resolve_epf_home_safe() / "openness" / "upstream.sqlite"
-            except (ConfigError, RuntimeError):
-                target_db = resolve_openness_db_path()
-    except (ConfigError, ValueError) as exc:
+        target_db = (
+            Path(db_path).expanduser() if db_path is not None else resolve_openness_db_path()
+        )
+    except (ConfigError, RuntimeError, ValueError) as exc:
         return _error_envelope(str(exc), started=started, max_payload_bytes=max_payload_bytes)
 
     warnings: list[str] = []
@@ -1221,17 +1348,13 @@ def handle_bom_evaluate(
         )
 
     eff_root = _resolve_root(project_root, default_project_root)
-    raw_bom = Path(bom_path).expanduser()
-    resolved_bom_path = (
-        raw_bom if raw_bom.is_absolute() or eff_root is None else (eff_root / raw_bom)
-    )
+    resolved_bom_path = _resolve_project_file(bom_path, eff_root)
     try:
         if openness_policy is not None:
             get_policy(openness_policy)
         bom_doc = load_bom_yaml(resolved_bom_path)
         if constraints_path is not None:
-            c_raw = Path(constraints_path).expanduser()
-            eff_c_path = c_raw if c_raw.is_absolute() or eff_root is None else (eff_root / c_raw)
+            eff_c_path = _resolve_project_file(constraints_path, eff_root)
             constraints_doc, _ = load_optional_constraints(eff_c_path, explicit=True)
         else:
             default_c = resolved_bom_path.parent / "constraints.yaml"
@@ -1313,30 +1436,27 @@ def handle_system_status(
     warnings.extend(quota_svc.warnings)
     quota_data = quota_svc.data
 
-    # 3. Offline JLCPCB catalog status (strictly read-only; honor config.toml epf_home).
+    # 3. Offline JLCPCB catalog status (strictly read-only; shared effective epf_home).
+    catalog_ok = True
     catalog_data: dict[str, Any]
     try:
-        try:
-            cat_path = _resolve_epf_home_safe() / "catalogs" / "jlcpcb.sqlite"
-        except (ConfigError, RuntimeError):
-            cat_path = resolve_jlcpcb_catalog_path()
+        cat_path = resolve_jlcpcb_catalog_path()
         with JlcpcbCatalog(cat_path) as catalog:
             cat_status = catalog.status()
         catalog_data = cat_status.model_dump(mode="json")
         warnings.extend(cat_status.warnings)
         stale = stale or cat_status.is_stale
     except (ConfigError, sqlite3.DatabaseError) as exc:
+        catalog_ok = False
         msg = f"Catalog database error: {exc}"
         catalog_data = {"error": msg, "exists": False}
         warnings.append(msg)
 
-    # 4. Upstream openness status (strictly read-only; honor config.toml epf_home).
+    # 4. Upstream openness status (strictly read-only; shared effective epf_home).
+    openness_ok = True
     openness_data: dict[str, Any]
     try:
-        try:
-            op_path = _resolve_epf_home_safe() / "openness" / "upstream.sqlite"
-        except (ConfigError, RuntimeError):
-            op_path = resolve_openness_db_path()
+        op_path = resolve_openness_db_path()
         if not op_path.is_file():
             openness_data = {
                 "db_path": str(op_path),
@@ -1352,6 +1472,7 @@ def handle_system_status(
             with OpennessStore(op_path, read_only=True) as store:
                 openness_data = store.status()
     except (ConfigError, sqlite3.DatabaseError) as exc:
+        openness_ok = False
         msg = f"Openness database error: {exc}"
         openness_data = {"error": msg, "db_exists": False}
         warnings.append(msg)
@@ -1363,7 +1484,7 @@ def handle_system_status(
             "catalog": catalog_data,
             "openness": openness_data,
         },
-        ok=doctor_ok and quota_svc.ok,
+        ok=doctor_ok and quota_svc.ok and catalog_ok and openness_ok,
         warnings=warnings,
         meta=EnvelopeMeta(
             cache_hit=True,

@@ -45,6 +45,7 @@ from epf.silicon_truth.pinmap_store import (
     upsert_pinmap,
     verify_pinmap,
 )
+from epf.silicon_truth.service import resolve_pinmap_put_scope
 from epf.silicon_truth.verify_symbol import (
     SymbolLoadError,
     diff_pinmaps,
@@ -564,6 +565,33 @@ def pinmap_put(
     global_db_path, global_blobs_dir, project_db_path, project_blobs_dir = _resolve_storage_paths(
         project_root=project_root, started=started, json_out=json_out, title=title
     )
+    try:
+        resolved_scope = resolve_pinmap_put_scope(
+            mpn,
+            package,
+            raw_payload,
+            explicit_scope=resolved_scope,
+            project_db_path=project_db_path,
+            project_blobs_dir=project_blobs_dir,
+            global_blobs_dir=global_blobs_dir,
+        )
+    except (ValueError, sqlite3.DatabaseError) as exc:
+        code = (
+            ExitCode.CONFIG_ERROR
+            if isinstance(exc, sqlite3.DatabaseError)
+            else ExitCode.USAGE_ERROR
+        )
+        emit_envelope(
+            {"error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
+            json_output=json_out,
+            title=title,
+            exit_code=code,
+        )
+        return
+
     target_db_path = project_db_path if resolved_scope == Scope.PROJECT else global_db_path
     target_blobs_dir = project_blobs_dir if resolved_scope == Scope.PROJECT else global_blobs_dir
 

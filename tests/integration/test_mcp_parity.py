@@ -7,7 +7,7 @@ import sqlite3
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import orjson
 import pymupdf
@@ -94,7 +94,12 @@ def _make_pdf_bytes(text: str) -> bytes:
     return pdf_bytes
 
 
-def _seed_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def _seed_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pdf_bytes_override: bytes | None = None,
+) -> dict[str, Any]:
     home = tmp_path / "epf_home"
     cfg_path = tmp_path / "cfg" / "config.toml"
     proj_root = tmp_path / "proj"
@@ -121,11 +126,15 @@ def _seed_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str
     # 1. Global KB + Blobs + PDF + PinMap + Spec conflict + Quota
     global_db_path = home / "kb.sqlite"
     global_blobs = BlobStore(home / "blobs")
-    pdf_bytes = _make_pdf_bytes(
-        "Electrical Characteristics Table\n"
-        "RDS(on) = 18 mohm at VGS = 1.8 V\n"
-        "Drain-Source Voltage VDS max = 20 V\n"
-        "Pin 1 VDDIO 1.8V supply Pin 2 GND ground\n"
+    pdf_bytes = (
+        pdf_bytes_override
+        if pdf_bytes_override is not None
+        else _make_pdf_bytes(
+            "Electrical Characteristics Table\n"
+            "RDS(on) = 18 mohm at VGS = 1.8 V\n"
+            "Drain-Source Voltage VDS max = 20 V\n"
+            "Pin 1 VDDIO 1.8V supply Pin 2 GND ground\n"
+        )
     )
     doc_sha = global_blobs.put_bytes(pdf_bytes).sha256
 
@@ -861,4 +870,527 @@ def test_payload_budget_on_400_pin_bga_and_50_part_search(
     assert pinmap_env["ok"] is True
     _assert_no_raw_or_base64(pinmap_env)
     assert pinmap_env["data"].get("truncated") is True
+    assert pinmap_env["data"]["pin_total"] == 400
+    assert pinmap_env["data"]["pin_returned"] == len(pinmap_env["data"]["pins"])
+    assert pinmap_env["data"]["pins_truncated"] is True
+    assert pinmap_env["data"]["next_pin_offset"] == len(pinmap_env["data"]["pins"])
     assert any(w.startswith("PAYLOAD_TRUNCATED:") for w in pinmap_env["warnings"])
+
+    # Walk all 400 pins using next_pin_offset with zero gaps or duplicates.
+    collected_pin_nums: list[str] = []
+    offset = 0
+    for _ in range(20):
+        page = handle_pinmap_get(
+            mpn="ACME-PART-000",
+            package="BGA-400",
+            pin_offset=offset,
+            pin_limit=200,
+            default_project_root=proj,
+        )
+        assert page["ok"] is True
+        _assert_no_raw_or_base64(page)
+        pins_page = page["data"]["pins"]
+        assert page["data"]["pin_returned"] == len(pins_page)
+        collected_pin_nums.extend(p["pin_number"] for p in pins_page)
+        if not page["data"]["pins_truncated"]:
+            assert page["data"]["next_pin_offset"] is None
+            break
+        nxt = page["data"]["next_pin_offset"]
+        assert isinstance(nxt, int) and nxt > offset
+        offset = nxt
+    assert len(collected_pin_nums) == 400
+    assert len(set(collected_pin_nums)) == 400
+
+
+def test_finding1_filtered_auto_search_suppresses_nda_outbound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from epf.sourcing.query import (
+        WARN_NDA_OUTBOUND_SUPPRESSED,
+        get_part_with_fallback,
+        search_parts,
+    )
+
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    factory_calls: list[str] = []
+    search_calls: list[str] = []
+
+    class _Recorder:
+        provider_name = "digikey"
+
+        def search(self, req: Any) -> Any:
+            search_calls.append(req.query)
+            raise AssertionError("Live provider must not be called for NDA query")
+
+        def get_part(self, mpn: str, **_: Any) -> Any:
+            search_calls.append(mpn)
+            raise AssertionError("Live provider must not be called for NDA MPN")
+
+        def get_substitutions(self, mpn: str) -> Any:
+            search_calls.append(mpn)
+            raise AssertionError("Live provider must not be called for NDA substitutions")
+
+        def close(self) -> None:
+            pass
+
+    def _factory() -> list[_Recorder]:
+        factory_calls.append("called")
+        return [_Recorder()]
+
+    with (
+        Database(ctx["global_db_path"]) as gdb,
+        Database(ctx["proj_db_path"], read_only=True) as pdb,
+    ):
+        r_basic = search_parts(
+            gdb,
+            project_db=pdb,
+            query="NDA-MODEM-9000",
+            pcba_basic=True,
+            source="auto",
+            provider_factory=cast(Any, _factory),
+        )
+        r_cat = search_parts(
+            gdb,
+            project_db=pdb,
+            query="NDA-MODEM-9000",
+            category="capacitors",
+            source="auto",
+            provider_factory=cast(Any, _factory),
+        )
+        r_explicit = search_parts(
+            gdb,
+            project_db=pdb,
+            query="NDA-MODEM-9000",
+            source="digikey",
+            provider_factory=cast(Any, _factory),
+        )
+        r_get = get_part_with_fallback(
+            gdb,
+            "NDA-MODEM-9000",
+            project_db=pdb,
+            source="digikey",
+            provider_factory=cast(Any, _factory),
+        )
+
+    assert factory_calls == []
+    assert search_calls == []
+    assert WARN_NDA_OUTBOUND_SUPPRESSED in r_basic.warnings
+    assert WARN_NDA_OUTBOUND_SUPPRESSED in r_cat.warnings
+    assert WARN_NDA_OUTBOUND_SUPPRESSED in r_explicit.warnings
+    assert WARN_NDA_OUTBOUND_SUPPRESSED in r_get.warnings
+
+
+def test_findings_2_3_4_nda_write_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    proj_root: Path = ctx["proj_root"]
+    global_db_path: Path = ctx["global_db_path"]
+
+    # Retrieve confidential PDF sha256 inside project DB.
+    with Database(ctx["proj_db_path"], read_only=True) as pdb:
+        nda_part = pdb.find_part_by_mpn("qualcommnda", "NDA-MODEM-9000")
+        assert nda_part is not None
+        nda_sha = nda_part.primary_datasheet_sha256
+        assert nda_sha is not None
+        nda_key = nda_part.base_electrical_key
+    nda_blob_path = BlobStore(proj_root / ".epf" / "blobs").get_path(nda_sha)
+    assert nda_blob_path.is_file()
+
+    # Finding #2: pinmap_put for project-only target with omitted scope routes to project DB;
+    # conflicting scope or explicit global scope is rejected.
+    pm_payload = {
+        "pin_count": 1,
+        "primary_source_tier": "datasheet_llm_unverified",
+        "scope": "project",
+        "pins": [
+            {
+                "pin_number": "1",
+                "pin_name": "NDA_RF",
+                "direction": "bidir",
+                "source_tier": "datasheet_llm_unverified",
+            }
+        ],
+    }
+    pm_ok = handle_pinmap_put(
+        mpn="NDA-MODEM-9000",
+        package="LGA-40",
+        pinmap=pm_payload,
+        default_project_root=proj_root,
+    )
+    assert pm_ok["ok"] is True
+    assert pm_ok["data"]["pinmap"]["scope"] == "project"
+
+    pm_conflict = handle_pinmap_put(
+        mpn="NDA-MODEM-9000",
+        package="LGA-40",
+        scope="global",
+        pinmap=pm_payload,
+        default_project_root=proj_root,
+    )
+    assert pm_conflict["ok"] is False
+
+    pm_forced_global = handle_pinmap_put(
+        mpn="NDA-MODEM-9000",
+        package="LGA-40",
+        scope="global",
+        pinmap={**pm_payload, "scope": "global"},
+        default_project_root=proj_root,
+    )
+    assert pm_forced_global["ok"] is False
+    global_pm_check = handle_pinmap_get(
+        mpn="NDA-MODEM-9000",
+        package="LGA-40",
+        scope="global",
+        default_project_root=proj_root,
+    )
+    assert global_pm_check["ok"] is False
+
+    # Finding #3: datasheet_locate blocks copying a PDF from .epf/blobs/ into global storage.
+    loc_leak = handle_datasheet_locate(
+        target="BSS138W",
+        query="CONFIDENTIAL",
+        url=str(nda_blob_path),
+        scope="global",
+        default_project_root=proj_root,
+    )
+    assert loc_leak["ok"] is False
+    assert not BlobStore(ctx["home"] / "blobs").exists(nda_sha)
+
+    # Finding #4: spec_put rejects mismatched subject_key or project-only source_doc_sha256.
+    spec_mismatch = handle_spec_put(
+        target="BSS138W",
+        scope="global",
+        claims=[
+            {
+                "subject_key": nda_key,
+                "attr_key": "vbat_max_v",
+                "value_type": "scalar",
+                "value_json": {"value": 4.5, "unit": "V"},
+                "source_tier": "datasheet_verified",
+                "source_ref": {"source_doc_sha256": nda_sha, "page_num": 1},
+                "verbatim_quote": "Vbat max = 4.5 V",
+                "extractor_id": "test",
+            }
+        ],
+        default_project_root=proj_root,
+    )
+    assert spec_mismatch["ok"] is False
+
+    spec_nda_blob = handle_spec_put(
+        target="BSS138W",
+        scope="global",
+        claims=[
+            {
+                "attr_key": "vbat_max_v",
+                "value_type": "scalar",
+                "value_json": {"value": 4.5, "unit": "V"},
+                "source_tier": "datasheet_verified",
+                "source_ref": {"source_doc_sha256": nda_sha, "page_num": 1},
+                "verbatim_quote": "Vbat max = 4.5 V",
+                "extractor_id": "test",
+            }
+        ],
+        default_project_root=proj_root,
+    )
+    assert spec_nda_blob["ok"] is False
+
+    with Database(global_db_path, read_only=True) as gdb_check:
+        leaked = gdb_check.connection.execute(
+            "SELECT 1 FROM spec_claims WHERE subject_key = ? OR attr_key = 'vbat_max_v'",
+            (nda_key,),
+        ).fetchone()
+        assert leaked is None
+
+
+def test_finding6_toml_only_epf_home_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toml_home = tmp_path / "toml_home"
+    empty_xdg = tmp_path / "empty_xdg"
+    empty_xdg.mkdir()
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(f'epf_home = "{toml_home}"\n', encoding="utf-8")
+
+    monkeypatch.setenv("EPF_CONFIG", str(cfg_path))
+    monkeypatch.delenv("EPF_HOME", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(empty_xdg))
+    monkeypatch.chdir(tmp_path)
+
+    # Seed catalog and openness DB exclusively under toml_home.
+    upstream_jlc = tmp_path / "upstream_toml.sqlite3"
+    conn = sqlite3.connect(str(upstream_jlc))
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("INSERT INTO meta (key, value) VALUES ('format', 'source-db-v2')")
+    conn.execute(
+        """
+        CREATE TABLE components (
+            lcsc INTEGER PRIMARY KEY, mfr TEXT, package TEXT, stock INTEGER,
+            price TEXT, attributes TEXT, category TEXT, subcategory TEXT,
+            manufacturer TEXT, library_type TEXT, basic INTEGER, preferred INTEGER,
+            description TEXT, datasheet TEXT, attrition TEXT, last_update INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO components VALUES (
+            15525, 'RC0402FR-0710KL', '0402', 500000,
+            '1-99:0.0021', '{}', 'Resistors', 'Chip Resistor',
+            'YAGEO', 'base', 1, 0, '10k 0402', '', '{}', ?
+        )
+        """,
+        (int(FIXED_NOW.timestamp()),),
+    )
+    conn.commit()
+    conn.close()
+    cat_path = toml_home / "catalogs" / "jlcpcb.sqlite"
+    cat_path.parent.mkdir(parents=True, exist_ok=True)
+    JlcpcbCatalogSyncer(catalog_path=cat_path).sync_catalog(source_file=upstream_jlc, now=FIXED_NOW)
+    with OpennessStore(toml_home / "openness" / "upstream.sqlite") as ostore:
+        ostore.put_override(
+            OpennessOverride(
+                identifier="imx219",
+                openness_class=OpennessClass.OPEN_NO_BLOB,
+                evidence_url_or_ref="https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+                note="Mainline V4L2.",
+            )
+        )
+
+    cli_cat = orjson.loads(runner.invoke(epf_app, ["catalog", "status", "--json"]).output)
+    cli_op_st = orjson.loads(runner.invoke(epf_app, ["openness", "status", "--json"]).output)
+    cli_op_chk = orjson.loads(
+        runner.invoke(epf_app, ["openness", "check", "imx219", "--strict", "--json"]).output
+    )
+    mcp_st = handle_system_status(default_project_root=tmp_path)
+    mcp_op_chk = handle_openness_check(
+        identifiers=["imx219"], policy="open-phone-strict", strict=True
+    )
+
+    assert cli_cat["data"]["exists"] is True
+    assert cli_op_st["data"]["db_exists"] is True
+    assert cli_op_chk["ok"] is True
+    assert mcp_st["data"]["catalog"] == cli_cat["data"]
+    assert mcp_st["data"]["openness"] == cli_op_st["data"]
+    assert _strip_timing(mcp_op_chk) == _strip_timing(cli_op_chk)
+
+    # EPF_HOME env override wins over TOML epf_home for both CLI and MCP.
+    env_home = tmp_path / "env_home"
+    monkeypatch.setenv("EPF_HOME", str(env_home))
+    cli_cat_env = orjson.loads(runner.invoke(epf_app, ["catalog", "status", "--json"]).output)
+    mcp_st_env = handle_system_status(default_project_root=tmp_path)
+    assert cli_cat_env["data"]["exists"] is False
+    assert mcp_st_env["data"]["catalog"]["exists"] is False
+
+
+def test_findings_8_9_10_11_13_slice_paths_wal_corrupt_and_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    proj_root: Path = ctx["proj_root"]
+
+    # Finding #8: 11-page PDF rejects 1-11 and accepts 1-10.
+    doc: Any = pymupdf.open()  # type: ignore[no-untyped-call]
+    for i in range(1, 12):
+        page = doc.new_page()
+        page.insert_text((72, 72), f"Page {i} electrical spec table")
+    pdf11_bytes: bytes = doc.tobytes()
+    doc.close()
+    sha11 = BlobStore(ctx["home"] / "blobs").put_bytes(pdf11_bytes).sha256
+    with Database(ctx["global_db_path"]) as gdb:
+        index_datasheet(gdb, BlobStore(ctx["home"] / "blobs"), sha11, scope=Scope.GLOBAL)
+    assert (
+        handle_datasheet_slice(
+            target=sha11, pages="1-11", render_png=False, default_project_root=proj_root
+        )["ok"]
+        is False
+    )
+    ok10 = handle_datasheet_slice(
+        target=sha11, pages="1-10", render_png=False, default_project_root=proj_root
+    )
+    assert ok10["ok"] is True
+    assert len(ok10["data"]["pages"]) == 10
+    _assert_no_raw_or_base64(ok10)
+
+    # Finding #13: unindexed project-only PDF sliced gets scope='project' inside local.sqlite.
+    unidx_bytes = _make_pdf_bytes("UNINDEXED PROJECT NDA SPEC PAGE 1\n")
+    proj_blobs = BlobStore(proj_root / ".epf" / "blobs")
+    unidx_sha = proj_blobs.put_bytes(unidx_bytes).sha256
+    proj_slice = handle_datasheet_slice(
+        target=unidx_sha, pages="1", render_png=False, default_project_root=proj_root
+    )
+    assert proj_slice["ok"] is True
+    with Database(ctx["proj_db_path"], read_only=True) as pdb_check:
+        row = pdb_check.connection.execute(
+            "SELECT scope FROM datasheet_documents WHERE sha256 = ?", (unidx_sha,)
+        ).fetchone()
+        assert row is not None and str(row["scope"]) == "project"
+
+    # Finding #9: server cwd outside project_root with malformed cwd/constraints.yaml.
+    outside_dir = tmp_path / "outside_cwd"
+    outside_dir.mkdir()
+    (outside_dir / "constraints.yaml").write_text("broken: [1, 2", encoding="utf-8")
+    monkeypatch.chdir(outside_dir)
+    sym_rel = handle_symbol_verify(
+        mpn="SOC-MINI",
+        package="QFN-4",
+        symbol_path=ctx["sym_path"].name,
+        default_project_root=proj_root,
+    )
+    assert sym_rel["ok"] is True
+    alt_iso = handle_part_alternates(
+        mpn="BSS138W",
+        bom_path="bom.yaml",
+        bom_line="Q1",
+        default_project_root=proj_root,
+    )
+    assert alt_iso["ok"] is True
+
+    # Finding #10: lone -wal file without -shm does not create -shm and sees pending WAL rows.
+    wal_dir = tmp_path / "wal_test"
+    wal_dir.mkdir()
+    wal_db = wal_dir / "kb.sqlite"
+    writer = sqlite3.connect(str(wal_db), isolation_level=None)
+    writer.execute("PRAGMA journal_mode = WAL;")
+    writer.execute("PRAGMA wal_autocheckpoint = 0;")
+    writer.execute("CREATE TABLE t (v TEXT);")
+    writer.execute("INSERT INTO t (v) VALUES ('pending_wal_value');")
+    # Force closing without checkpointing by copying wal sidecar before removing shm.
+    wal_sidecar = Path(f"{wal_db}-wal")
+    shm_sidecar = Path(f"{wal_db}-shm")
+    saved_wal = wal_sidecar.read_bytes() if wal_sidecar.exists() else b""
+    writer.close()
+    if saved_wal:
+        wal_sidecar.write_bytes(saved_wal)
+    shm_sidecar.unlink(missing_ok=True)
+    with Database(wal_db, read_only=True) as ro_db:
+        vals = [r["v"] for r in ro_db.connection.execute("SELECT v FROM t").fetchall()]
+    assert vals == ["pending_wal_value"]
+    assert not shm_sidecar.exists()
+
+    # Finding #11: corrupt catalog & openness DBs make system_status return ok=False.
+    (ctx["home"] / "catalogs" / "jlcpcb.sqlite").write_bytes(b"not a sqlite database")
+    (ctx["home"] / "openness" / "upstream.sqlite").write_bytes(b"also corrupt")
+    bad_status = handle_system_status(default_project_root=proj_root)
+    assert bad_status["ok"] is False
+    assert "error" in bad_status["data"]["catalog"]
+    assert "error" in bad_status["data"]["openness"]
+
+
+def test_finding14_write_cli_mcp_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shared_pdf_bytes = _make_pdf_bytes(
+        "Electrical Characteristics Table\n"
+        "RDS(on) = 18 mohm at VGS = 1.8 V\n"
+        "Drain-Source Voltage VDS max = 20 V\n"
+        "Pin 1 VDDIO 1.8V supply Pin 2 GND ground\n"
+    )
+
+    def _run_side(name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        sub = tmp_path / name
+        sub.mkdir()
+        ctx = _seed_workspace(sub, monkeypatch, pdf_bytes_override=shared_pdf_bytes)
+        proj_root: Path = ctx["proj_root"]
+        claim_obj = {
+            "attr_key": "vds_max_v",
+            "value_type": "scalar",
+            "value_json": {"value": 20.0, "unit": "V"},
+            "source_tier": "datasheet_verified",
+            "source_ref": {"source_doc_sha256": ctx["doc_sha"], "page_num": 1},
+            "verbatim_quote": "Drain-Source Voltage VDS max = 20 V",
+            "extractor_id": "parity-test",
+        }
+        pm_obj = {
+            "pin_count": 2,
+            "primary_source_tier": "manufacturer_structured",
+            "pins": [
+                {
+                    "pin_number": "1",
+                    "pin_name": "VDDIO",
+                    "direction": "power_in",
+                    "source_tier": "manufacturer_structured",
+                    "source_doc_sha256": ctx["doc_sha"],
+                    "pdf_page": 1,
+                    "verbatim_quote": "Pin 1 VDDIO 1.8V supply",
+                },
+                {
+                    "pin_number": "2",
+                    "pin_name": "GND",
+                    "direction": "power_in",
+                    "source_tier": "datasheet_verified",
+                    "source_doc_sha256": ctx["doc_sha"],
+                    "pdf_page": 1,
+                    "verbatim_quote": "Pin 2 GND ground",
+                },
+            ],
+        }
+        if name == "cli":
+            spec_res = orjson.loads(
+                runner.invoke(
+                    epf_app,
+                    [
+                        "spec",
+                        "put",
+                        "BSS138W",
+                        "--claims",
+                        json.dumps([claim_obj]),
+                        "--require-verified",
+                        "--project-root",
+                        str(proj_root),
+                        "--json",
+                    ],
+                ).output
+            )
+            pm_file = sub / "pm.json"
+            pm_file.write_text(json.dumps(pm_obj), encoding="utf-8")
+            pm_res = orjson.loads(
+                runner.invoke(
+                    epf_app,
+                    [
+                        "pinmap",
+                        "put",
+                        "SOC-MINI",
+                        "--package",
+                        "QFN-4",
+                        "--file",
+                        str(pm_file),
+                        "--project-root",
+                        str(proj_root),
+                        "--json",
+                    ],
+                ).output
+            )
+            return spec_res, pm_res
+        spec_res = handle_spec_put(
+            target="BSS138W",
+            claims=[claim_obj],
+            require_verified=True,
+            default_project_root=proj_root,
+        )
+        pm_res = handle_pinmap_put(
+            mpn="SOC-MINI",
+            package="QFN-4",
+            pinmap=pm_obj,
+            default_project_root=proj_root,
+        )
+        return spec_res, pm_res
+
+    cli_spec, cli_pm = _run_side("cli")
+    mcp_spec, mcp_pm = _run_side("mcp")
+    assert cli_spec["ok"] == mcp_spec["ok"] is True
+    assert (
+        cli_spec["data"]["items"][0]["promoted_to_verified"]
+        == mcp_spec["data"]["items"][0]["promoted_to_verified"]
+        is True
+    )
+    assert (
+        cli_spec["data"]["items"][0]["claim"]["attr_key"]
+        == mcp_spec["data"]["items"][0]["claim"]["attr_key"]
+    )
+    assert cli_pm["ok"] == mcp_pm["ok"] is True
+    assert (
+        cli_pm["data"]["pinmap"]["primary_source_tier"]
+        == mcp_pm["data"]["pinmap"]["primary_source_tier"]
+        == "datasheet_verified"
+    )
+    assert cli_pm["data"]["pinmap"]["content_hash"] == mcp_pm["data"]["pinmap"]["content_hash"]
+    assert cli_pm["warnings"] == mcp_pm["warnings"]

@@ -11,6 +11,7 @@ from typing import Annotated
 import typer
 
 from epf.cli.output import emit_envelope, should_emit_json
+from epf.core.config import ConfigError
 from epf.core.models import EnvelopeMeta, ExitCode
 from epf.sourcing.jlcpcb import (
     CDFER_DEFAULT_URL,
@@ -179,10 +180,23 @@ def catalog_status(
     json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
     _validate_provider(provider, started=started, json_out=json_out, title=title)
 
-    target_path = catalog_path if catalog_path is not None else resolve_jlcpcb_catalog_path()
     try:
+        target_path = catalog_path if catalog_path is not None else resolve_jlcpcb_catalog_path()
         with JlcpcbCatalog(target_path) as catalog:
             status = catalog.status()
+    except ConfigError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        msg = str(exc)
+        emit_envelope(
+            {"error": msg, "exists": False},
+            ok=False,
+            warnings=[msg],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_out,
+            title=title,
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+        return
     except sqlite3.DatabaseError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         msg = f"Catalog database error reading {target_path}: {exc}"

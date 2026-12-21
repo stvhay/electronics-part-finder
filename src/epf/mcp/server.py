@@ -301,7 +301,7 @@ def create_mcp_server(
             limit: int = 5,
             url: str | None = None,
             fetch_if_missing: bool = False,
-            scope: str = "global",
+            scope: str | None = None,
             project_root: str | None = None,
         ) -> dict[str, Any]:
             return handle_datasheet_locate(
@@ -449,7 +449,7 @@ def create_mcp_server(
             mpn: str,
             package: str,
             pinmap: dict[str, Any],
-            scope: str = "global",
+            scope: str | None = None,
             merge: bool = False,
             project_root: str | None = None,
         ) -> dict[str, Any]:

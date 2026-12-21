@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
+import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
@@ -15,6 +17,7 @@ from urllib.parse import quote
 import orjson
 
 from epf.core.categories import get_attr_tolerances
+from epf.core.config import resolve_effective_epf_home
 from epf.core.models import (
     CanonicalPart,
     ClaimGroup,
@@ -66,7 +69,46 @@ def resolve_global_blobs_dir(environ: Mapping[str, str] | None = None) -> Path:
 
 def resolve_catalogs_dir(environ: Mapping[str, str] | None = None) -> Path:
     """Return path to the global offline distributor catalogs directory."""
-    return resolve_epf_home(environ) / "catalogs"
+    return resolve_effective_epf_home(environ) / "catalogs"
+
+
+def open_readonly_sqlite_connection(
+    path: Path,
+) -> tuple[sqlite3.Connection, tempfile.TemporaryDirectory[str] | None]:
+    """Open a SQLite file read-only without creating sidecars in the source directory.
+
+    When a lone ``-wal`` file exists without a matching ``-shm`` file, copies the main DB
+    and ``-wal`` file into a private temporary directory so SQLite can replay pending WAL
+    transactions safely without touching the source directory.
+    """
+    resolved = path.resolve()
+    wal_path = Path(f"{resolved}-wal")
+    shm_path = Path(f"{resolved}-shm")
+    tmpdir: tempfile.TemporaryDirectory[str] | None = None
+
+    if wal_path.exists() and not shm_path.exists():
+        tmpdir = tempfile.TemporaryDirectory(prefix="epf-ro-snap-")
+        snap = Path(tmpdir.name) / resolved.name
+        try:
+            shutil.copy2(resolved, snap)
+            shutil.copy2(wal_path, Path(f"{snap}-wal"))
+            uri = f"file:{quote(str(snap))}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            return conn, tmpdir
+        except BaseException:
+            tmpdir.cleanup()
+            raise
+
+    query = "mode=ro" if (wal_path.exists() or shm_path.exists()) else "mode=ro&immutable=1"
+    uri = f"file:{quote(str(resolved))}?{query}"
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    return conn, None
 
 
 def resolve_project_db_path(project_root: Path | None = None) -> Path:
@@ -484,15 +526,9 @@ class Database:
     def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self.path = path
         self._read_only = read_only
+        self._ro_tmpdir: tempfile.TemporaryDirectory[str] | None = None
         if read_only:
-            resolved = path.resolve()
-            has_wal_sidecar = Path(f"{resolved}-wal").exists() or Path(f"{resolved}-shm").exists()
-            query = "mode=ro" if has_wal_sidecar else "mode=ro&immutable=1"
-            uri = f"file:{quote(str(resolved))}?{query}"
-            self._conn = sqlite3.connect(uri, uri=True, isolation_level=None)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA query_only = ON;")
-            self._conn.execute("PRAGMA busy_timeout = 5000;")
+            self._conn, self._ro_tmpdir = open_readonly_sqlite_connection(path)
         else:
             if str(path) != ":memory:":
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -527,7 +563,12 @@ class Database:
         self.close()
 
     def close(self) -> None:
-        self._conn.close()
+        try:
+            self._conn.close()
+        finally:
+            if self._ro_tmpdir is not None:
+                self._ro_tmpdir.cleanup()
+                self._ro_tmpdir = None
 
     @staticmethod
     def _validate_schema_version_value(raw: object) -> int:

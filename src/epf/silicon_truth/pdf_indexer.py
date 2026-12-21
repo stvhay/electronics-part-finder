@@ -662,7 +662,12 @@ def extract_page_tables(
         (digest,),
     ).fetchone()
     if doc_row is None:
-        indexed = index_datasheet(db, blobs, digest)
+        inferred_scope = (
+            Scope.PROJECT
+            if (db.path.parent.name == ".epf" and db.path.name == "local.sqlite")
+            else Scope.GLOBAL
+        )
+        indexed = index_datasheet(db, blobs, digest, scope=inferred_scope)
         page_count = indexed.page_count
     else:
         page_count = int(doc_row["page_count"])
@@ -776,6 +781,7 @@ def slice_datasheet(
     include_tables: bool = True,
     render_png: bool = True,
     max_pages: int = DEFAULT_MAX_SLICE_PAGES,
+    scope: Scope | None = None,
 ) -> DatasheetSlice:
     """Slice text, extracted tables, and high-DPI PNG renders for targeted datasheet pages."""
     if dpi < 72 or dpi > 600:
@@ -796,7 +802,16 @@ def slice_datasheet(
         (digest,),
     ).fetchone()
     if doc_row is None:
-        indexed = index_datasheet(db, blobs, digest)
+        inferred_scope = (
+            scope
+            if scope is not None
+            else (
+                Scope.PROJECT
+                if (db.path.parent.name == ".epf" and db.path.name == "local.sqlite")
+                else Scope.GLOBAL
+            )
+        )
+        indexed = index_datasheet(db, blobs, digest, scope=inferred_scope)
         page_count = indexed.page_count
         doc_scope = indexed.scope
         toc = indexed.toc

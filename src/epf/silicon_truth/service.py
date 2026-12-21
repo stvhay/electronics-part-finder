@@ -9,11 +9,13 @@ from typing import Any
 import orjson
 from pydantic import ValidationError
 
+from epf.bom.models import contains_private_path
 from epf.core.blobs import BlobStore, validate_sha256
 from epf.core.config import expand_user_path, load_config
 from epf.core.db import Database, resolve_epf_home, resolve_project_db_path
 from epf.core.models import CanonicalPart, Scope, SpecClaim, VerificationStatus
 from epf.silicon_truth.nda import load_merged_part
+from epf.silicon_truth.pinmap_store import get_pinmap, resolve_base_electrical_key
 from epf.silicon_truth.specs import ALLOWED_SPEC_PUT_TIERS, SpecVerificationError
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -90,20 +92,179 @@ def resolve_subject_key(
     return (target.strip(), None)
 
 
+def is_digest_project_only(
+    digest: str,
+    *,
+    project_db: Database | None,
+    project_blobs: BlobStore | None,
+    global_blobs: BlobStore | None,
+) -> bool:
+    """Return True if ``digest`` exists in project-local storage and not in global storage."""
+    if not is_sha256_hex(digest):
+        return False
+    norm = validate_sha256(digest)
+    if global_blobs is not None and global_blobs.exists(norm):
+        return False
+    if project_blobs is not None and project_blobs.exists(norm):
+        return True
+    if project_db is not None:
+        has_table = (
+            project_db.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='datasheet_documents'"
+            ).fetchone()
+            is not None
+        )
+        if has_table:
+            row = project_db.connection.execute(
+                "SELECT 1 FROM datasheet_documents WHERE sha256 = ?", (norm,)
+            ).fetchone()
+            if row is not None:
+                return True
+    return False
+
+
+def is_target_project_owned(
+    target: str,
+    *,
+    project_db: Database | None,
+    package_code: str | None = None,
+) -> bool:
+    """Return True if ``target`` matches a project-scoped/NDA part or project PinMap."""
+    if project_db is None or not target.strip():
+        return False
+    proj_part = load_merged_part(target, global_db=None, project_db=project_db)
+    if proj_part is not None and (proj_part.scope == Scope.PROJECT or proj_part.is_custom_nda):
+        return True
+    if package_code is not None:
+        key = resolve_base_electrical_key(project_db, target)
+        existing_pm = get_pinmap(project_db, key, package_code, scope=Scope.PROJECT)
+        if existing_pm is not None:
+            return True
+    return False
+
+
+def resolve_pinmap_put_scope(
+    mpn: str,
+    package: str,
+    raw_payload: dict[str, Any],
+    *,
+    explicit_scope: Scope | None,
+    project_db_path: Path,
+    project_blobs_dir: Path,
+    global_blobs_dir: Path,
+) -> Scope:
+    """Resolve and validate target scope for ``pinmap put`` before opening writable DBs."""
+    payload_scope: Scope | None = None
+    raw_scope = raw_payload.get("scope")
+    if raw_scope is not None:
+        if not isinstance(raw_scope, str) or not raw_scope.strip():
+            raise ValueError(
+                f"Invalid payload scope {raw_scope!r}; expected 'global' or 'project'."
+            )
+        try:
+            payload_scope = Scope(raw_scope.strip().lower())
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid payload scope {raw_scope!r}; expected 'global' or 'project'."
+            ) from exc
+
+    if explicit_scope is not None and payload_scope is not None and explicit_scope != payload_scope:
+        raise ValueError(
+            f"Conflicting scope: requested {explicit_scope.value!r} but payload specifies "
+            f"{payload_scope.value!r}."
+        )
+
+    requested_scope = explicit_scope if explicit_scope is not None else payload_scope
+    project_db: Database | None = None
+    try:
+        if project_db_path.is_file():
+            project_db = Database(project_db_path, read_only=True)
+        proj_blobs = BlobStore(project_blobs_dir) if project_blobs_dir.is_dir() else None
+        glob_blobs = BlobStore(global_blobs_dir) if global_blobs_dir.is_dir() else None
+
+        raw_key = raw_payload.get("base_electrical_key")
+        proj_owned = is_target_project_owned(mpn, project_db=project_db, package_code=package)
+        if not proj_owned and raw_key is not None and str(raw_key).strip():
+            proj_owned = is_target_project_owned(
+                str(raw_key).strip(), project_db=project_db, package_code=package
+            )
+
+        if proj_owned:
+            if requested_scope == Scope.GLOBAL:
+                raise ValueError(
+                    "Cannot write PinMap for project-scoped/NDA target to global scope; "
+                    "use scope='project' or promote explicitly via "
+                    "'epf part promote --confirm-public'."
+                )
+            return Scope.PROJECT
+
+        eff_scope = requested_scope if requested_scope is not None else Scope.GLOBAL
+        if eff_scope == Scope.GLOBAL:
+            pins = raw_payload.get("pins")
+            if isinstance(pins, list):
+                for pin in pins:
+                    if not isinstance(pin, dict):
+                        continue
+                    doc_sha = pin.get("source_doc_sha256")
+                    if isinstance(doc_sha, str) and is_digest_project_only(
+                        doc_sha,
+                        project_db=project_db,
+                        project_blobs=proj_blobs,
+                        global_blobs=glob_blobs,
+                    ):
+                        raise ValueError(
+                            "Cannot write global PinMap citing a project-local NDA datasheet blob."
+                        )
+        return eff_scope
+    finally:
+        if project_db is not None:
+            project_db.close()
+
+
 def validate_spec_put_claims(
     raw_items: list[Any],
     *,
     default_subject_key: str,
     default_scope: Scope,
 ) -> list[SpecClaim]:
-    """Validate SpecClaim objects and enforce caller trust-tier ceiling."""
+    """Validate SpecClaim objects, enforcing target subject/scope and trust-tier ceiling."""
     claims: list[SpecClaim] = []
     for item in raw_items:
         if not isinstance(item, dict):
             raise ValueError("Each entry in claims JSON must be an object.")
         payload = dict(item)
-        payload.setdefault("subject_key", default_subject_key)
-        payload.setdefault("scope", default_scope.value)
+        if "subject_key" in payload and payload["subject_key"] is not None:
+            supplied_subj = str(payload["subject_key"]).strip()
+            if supplied_subj != default_subject_key:
+                raise ValueError(
+                    f"Claim subject_key {supplied_subj!r} does not match target "
+                    f"{default_subject_key!r}."
+                )
+        payload["subject_key"] = default_subject_key
+
+        if "scope" in payload and payload["scope"] is not None:
+            raw_sc = str(payload["scope"]).strip().lower()
+            try:
+                supplied_scope = Scope(raw_sc)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid claim scope {payload['scope']!r}; expected 'global' or 'project'."
+                ) from exc
+            if supplied_scope != default_scope:
+                raise SpecVerificationError(
+                    "SCOPE_MISMATCH",
+                    (
+                        f"Claim scope {supplied_scope.value!r} does not match target scope "
+                        f"{default_scope.value!r}."
+                    ),
+                    details={
+                        "subject_key": default_subject_key,
+                        "claim_scope": supplied_scope.value,
+                        "target_scope": default_scope.value,
+                    },
+                )
+        payload["scope"] = default_scope.value
+
         try:
             claim = SpecClaim.model_validate(payload)
         except ValidationError as exc:
@@ -127,6 +288,45 @@ def validate_spec_put_claims(
             claim.model_copy(update={"verification_status": VerificationStatus.UNVERIFIED})
         )
     return claims
+
+
+def assert_global_claims_non_nda(
+    claims: list[SpecClaim],
+    *,
+    target_is_project_owned: bool,
+    project_db: Database | None,
+    project_blobs: BlobStore | None,
+    global_blobs: BlobStore | None,
+) -> None:
+    """Reject writing project-owned targets, NDA blobs, or private paths into global scope."""
+    if target_is_project_owned:
+        raise ValueError(
+            "Cannot write global SpecClaim for a project-scoped/NDA target; "
+            "use scope='project' or promote explicitly via 'epf part promote --confirm-public'."
+        )
+    for claim in claims:
+        doc_sha = claim.source_ref.source_doc_sha256
+        if doc_sha and is_digest_project_only(
+            doc_sha,
+            project_db=project_db,
+            project_blobs=project_blobs,
+            global_blobs=global_blobs,
+        ):
+            raise ValueError(
+                "Cannot write global SpecClaim citing a project-local NDA datasheet blob."
+            )
+        if claim.verbatim_quote and contains_private_path(claim.verbatim_quote):
+            raise ValueError(
+                "Cannot write global SpecClaim whose verbatim_quote contains a private/NDA path."
+            )
+        if claim.source_ref.repo_url and contains_private_path(claim.source_ref.repo_url):
+            raise ValueError(
+                "Cannot write global SpecClaim whose repo_url contains a private/NDA path."
+            )
+        if claim.source_ref.file_path and contains_private_path(claim.source_ref.file_path):
+            raise ValueError(
+                "Cannot write global SpecClaim whose file_path contains a private/NDA path."
+            )
 
 
 def parse_claims_json_bytes(
