@@ -306,8 +306,8 @@ def curve_import(
         typer.Option(
             "--source-vendor",
             help=(
-                "Optional explicit vendor provenance for generic CSV imports "
-                "(grants manufacturer_structured trust tier)."
+                "Explicit vendor provenance required to grant manufacturer_structured trust "
+                "(otherwise CSV curves import as datasheet_llm_unverified)."
             ),
         ),
     ] = None,

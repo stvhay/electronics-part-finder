@@ -180,7 +180,7 @@ def test_import_murata_tdk_kemet_and_generic_csvs(
     tmp_db: Database,
     tmp_blobs: BlobStore,
 ) -> None:
-    # 1. Murata SimSurfing (auto-detected)
+    # 1. Murata SimSurfing (auto-detected layout, explicit source_vendor provenance)
     murata = import_curve_csv(
         tmp_db,
         tmp_blobs,
@@ -189,9 +189,11 @@ def test_import_murata_tdk_kemet_and_generic_csvs(
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
         csv_format=CurveCsvFormat.AUTO,
         package_code="0402",
+        source_vendor="murata",
     )
     assert murata.source_tier == SourceTier.MANUFACTURER_STRUCTURED
     assert murata.source_vendor == "murata"
+    assert murata.metadata_json.get("csv_format") == "murata"
     assert murata.x_unit == "V"
     assert murata.y_unit == "F"
     assert murata.source_blob_sha256 is not None
@@ -212,6 +214,7 @@ def test_import_murata_tdk_kemet_and_generic_csvs(
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
         csv_format=CurveCsvFormat.MURATA,
         package_code="0402",
+        source_vendor="murata",
     )
     assert murata_pct.metadata_json.get("derived_from_pct_change") is True
     assert evaluate_curve(murata_pct, 3.0).value == pytest.approx(4.0e-6)
@@ -225,8 +228,11 @@ def test_import_murata_tdk_kemet_and_generic_csvs(
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
         csv_format=CurveCsvFormat.AUTO,
         package_code="0402",
+        source_vendor="tdk",
     )
     assert tdk.source_vendor == "tdk"
+    assert tdk.source_tier == SourceTier.MANUFACTURER_STRUCTURED
+    assert tdk.metadata_json.get("csv_format") == "tdk"
     assert tdk.y_unit == "F"
     ev_t = evaluate_curve(tdk, 3.8)
     # Between (3.5, 5.75uF) and (4.0, 5.20uF): 5.75 - 0.6*(0.55) = 5.42 uF
@@ -241,8 +247,11 @@ def test_import_murata_tdk_kemet_and_generic_csvs(
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
         csv_format=CurveCsvFormat.AUTO,
         package_code="0402",
+        source_vendor="kemet",
     )
     assert kemet.source_vendor == "kemet"
+    assert kemet.source_tier == SourceTier.MANUFACTURER_STRUCTURED
+    assert kemet.metadata_json.get("csv_format") == "kemet"
     ev_k = evaluate_curve(kemet, 3.8)
     # Between (3.5, 4.05uF) and (4.0, 3.60uF): 4.05 - 0.6*(0.45) = 3.78 uF
     assert ev_k.value == pytest.approx(3.78e-6)
@@ -539,7 +548,7 @@ def test_curve_and_model_cli_end_to_end(
     app = _make_cli_app()
     runner = CliRunner()
 
-    # 1. curve import (Murata CSV)
+    # 1. curve import (Murata CSV with explicit --source-vendor)
     imp = runner.invoke(
         app,
         [
@@ -554,6 +563,8 @@ def test_curve_and_model_cli_end_to_end(
             "dc_bias_cap_vs_v",
             "--package",
             "0402",
+            "--source-vendor",
+            "murata",
             "--json",
         ],
     )
@@ -1148,8 +1159,10 @@ def test_p1_4_vendor_csv_identity_matching_and_rejection(
         "murata:GRM155R60J106ME15J",
         FIXTURES_DIR / "murata_grm155r60j106me15_dc_bias.csv",
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        source_vendor="murata",
     )
     assert ok_variant.source_vendor == "murata"
+    assert ok_variant.source_tier == SourceTier.MANUFACTURER_STRUCTURED
 
     # Known DB alias passes
     tmp_db.connection.execute(
@@ -1176,8 +1189,10 @@ def test_p1_4_vendor_csv_identity_matching_and_rejection(
         "tdk:C1005X5R1A106M_ALIAS",
         FIXTURES_DIR / "tdk_c1005x5r1a106m_dc_bias.csv",
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        source_vendor="tdk",
     )
     assert ok_alias.source_vendor == "tdk"
+    assert ok_alias.source_tier == SourceTier.MANUFACTURER_STRUCTURED
 
     blobs_before = int(tmp_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
 
@@ -1425,7 +1440,9 @@ def test_r2_p1_2_excel_padded_title_still_parses_cleanly() -> None:
         padded_tdk,
         base_electrical_key="tdk:C1005X5R1A106M050BC",
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        source_vendor="tdk",
     )
+    assert curve.metadata_json.get("csv_format") == "tdk"
     assert curve.source_vendor == "tdk"
     assert curve.source_tier == SourceTier.MANUFACTURER_STRUCTURED
     assert evaluate_curve(curve, 3.8).value == pytest.approx(5.42e-6)
@@ -1586,9 +1603,11 @@ def test_r2_p1_4_equivalent_repeated_declarations_variants_and_aliases_still_pas
         "tdk:C1005X5R1A106M050BC",
         rep_tdk,
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        source_vendor="tdk",
     )
     assert c_rep.metadata_json.get("csv_manufacturer") == "tdk"
     assert c_rep.metadata_json.get("csv_part_number") == "C1005X5R1A106M050BC"
+    assert c_rep.source_vendor == "tdk"
     assert c_rep.source_tier == SourceTier.MANUFACTURER_STRUCTURED
 
     # Repeated packaging variants (Murata D vs J suffix)
@@ -1611,9 +1630,11 @@ def test_r2_p1_4_equivalent_repeated_declarations_variants_and_aliases_still_pas
         "murata:GRM155R60J106ME15",
         rep_murata,
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        source_vendor="murata",
     )
     assert c_var.metadata_json.get("csv_manufacturer") == "murata"
     assert c_var.metadata_json.get("csv_part_number") == "GRM155R60J106ME15D"
+    assert c_var.source_vendor == "murata"
     assert c_var.source_tier == SourceTier.MANUFACTURER_STRUCTURED
 
 
@@ -1676,44 +1697,77 @@ def test_r2_p1_5_incidental_vendor_mentions_do_not_grant_manufacturer_trust(
     assert curve.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
 
 
-def test_r2_p1_5_all_four_shipped_vendor_fixtures_detect_as_manufacturer_structured(
+def test_r4_p1_5_option_a_shipped_fixtures_require_explicit_source_vendor(
     tmp_db: Database,
     tmp_blobs: BlobStore,
 ) -> None:
-    """All 4 shipped vendor CSV fixtures still auto-detect as MANUFACTURER_STRUCTURED."""
+    """Option A: all 4 shipped vendor fixtures parse layout/values, but need source_vendor."""
     fixtures = [
         (
             "murata_grm155r60j106me15_dc_bias.csv",
             "murata:GRM155R60J106ME15",
+            CurveCsvFormat.MURATA,
             "murata",
+            3.8,
+            3.41e-6,
         ),
         (
             "murata_percent_only_dc_bias.csv",
             "murata:GRM155R60J106ME05",
+            CurveCsvFormat.MURATA,
             "murata",
+            3.0,
+            4.0e-6,
         ),
         (
             "tdk_c1005x5r1a106m_dc_bias.csv",
             "tdk:C1005X5R1A106M050BC",
+            CurveCsvFormat.TDK,
             "tdk",
+            3.8,
+            5.42e-6,
         ),
         (
             "kemet_c0402c106m9pactu_dc_bias.csv",
             "kemet:C0402C106M9PACTU",
+            CurveCsvFormat.KEMET,
             "kemet",
+            3.8,
+            3.78e-6,
         ),
     ]
-    for filename, key, expected_vendor in fixtures:
-        curve = import_curve_csv(
+    for filename, key, expected_fmt, expected_vendor, eval_v, expected_cap_f in fixtures:
+        # 1. Without source_vendor (both AUTO and explicit vendor csv_format) -> UNVERIFIED
+        for req_fmt in (CurveCsvFormat.AUTO, expected_fmt):
+            unverified = import_curve_csv(
+                tmp_db,
+                tmp_blobs,
+                key,
+                FIXTURES_DIR / filename,
+                curve_type=CurveType.DC_BIAS_CAP_VS_V,
+                csv_format=req_fmt,
+            )
+            assert unverified.metadata_json.get("csv_format") == expected_fmt.value, filename
+            assert evaluate_curve(unverified, eval_v).value == pytest.approx(expected_cap_f)
+            assert unverified.source_vendor is None, f"{filename} ({req_fmt.value})"
+            assert unverified.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED, (
+                f"{filename} ({req_fmt.value})"
+            )
+
+        # 2. With explicit source_vendor -> MANUFACTURER_STRUCTURED
+        verified = import_curve_csv(
             tmp_db,
             tmp_blobs,
             key,
             FIXTURES_DIR / filename,
             curve_type=CurveType.DC_BIAS_CAP_VS_V,
             csv_format=CurveCsvFormat.AUTO,
+            source_vendor=expected_vendor,
         )
-        assert curve.source_vendor == expected_vendor, filename
-        assert curve.source_tier == SourceTier.MANUFACTURER_STRUCTURED, filename
+        assert verified.metadata_json.get("csv_format") == expected_fmt.value, filename
+        assert evaluate_curve(verified, eval_v).value == pytest.approx(expected_cap_f)
+        assert verified.source_vendor == expected_vendor, filename
+        assert verified.source_tier == SourceTier.MANUFACTURER_STRUCTURED, filename
 
 
 # ---------------------------------------------------------------------------
@@ -1856,6 +1910,7 @@ def test_r3_p1_2_fully_specified_mv_uf_unit_row_evaluates_accurately(
 @pytest.mark.parametrize(
     ("name", "banner_line"),
     [
+        ("tdk_seat_unavailable_bench_repro", "TDK SEAT unavailable - using bench data"),
         ("tdk_corp_datasheet_compare", "# TDK Corporation datasheet to compare later"),
         ("tdk_comparison_ccv_pending", "# TDK comparison with CCV pending"),
         ("commented_tdk_ccv_export", "# TDK Corporation CCV Synthetic Export"),
@@ -1870,7 +1925,7 @@ def test_r3_p1_5_vendor_prefixed_incidental_comments_never_manufacture_trust(
     name: str,
     banner_line: str,
 ) -> None:
-    """R3 P1-5: vendor-prefixed incidental comments stay unverified with source_vendor=None."""
+    """R3/R4 P1-5: incidental vendor notes & SEAT bench repro stay unverified (vendor=None)."""
     csv_file = tmp_path / f"{name}.csv"
     csv_file.write_text(
         f"{banner_line}\nVoltage (V),Capacitance (uF)\n0,10\n3.8,6\n",
@@ -1884,5 +1939,114 @@ def test_r3_p1_5_vendor_prefixed_incidental_comments_never_manufacture_trust(
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
         csv_format=CurveCsvFormat.AUTO,
     )
+    assert curve.metadata_json.get("csv_format") == "generic"
+    assert evaluate_curve(curve, 3.8).value == pytest.approx(6.0e-6)
     assert curve.source_vendor is None
     assert curve.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "placeholder_vendor",
+    ["", "   ", "auto", "AUTO", "generic", "Generic", "unknown", "UNKNOWN", "none", "None"],
+)
+def test_r4_p1_5_option_a_placeholder_source_vendor_stays_unverified(
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    placeholder_vendor: str,
+) -> None:
+    """Option A: placeholder source_vendor values never grant MANUFACTURER_STRUCTURED."""
+    # Even on a genuine vendor export fixture, placeholder source_vendor stays UNVERIFIED
+    curve_tdk = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "tdk:C1005X5R1A106M050BC",
+        FIXTURES_DIR / "tdk_c1005x5r1a106m_dc_bias.csv",
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        csv_format=CurveCsvFormat.AUTO,
+        source_vendor=placeholder_vendor,
+    )
+    assert curve_tdk.metadata_json.get("csv_format") == "tdk"
+    assert curve_tdk.source_vendor is None
+    assert curve_tdk.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+
+    # And via CLI `--source-vendor`
+    monkeypatch.setenv("EPF_HOME", str(tmp_path / "epf_home"))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "cfg.toml"))
+    app = _make_cli_app()
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "curve",
+            "import",
+            "tdk:C1005X5R1A106M050BC",
+            "--file",
+            str(FIXTURES_DIR / "tdk_c1005x5r1a106m_dc_bias.csv"),
+            "--type",
+            "dc_bias_cap_vs_v",
+            "--format",
+            "auto",
+            "--source-vendor",
+            placeholder_vendor,
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)["data"]
+    assert data["source_vendor"] is None
+    assert data["source_tier"] == "datasheet_llm_unverified"
+
+
+def test_r4_p1_5_option_a_cli_vendor_fixture_without_and_with_source_vendor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Option A CLI: vendor fixture without --source-vendor is unverified; with it is structured."""
+    monkeypatch.setenv("EPF_HOME", str(tmp_path / "epf_home"))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "cfg.toml"))
+    app = _make_cli_app()
+    runner = CliRunner()
+
+    res_unverified = runner.invoke(
+        app,
+        [
+            "curve",
+            "import",
+            "tdk:C1005X5R1A106M050BC",
+            "--file",
+            str(FIXTURES_DIR / "tdk_c1005x5r1a106m_dc_bias.csv"),
+            "--type",
+            "dc_bias_cap_vs_v",
+            "--format",
+            "auto",
+            "--json",
+        ],
+    )
+    assert res_unverified.exit_code == 0, res_unverified.output
+    unv_data = json.loads(res_unverified.output)["data"]
+    assert unv_data["source_vendor"] is None
+    assert unv_data["source_tier"] == "datasheet_llm_unverified"
+
+    res_verified = runner.invoke(
+        app,
+        [
+            "curve",
+            "import",
+            "tdk:C1005X5R1A106M050BC",
+            "--file",
+            str(FIXTURES_DIR / "tdk_c1005x5r1a106m_dc_bias.csv"),
+            "--type",
+            "dc_bias_cap_vs_v",
+            "--format",
+            "auto",
+            "--source-vendor",
+            "tdk",
+            "--json",
+        ],
+    )
+    assert res_verified.exit_code == 0, res_verified.output
+    ver_data = json.loads(res_verified.output)["data"]
+    assert ver_data["source_vendor"] == "tdk"
+    assert ver_data["source_tier"] == "manufacturer_structured"

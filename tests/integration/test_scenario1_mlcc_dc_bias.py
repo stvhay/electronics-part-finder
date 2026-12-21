@@ -158,6 +158,7 @@ def test_scenario1_mlcc_dc_bias_end_to_end(tmp_db: Database, tmp_blobs: BlobStor
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
         csv_format=CurveCsvFormat.AUTO,
         package_code="0402",
+        source_vendor="murata",
     )
 
     # 2. KEMET 0402 10uF 6.3V X5R (0.60 mm) — sags to 3.78 uF @ 3.8V -> FAIL
@@ -181,6 +182,7 @@ def test_scenario1_mlcc_dc_bias_end_to_end(tmp_db: Database, tmp_blobs: BlobStor
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
         csv_format=CurveCsvFormat.AUTO,
         package_code="0402",
+        source_vendor="kemet",
     )
 
     # 3. TDK 0402 10uF 10V X5R (0.55 mm) — holds 5.42 uF @ 3.8V -> PASS!
@@ -204,6 +206,7 @@ def test_scenario1_mlcc_dc_bias_end_to_end(tmp_db: Database, tmp_blobs: BlobStor
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
         csv_format=CurveCsvFormat.AUTO,
         package_code="0402",
+        source_vendor="tdk",
     )
 
     # 4. Tall 0603 10uF 10V X5R (0.90 mm) — good cap (6.2 uF), fails height <= 0.65 mm -> FAIL
@@ -937,6 +940,7 @@ def test_r3_p1_2_incomplete_unit_row_repro_and_mv_uf_control(
         curve_type=CurveType.DC_BIAS_CAP_VS_V,
         csv_format=CurveCsvFormat.AUTO,
         package_code="0402",
+        source_vendor="tdk",
     )
     assert curve.source_vendor == "tdk"
     assert curve.source_tier == SourceTier.MANUFACTURER_STRUCTURED
@@ -969,8 +973,9 @@ def test_r3_p1_5_vendor_prefixed_incidental_comments_fail_strict_trust_gate(
     tmp_blobs: BlobStore,
     tmp_path: Path,
 ) -> None:
-    """R3 P1-5 integration: TDK/Murata/KEMET prefixed incidental comments yield 0 strict hits."""
+    """R3/R4 P1-5 integration: SEAT bench repro & incidental comments yield 0 strict hits."""
     cases = [
+        ("INC_TDK_SEAT_BENCH", "TDK SEAT unavailable - using bench data"),
         ("INC_TDK_CORP_DS", "# TDK Corporation datasheet to compare later"),
         ("INC_TDK_CCV_PENDING", "# TDK comparison with CCV pending"),
         ("INC_TDK_COMMENTED_EXPORT", "# TDK Corporation CCV Synthetic Export"),
@@ -1018,3 +1023,154 @@ def test_r3_p1_5_vendor_prefixed_incidental_comments_fail_strict_trust_gate(
             source="local",
         )
         assert res_strict.candidates == [], f"{mpn} must yield zero strict verified candidates"
+
+
+def test_r4_p1_5_option_a_shipped_fixtures_without_source_vendor_fail_strict_trust_gate(
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+) -> None:
+    """Option A: all 4 shipped fixtures without source_vendor yield 0 strict verified hits."""
+    fixtures = [
+        (
+            "murata",
+            "Murata",
+            "GRM155R60J106ME15D",
+            "murata:GRM155R60J106ME15",
+            "murata_grm155r60j106me15_dc_bias.csv",
+            "murata",
+            3.0,
+            4.2e-6,
+        ),
+        (
+            "murata",
+            "Murata",
+            "GRM155R60J106ME05D",
+            "murata:GRM155R60J106ME05",
+            "murata_percent_only_dc_bias.csv",
+            "murata",
+            3.0,
+            4.0e-6,
+        ),
+        (
+            "tdk",
+            "TDK",
+            "C1005X5R1A106M050BC",
+            "tdk:C1005X5R1A106M050BC",
+            "tdk_c1005x5r1a106m_dc_bias.csv",
+            "tdk",
+            3.8,
+            5.42e-6,
+        ),
+        (
+            "kemet",
+            "KEMET",
+            "C0402C106M9PACTU",
+            "kemet:C0402C106M9PACTU",
+            "kemet_c0402c106m9pactu_dc_bias.csv",
+            "kemet",
+            3.0,
+            4.55e-6,
+        ),
+    ]
+
+    for (
+        mfr_norm,
+        mfr_disp,
+        mpn,
+        base_key,
+        filename,
+        expected_fmt,
+        bias_v,
+        expected_cap_f,
+    ) in fixtures:
+        part = _seed_mlcc(
+            tmp_db,
+            manufacturer_norm=mfr_norm,
+            manufacturer_display=mfr_disp,
+            mpn=mpn,
+            base_key=base_key,
+            package_code="0402",
+            max_height_m=0.00055,
+            nominal_cap_f=10e-6,
+            voltage_rated_v=10.0,
+            dielectric="X5R",
+        )
+        # 1. Import WITHOUT source_vendor: parses accurately, stays UNVERIFIED, 0 strict hits
+        unv = import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            part.base_electrical_key,
+            FIXTURES_DIR / filename,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            csv_format=CurveCsvFormat.AUTO,
+            package_code="0402",
+        )
+        assert unv.metadata_json.get("csv_format") == expected_fmt, filename
+        assert unv.source_vendor is None, filename
+        assert unv.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED, filename
+
+        where = [f"capacitance_eff_f@vdc_v={bias_v} >= 3.5uF", "max_height_m <= 0.65mm"]
+        res_unverified = search_parts(
+            tmp_db,
+            query=mpn,
+            where=where,
+            strict=True,
+            min_trust=SourceTier.DATASHEET_VERIFIED,
+            source="local",
+        )
+        assert res_unverified.candidates == [], (
+            f"{filename} without source_vendor must yield 0 strict verified candidates"
+        )
+
+        # Placeholder source_vendor values also stay UNVERIFIED and fail strict trust gate
+        for placeholder in ("", "auto", "generic", "unknown", "none"):
+            ph = import_curve_csv(
+                tmp_db,
+                tmp_blobs,
+                part.base_electrical_key,
+                FIXTURES_DIR / filename,
+                curve_type=CurveType.DC_BIAS_CAP_VS_V,
+                csv_format=CurveCsvFormat.AUTO,
+                package_code="0402",
+                source_vendor=placeholder,
+            )
+            assert ph.source_vendor is None
+            assert ph.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+
+        res_placeholder = search_parts(
+            tmp_db,
+            query=mpn,
+            where=where,
+            strict=True,
+            min_trust=SourceTier.DATASHEET_VERIFIED,
+            source="local",
+        )
+        assert res_placeholder.candidates == []
+
+        # 2. Import WITH explicit source_vendor: upgrades to MANUFACTURER_STRUCTURED & PASSES
+        ver = import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            part.base_electrical_key,
+            FIXTURES_DIR / filename,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            csv_format=CurveCsvFormat.AUTO,
+            package_code="0402",
+            source_vendor=mfr_norm,
+        )
+        assert ver.source_vendor == mfr_norm, filename
+        assert ver.source_tier == SourceTier.MANUFACTURER_STRUCTURED, filename
+
+        res_verified = search_parts(
+            tmp_db,
+            query=mpn,
+            where=where,
+            strict=True,
+            min_trust=SourceTier.DATASHEET_VERIFIED,
+            source="local",
+        )
+        assert len(res_verified.candidates) == 1, filename
+        assert res_verified.candidates[0].verdict == ConstraintVerdict.PASS, filename
+        assert res_verified.candidates[0].constraint_results[0].actual_value == pytest.approx(
+            expected_cap_f
+        )

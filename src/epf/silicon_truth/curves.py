@@ -1155,7 +1155,7 @@ _MURATA_EXPORT_BANNER_RE = re.compile(
     re.IGNORECASE,
 )
 _TDK_EXPORT_BANNER_RE = re.compile(
-    r"^tdk(?:\s+corporation)?\s+(?:ccv|seat)"
+    r"^tdk(?:\s+corporation)?\s+ccv"
     r"(?:\s+[\w/-]+){0,6}\s+(?:export|data|characteristic(?:s)?|curve)(?:\s+\([^()]+\))?$",
     re.IGNORECASE,
 )
@@ -1296,9 +1296,11 @@ def _looks_like_partial_unit_row(cells: list[str]) -> bool:
 def _match_vendor_export_banner(row: list[str]) -> CurveCsvFormat | None:
     """Recognize an anchored vendor export banner line in preamble rows.
 
+    Used strictly for CSV layout detection (``csv_format='auto'``) and preamble identity
+    conflict validation; banners NEVER grant ``SourceTier.MANUFACTURER_STRUCTURED`` trust.
     Only explicit export tool signatures matching the full-line export grammar qualify:
     - Murata SimSurfing banners may appear as a ``#`` comment line or non-comment preamble title.
-    - TDK CCV/SEAT and KEMET K-Sim banners must appear as non-comment preamble title lines.
+    - TDK CCV and KEMET K-Sim banners must appear as non-comment preamble title lines.
     Incidental notes/comments mentioning vendor names (e.g. ``# TDK Corporation datasheet to
     compare later`` or ``# TDK comparison with CCV pending``) return None.
     """
@@ -1959,7 +1961,14 @@ def parse_curve_csv_text(
     source_vendor: str | None = None,
     known_aliases: Sequence[tuple[str | None, str]] = (),
 ) -> BehavioralCurve:
-    """Parse Murata SimSurfing, TDK CCV, KEMET K-Sim, or generic SI CSV into a BehavioralCurve."""
+    """Parse Murata SimSurfing, TDK CCV, KEMET K-Sim, or generic SI CSV into a BehavioralCurve.
+
+    ``csv_format='auto'`` detects layout/columns/units and validates preamble identity conflicts
+    only; it never infers ``source_vendor`` or grants ``SourceTier.MANUFACTURER_STRUCTURED``.
+    ``SourceTier.MANUFACTURER_STRUCTURED`` is granted strictly when the caller supplies a
+    non-placeholder ``source_vendor``; otherwise curves default to
+    ``SourceTier.DATASHEET_LLM_UNVERIFIED`` with ``source_vendor=None``.
+    """
     ct = curve_type if isinstance(curve_type, CurveType) else CurveType(curve_type.strip().lower())
     req_fmt = (
         csv_format
@@ -2111,14 +2120,11 @@ def parse_curve_csv_text(
     ):
         explicit_vendor = None
 
-    # Separate parser format selection from provenance trust: only a recognized vendor export
-    # banner in preamble rows or an explicit caller source_vendor grants MANUFACTURER_STRUCTURED.
-    if export_banner_fmt is not None:
+    # Explicit provenance only: CSV headers, banners, comments, and csv_format are used strictly
+    # for layout/column/unit parsing and preamble identity validation, never to grant trust.
+    if explicit_vendor is not None:
         resolved_tier = SourceTier.MANUFACTURER_STRUCTURED
-        resolved_vendor: str | None = explicit_vendor or export_banner_fmt.value
-    elif explicit_vendor is not None:
-        resolved_tier = SourceTier.MANUFACTURER_STRUCTURED
-        resolved_vendor = explicit_vendor
+        resolved_vendor: str | None = explicit_vendor
     else:
         resolved_tier = SourceTier.DATASHEET_LLM_UNVERIFIED
         resolved_vendor = None
@@ -2161,7 +2167,12 @@ def import_curve_csv(
     project_blobs: BlobStore | None = None,
     global_blobs: BlobStore | None = None,
 ) -> BehavioralCurve:
-    """Import a vendor/generic CSV file, content-address its raw blob, and persist the curve."""
+    """Import a vendor/generic CSV file, content-address its raw blob, and persist the curve.
+
+    Provenance trust is explicit-only: pass a non-placeholder ``source_vendor`` to grant
+    ``SourceTier.MANUFACTURER_STRUCTURED``; otherwise the imported curve is persisted as
+    ``SourceTier.DATASHEET_LLM_UNVERIFIED`` with ``source_vendor=None``.
+    """
     if not file_path.is_file():
         raise CurveError(f"Curve CSV file does not exist: {file_path}")
 
