@@ -118,14 +118,20 @@ def _resolve_line_artifacts(
     found_in_store = primary is not None
 
     if primary is None:
+        raw_mpn = line.mpn.strip()
         mfg_disp = (line.manufacturer or "").strip()
+        if not mfg_disp and ":" in raw_mpn:
+            prefix, suffix = raw_mpn.split(":", 1)
+            if prefix.strip() and suffix.strip():
+                mfg_disp = prefix.strip()
+                raw_mpn = suffix.strip()
         mfg_norm = canonicalize_manufacturer(mfg_disp) if mfg_disp else "unknown"
-        mpn_norm = normalize_mpn(line.mpn)
+        mpn_norm = normalize_mpn(raw_mpn)
         primary = CanonicalPart(
             manufacturer_norm=mfg_norm,
             manufacturer_display=mfg_disp or "unknown",
             mpn_norm=mpn_norm,
-            mpn_display=line.mpn.strip(),
+            mpn_display=raw_mpn,
             base_electrical_key=derive_base_electrical_key(mfg_norm, mpn_norm, line.category),
             category=line.category,
             package_code=line.package_code,

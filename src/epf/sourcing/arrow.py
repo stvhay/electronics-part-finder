@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 import httpx
 import orjson
@@ -58,7 +58,15 @@ ARROW_EXTRACTOR_ID = "arrow-v4"
 ARROW_SEARCH_LIST_PATH = "/search/list"
 ARROW_SEARCH_TOKEN_PATH = "/search/token"
 
-_CRED_QUERY_RE = re.compile(r"((?:apikey|api_key|login)=)[^&\s'\"\)\]]+", re.IGNORECASE)
+_CRED_QUERY_RE = re.compile(
+    r"((?<![A-Za-z0-9_])(?:apikey|api_key|callinfo\.apikey|login|client_secret|access_token|token)=)"
+    r"[^&\s'\"\)\]]+",
+    re.IGNORECASE,
+)
+_BEARER_TOKEN_RE = re.compile(r"(Bearer\s+)[^\s'\"\)\],;]+", re.IGNORECASE)
+_SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
+    {"apikey", "api_key", "callinfo.apikey", "login", "client_secret", "access_token"}
+)
 _LEAD_TIME_RE = re.compile(
     r"(?P<lo>\d+(?:\.\d+)?)\s*(?:-\s*(?P<hi>\d+(?:\.\d+)?)\s*)?"
     r"(?P<unit>weeks?|wks?|wk|days?|d)\b",
@@ -66,22 +74,105 @@ _LEAD_TIME_RE = re.compile(
 )
 
 
+def _expand_secret_variants(secrets: Sequence[str], *, min_len: int = 4) -> list[str]:
+    """Expand credentials into raw, quote, and quote_plus variants (longest first)."""
+    variants: list[str] = []
+    seen: set[str] = set()
+    for secret in secrets:
+        if not secret or len(secret) < min_len:
+            continue
+        for candidate in (secret, quote(secret, safe=""), quote_plus(secret)):
+            if candidate and len(candidate) >= min_len and candidate not in seen:
+                seen.add(candidate)
+                variants.append(candidate)
+    variants.sort(key=len, reverse=True)
+    return variants
+
+
+def scrub_provider_text(
+    text: str,
+    secrets: Sequence[str] = (),
+    *,
+    min_secret_len: int = 4,
+) -> str:
+    """Redact query/bearer tokens and literal/URL-encoded credential strings from text."""
+    cleaned = _CRED_QUERY_RE.sub(r"\1[REDACTED]", text)
+    cleaned = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
+    for variant in _expand_secret_variants(secrets, min_len=min_secret_len):
+        if variant in cleaned:
+            cleaned = cleaned.replace(variant, "[REDACTED]")
+    return cleaned
+
+
+def scrub_provider_payload(
+    payload: Any,
+    secrets: Sequence[str] = (),
+    *,
+    drop_sensitive_keys: bool = True,
+) -> Any:
+    """Recursively scrub credentials across dict keys and string values before model creation."""
+    variants = _expand_secret_variants(secrets, min_len=4)
+
+    def _scrub_str(val: str) -> str:
+        cleaned = _CRED_QUERY_RE.sub(r"\1[REDACTED]", val)
+        cleaned = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
+        for variant in variants:
+            if variant in cleaned:
+                cleaned = cleaned.replace(variant, "[REDACTED]")
+        return cleaned
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            out: dict[Any, Any] = {}
+            for k, v in node.items():
+                if isinstance(k, str):
+                    if drop_sensitive_keys and k.strip().lower() in _SENSITIVE_KEY_NAMES:
+                        continue
+                    clean_k: Any = _scrub_str(k)
+                else:
+                    clean_k = k
+                out[clean_k] = _walk(v)
+            return out
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, tuple):
+            return tuple(_walk(item) for item in node)
+        if isinstance(node, str):
+            return _scrub_str(node)
+        return node
+
+    return _walk(payload)
+
+
 class _ArrowSecretRedactionFilter(logging.Filter):
-    """Ensure httpx/httpcore logs never expose Arrow login/apikey query parameters."""
+    """Ensure httpx/httpcore logs never expose provider API keys, logins, or bearer tokens."""
+
+    @staticmethod
+    def _needs_scrub(text: str) -> bool:
+        low = text.lower()
+        return any(
+            marker in low
+            for marker in (
+                "apikey=",
+                "api_key=",
+                "login=",
+                "bearer ",
+                "access_token=",
+                "client_secret=",
+            )
+        )
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str) and (
-            "apikey=" in record.msg.lower() or "login=" in record.msg.lower()
-        ):
-            record.msg = sanitize_arrow_text(record.msg)
+        if isinstance(record.msg, str) and self._needs_scrub(record.msg):
+            record.msg = scrub_provider_text(record.msg)
         if record.args:
             if isinstance(record.args, tuple):
                 changed = False
                 new_args: list[Any] = []
                 for arg in record.args:
                     text = str(arg)
-                    if "apikey=" in text.lower() or "login=" in text.lower():
-                        new_args.append(sanitize_arrow_text(text))
+                    if self._needs_scrub(text):
+                        new_args.append(scrub_provider_text(text))
                         changed = True
                     else:
                         new_args.append(arg)
@@ -92,8 +183,8 @@ class _ArrowSecretRedactionFilter(logging.Filter):
                 new_dict: dict[str, Any] = {}
                 for k, val in record.args.items():
                     text = str(val)
-                    if "apikey=" in text.lower() or "login=" in text.lower():
-                        new_dict[k] = sanitize_arrow_text(text)
+                    if self._needs_scrub(text):
+                        new_dict[k] = scrub_provider_text(text)
                         changed = True
                     else:
                         new_dict[k] = val
@@ -114,32 +205,11 @@ _install_http_log_redaction()
 
 def sanitize_arrow_text(text: str, secrets: Sequence[str] = ()) -> str:
     """Redact Arrow query parameters and literal credential strings from text."""
-    cleaned = _CRED_QUERY_RE.sub(r"\1[REDACTED]", text)
-    for secret in secrets:
-        if not secret:
-            continue
-        cleaned = cleaned.replace(secret, "[REDACTED]")
-        encoded = quote(secret, safe="")
-        if encoded and encoded != secret:
-            cleaned = cleaned.replace(encoded, "[REDACTED]")
-    return cleaned
+    return scrub_provider_text(text, secrets, min_secret_len=1)
 
 
 def _sanitize_payload(payload: Any, secrets: Sequence[str] = ()) -> Any:
-    if isinstance(payload, dict):
-        return {
-            k: _sanitize_payload(v, secrets)
-            for k, v in payload.items()
-            if str(k).lower() not in ("apikey", "api_key", "login")
-        }
-    if isinstance(payload, list):
-        return [_sanitize_payload(item, secrets) for item in payload]
-    if isinstance(payload, str):
-        low = payload.lower()
-        if "apikey=" in low or "login=" in low or any(s and s in payload for s in secrets):
-            return sanitize_arrow_text(payload, secrets)
-        return payload
-    return payload
+    return scrub_provider_payload(payload, secrets)
 
 
 def _parse_decimal(raw: Any) -> Decimal | None:
@@ -419,7 +489,9 @@ class ArrowAdapter:
                 "Arrow API returned unexpected non-object JSON payload.",
                 status_code=resp.status_code,
             )
-        return body, quota, warnings, raw_secrets
+        sanitized_body = scrub_provider_payload(body, raw_secrets)
+        assert isinstance(sanitized_body, dict)
+        return sanitized_body, quota, warnings, raw_secrets
 
     def _extract_part_records(self, body: Mapping[str, Any]) -> list[dict[str, Any]]:
         isr = body.get("itemserviceresult")
@@ -653,6 +725,62 @@ class ArrowAdapter:
             raw_payload=_sanitize_payload(body, secrets) if request.raw else None,
         )
 
+    def _select_exact_candidate(
+        self,
+        ident: str,
+        raw_parts: Sequence[dict[str, Any]],
+        *,
+        include_raw: bool,
+        secrets: Sequence[str],
+    ) -> tuple[PartCandidate, list[DistributorOffer]]:
+        ident_norm = normalize_mpn(ident)
+        ident_upper = ident.strip().upper()
+        sku_matches: list[tuple[PartCandidate, list[DistributorOffer]]] = []
+        mpn_matches: list[PartCandidate] = []
+
+        for rec in raw_parts:
+            cand = self._parse_part_record(rec, include_raw=include_raw, secrets=secrets)
+            matching_offers = [
+                o for o in cand.offers if o.distributor_sku.strip().upper() == ident_upper
+            ]
+            item_id_match = str(rec.get("itemId") or "").strip().upper() == ident_upper
+            if matching_offers or item_id_match:
+                sku_matches.append((cand, matching_offers or list(cand.offers)))
+            elif cand.part.mpn_norm == ident_norm:
+                mpn_matches.append(cand)
+
+        if sku_matches:
+            mfrs = {c.part.manufacturer_norm for c, _ in sku_matches}
+            if len(mfrs) > 1:
+                raise PartNotFoundError(
+                    ARROW_PROVIDER,
+                    ident,
+                    detail=f"Ambiguous multi-manufacturer SKU match on Arrow for {ident!r}.",
+                )
+            return sku_matches[0]
+
+        if mpn_matches:
+            mfrs = {c.part.manufacturer_norm for c in mpn_matches}
+            if len(mfrs) > 1:
+                raise PartNotFoundError(
+                    ARROW_PROVIDER,
+                    ident,
+                    detail=(
+                        f"Ambiguous multi-manufacturer MPN match on Arrow for {ident!r} "
+                        f"({', '.join(sorted(mfrs))})."
+                    ),
+                )
+            return mpn_matches[0], list(mpn_matches[0].offers)
+
+        self.budgeter.record_negative_cache(
+            ARROW_PROVIDER, f"part:{ident.upper()}", "no_arrow_exact_match"
+        )
+        raise PartNotFoundError(
+            ARROW_PROVIDER,
+            ident,
+            detail=f"No exact MPN or SKU match on Arrow for {ident!r}.",
+        )
+
     def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
         """Fetch canonical part details for an exact MPN or Arrow SKU with 24h negative cache."""
         ident = mpn_or_sku.strip()
@@ -679,14 +807,9 @@ class ArrowAdapter:
             )
             raise PartNotFoundError(ARROW_PROVIDER, ident, detail="No matching part on Arrow.")
 
-        ident_norm = normalize_mpn(ident)
-        chosen: dict[str, Any] = raw_parts[0]
-        for rec in raw_parts:
-            if normalize_mpn(str(rec.get("partNum") or "")) == ident_norm:
-                chosen = rec
-                break
-
-        cand = self._parse_part_record(chosen, include_raw=raw, secrets=secrets)
+        cand, _matched_offers = self._select_exact_candidate(
+            ident, raw_parts, include_raw=raw, secrets=secrets
+        )
         return PartDetailsResult(
             provider=ARROW_PROVIDER,
             part=cand.part,
@@ -714,7 +837,11 @@ class ArrowAdapter:
             except PartNotFoundError:
                 missing.append(sku)
                 continue
-            offers.extend(details.offers)
+            sku_upper = sku.upper()
+            exact_sku_offers = [
+                o for o in details.offers if o.distributor_sku.strip().upper() == sku_upper
+            ]
+            offers.extend(exact_sku_offers if exact_sku_offers else details.offers)
             if details.quota is not None:
                 last_quota = details.quota
             warnings.extend(details.warnings)
@@ -791,4 +918,6 @@ __all__ = [
     "normalize_arrow_lifecycle",
     "normalize_arrow_packaging",
     "sanitize_arrow_text",
+    "scrub_provider_payload",
+    "scrub_provider_text",
 ]

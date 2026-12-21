@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import sqlite3
+import tempfile
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -14,14 +17,18 @@ import orjson
 from pydantic import Field, field_validator
 
 from epf.bom.models import contains_private_path
-from epf.core.blobs import BlobStore, validate_sha256
+from epf.core.blobs import BlobError, BlobRecord, BlobStore, validate_sha256
 from epf.core.db import Database
 from epf.core.models import EpfModel, Scope, new_id, utc_now
+from epf.core.units import canonicalize_manufacturer, derive_base_electrical_key, normalize_mpn
 from epf.silicon_truth.service import (
     contains_project_only_digest,
     is_digest_project_only,
     is_target_project_owned,
 )
+
+_STAGE_CHUNK_SIZE = 65536
+MAX_COLLATERAL_BLOB_BYTES = 100 * 1024 * 1024
 
 
 class CollateralType(StrEnum):
@@ -147,15 +154,78 @@ def _row_to_collateral(row: sqlite3.Row) -> DesignCollateral:
     )
 
 
+def _stage_blob_snapshot(
+    source: Path,
+    *,
+    max_bytes: int = MAX_COLLATERAL_BLOB_BYTES,
+) -> tuple[Path, str, int]:
+    """Copy ``source`` into an isolated temp file outside any BlobStore and hash it."""
+    if not source.is_file():
+        raise BlobError(f"Source file does not exist: {source}")
+
+    hasher = hashlib.sha256()
+    total = 0
+    fd, raw_tmp = tempfile.mkstemp(prefix=".epf-collateral-stage-")
+    tmp_path = Path(raw_tmp)
+    try:
+        with source.open("rb") as src, os.fdopen(fd, "wb") as dst:
+            fd = -1
+            while True:
+                chunk = src.read(_STAGE_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise BlobError(
+                        f"Attachment {source} exceeds maximum allowed size ({max_bytes} bytes)."
+                    )
+                hasher.update(chunk)
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return tmp_path, hasher.hexdigest(), total
+
+
+def _is_target_nda_in_db(db: Database | None, target: str) -> bool:
+    """Return True if ``target`` matches a part with scope='project' or is_custom_nda=1."""
+    if db is None or not target.strip() or not _table_exists(db, "parts"):
+        return False
+    cleaned = target.strip()
+    mpn_norm = normalize_mpn(cleaned)
+    row = db.connection.execute(
+        """
+        SELECT 1 FROM parts
+        WHERE (
+            base_electrical_key = ?
+            OR mpn_norm = ?
+            OR UPPER(mpn_display) = UPPER(?)
+        )
+        AND (LOWER(scope) = 'project' OR is_custom_nda != 0)
+        LIMIT 1
+        """,
+        (cleaned, mpn_norm, cleaned),
+    ).fetchone()
+    return row is not None
+
+
 def _assert_global_collateral_safe(
     record: DesignCollateral,
     *,
+    global_db: Database | None = None,
     project_db: Database | None,
     project_blobs: BlobStore | None,
     global_blobs: BlobStore | None,
 ) -> None:
     """Block private paths, project-only blobs, or project-owned targets in global collateral."""
-    if is_target_project_owned(record.base_electrical_key, project_db=project_db):
+    if is_target_project_owned(record.base_electrical_key, project_db=project_db) or (
+        _is_target_nda_in_db(global_db, record.base_electrical_key)
+    ):
         raise ValueError(
             "Cannot write global design collateral for a project-scoped/NDA target; "
             "use scope='project'."
@@ -202,6 +272,141 @@ def _assert_global_collateral_safe(
             stack.extend(node)
 
 
+def resolve_collateral_base_key(
+    mpn_or_key: str,
+    *,
+    manufacturer: str | None = None,
+    global_db: Database | None = None,
+    project_db: Database | None = None,
+    require_canonical: bool = True,
+) -> str:
+    """Resolve an MPN, SKU, or canonical key to a deterministic ``base_electrical_key``.
+
+    Accepts:
+      (a) an identifier resolving uniquely to an existing part/pinmap in DB,
+      (b) an explicit canonical ``<manufacturer>:<mpn>`` key, or
+      (c) an explicit ``manufacturer`` argument deriving ``derive_base_electrical_key``.
+    When ``require_canonical=True``, rejects unresolved bare MPNs so errata never detach
+    from parts discovered later.
+    """
+    raw = mpn_or_key.strip()
+    if not raw:
+        raise ValueError("MPN or canonical base_electrical_key must not be empty.")
+
+    mfr_opt = (manufacturer or "").strip()
+    dbs = [d for d in (project_db, global_db) if d is not None]
+
+    # Case 1: Explicit --manufacturer or canonical manufacturer:mpn key.
+    if mfr_opt or ":" in raw:
+        if ":" in raw:
+            prefix, suffix = raw.split(":", 1)
+            prefix_clean = prefix.strip()
+            suffix_clean = suffix.strip()
+            if not prefix_clean or not suffix_clean:
+                raise ValueError(
+                    f"Malformed canonical key {raw!r}; expected '<manufacturer>:<mpn>'."
+                )
+            prefix_norm = canonicalize_manufacturer(prefix_clean)
+            if prefix_norm == "unknown":
+                raise ValueError(
+                    f"Invalid manufacturer prefix in canonical key {raw!r}; "
+                    "provide a concrete manufacturer name."
+                )
+            if mfr_opt:
+                opt_norm = canonicalize_manufacturer(mfr_opt)
+                if opt_norm == "unknown":
+                    raise ValueError(f"Invalid --manufacturer value {manufacturer!r}.")
+                if opt_norm != prefix_norm:
+                    raise ValueError(
+                        f"Conflicting manufacturer: key specifies {prefix_norm!r} "
+                        f"but --manufacturer is {opt_norm!r}."
+                    )
+            mfr_norm = prefix_norm
+            mpn_part = suffix_clean
+        else:
+            mfr_norm = canonicalize_manufacturer(mfr_opt)
+            if mfr_norm == "unknown":
+                raise ValueError(f"Invalid --manufacturer value {manufacturer!r}.")
+            mpn_part = raw
+
+        mpn_norm = normalize_mpn(mpn_part)
+        if not mpn_norm:
+            raise ValueError(f"MPN portion must not be empty in {raw!r}.")
+        derived = derive_base_electrical_key(mfr_norm, mpn_norm)
+
+        for target in dbs:
+            if _table_exists(target, "parts"):
+                row = target.connection.execute(
+                    """
+                    SELECT base_electrical_key FROM parts
+                    WHERE (manufacturer_norm = ? AND (mpn_norm = ? OR base_electrical_key = ?))
+                       OR base_electrical_key = ?
+                    LIMIT 1
+                    """,
+                    (mfr_norm, mpn_norm, derived, raw),
+                ).fetchone()
+                if row is not None:
+                    return str(row["base_electrical_key"])
+            if _table_exists(target, "pinmaps"):
+                row = target.connection.execute(
+                    """
+                    SELECT base_electrical_key FROM pinmaps
+                    WHERE base_electrical_key IN (?, ?)
+                    LIMIT 1
+                    """,
+                    (derived, raw),
+                ).fetchone()
+                if row is not None:
+                    return str(row["base_electrical_key"])
+        return derived
+
+    # Case 2: Bare MPN or SKU lookup against existing DBs (strictly reject ambiguity).
+    mpn_norm = normalize_mpn(raw)
+    matched_keys: set[str] = set()
+    for target in dbs:
+        if _table_exists(target, "parts"):
+            rows = target.connection.execute(
+                """
+                SELECT DISTINCT base_electrical_key FROM parts
+                WHERE UPPER(mpn_norm) = UPPER(?)
+                   OR UPPER(mpn_display) = UPPER(?)
+                   OR base_electrical_key = ?
+                   OR part_id = ?
+                """,
+                (mpn_norm, raw, raw, raw),
+            ).fetchall()
+            for row in rows:
+                matched_keys.add(str(row["base_electrical_key"]))
+        if _table_exists(target, "distributor_offers") and _table_exists(target, "parts"):
+            rows = target.connection.execute(
+                """
+                SELECT DISTINCT p.base_electrical_key FROM parts p
+                JOIN distributor_offers o ON p.part_id = o.part_id
+                WHERE UPPER(o.distributor_sku) = UPPER(?)
+                """,
+                (raw,),
+            ).fetchall()
+            for row in rows:
+                matched_keys.add(str(row["base_electrical_key"]))
+
+    if len(matched_keys) > 1:
+        keys_list = ", ".join(sorted(matched_keys))
+        raise ValueError(
+            f"Ambiguous bare identifier {raw!r} matches multiple parts ({keys_list}); "
+            "pass --manufacturer <name> or an explicit canonical '<manufacturer>:<mpn>' key."
+        )
+    if len(matched_keys) == 1:
+        return next(iter(matched_keys))
+
+    if require_canonical:
+        raise ValueError(
+            f"Cannot resolve bare MPN {raw!r} to an existing part in the database. "
+            f"Pass --manufacturer <name> or an explicit canonical '<manufacturer>:<mpn>' key "
+            f"(e.g. 'stmicroelectronics:{mpn_norm}') so errata stay linked after part discovery."
+        )
+    return raw
+
+
 def add_collateral(
     db: Database,
     collateral: DesignCollateral,
@@ -215,49 +420,86 @@ def add_collateral(
     """Insert or update a ``DesignCollateral`` record with optional blob attachment and guards."""
     record = collateral
     now = utc_now()
+    eff_global_blobs = (
+        global_blobs
+        if global_blobs is not None
+        else (blobs if record.scope == Scope.GLOBAL else None)
+    )
+
+    # Preflight cross-scope ID collision before touching any blob store or DB.
+    if _table_exists(db, "design_collateral"):
+        existing_row = db.connection.execute(
+            "SELECT scope FROM design_collateral WHERE collateral_id = ?",
+            (record.collateral_id,),
+        ).fetchone()
+        if (
+            existing_row is not None
+            and str(existing_row["scope"]).strip().lower() != record.scope.value
+        ):
+            raise ValueError(
+                f"Cross-scope collision for collateral_id {record.collateral_id!r}: "
+                f"existing scope is {existing_row['scope']!r}, "
+                f"cannot overwrite with {record.scope.value!r}."
+            )
 
     if record.scope == Scope.GLOBAL:
         _assert_global_collateral_safe(
             record,
+            global_db=db,
             project_db=project_db,
             project_blobs=project_blobs,
-            global_blobs=global_blobs,
+            global_blobs=eff_global_blobs,
         )
 
+    blob_rec: BlobRecord | None = None
     if blob_path is not None:
         if blobs is None:
             raise ValueError("blobs store is required when attaching blob_path.")
-        blob_rec = blobs.put_file(blob_path)
-        if record.scope == Scope.GLOBAL and is_digest_project_only(
-            blob_rec.sha256,
-            project_db=project_db,
-            project_blobs=project_blobs,
-            global_blobs=global_blobs,
-        ):
-            raise ValueError("Cannot attach a project-local NDA blob to global design collateral.")
-        record = record.model_copy(update={"blob_sha256": blob_rec.sha256})
-        if _table_exists(db, "blobs"):
-            with _tx(db) as conn:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO blobs (
-                        sha256, size_bytes, media_type, source_url, scope, rel_path, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        blob_rec.sha256,
-                        blob_rec.size_bytes,
-                        None,
-                        record.source_url,
-                        record.scope.value,
-                        blob_rec.rel_path,
-                        now.isoformat(),
-                    ),
+        staged_path, staged_sha, _staged_size = _stage_blob_snapshot(blob_path)
+        try:
+            if record.scope == Scope.GLOBAL:
+                if is_digest_project_only(
+                    staged_sha,
+                    project_db=project_db,
+                    project_blobs=project_blobs,
+                    global_blobs=eff_global_blobs,
+                ):
+                    raise ValueError(
+                        "Cannot attach a project-local NDA blob to global design collateral."
+                    )
+                staged_candidate = record.model_copy(update={"blob_sha256": staged_sha})
+                _assert_global_collateral_safe(
+                    staged_candidate,
+                    global_db=db,
+                    project_db=project_db,
+                    project_blobs=project_blobs,
+                    global_blobs=eff_global_blobs,
                 )
+            blob_rec = blobs.put_file(staged_path)
+        finally:
+            staged_path.unlink(missing_ok=True)
+        record = record.model_copy(update={"blob_sha256": blob_rec.sha256})
 
     record = record.model_copy(update={"updated_at": now})
 
     with _tx(db) as conn:
+        if blob_rec is not None and _table_exists(db, "blobs"):
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO blobs (
+                    sha256, size_bytes, media_type, source_url, scope, rel_path, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    blob_rec.sha256,
+                    blob_rec.size_bytes,
+                    None,
+                    record.source_url,
+                    record.scope.value,
+                    blob_rec.rel_path,
+                    now.isoformat(),
+                ),
+            )
         row = conn.execute(
             """
             INSERT INTO design_collateral (
@@ -283,6 +525,7 @@ def add_collateral(
                 acknowledged_default = excluded.acknowledged_default,
                 metadata_json = excluded.metadata_json,
                 updated_at = excluded.updated_at
+            WHERE design_collateral.scope = excluded.scope
             RETURNING created_at
             """,
             (
@@ -306,7 +549,11 @@ def add_collateral(
                 record.updated_at.isoformat(),
             ),
         ).fetchone()
-    assert row is not None
+        if row is None:
+            raise ValueError(
+                f"Cross-scope collision for collateral_id {record.collateral_id!r}; "
+                "refusing to overwrite across scope boundary."
+            )
     return record.model_copy(update={"created_at": datetime.fromisoformat(str(row["created_at"]))})
 
 
@@ -342,10 +589,10 @@ def get_collateral(
     if scope == Scope.GLOBAL:
         return _fetch(db, Scope.GLOBAL)
 
-    found = _fetch(project_db, None)
+    found = _fetch(project_db, Scope.PROJECT)
     if found is not None:
         return found
-    return _fetch(db, None)
+    return _fetch(db, Scope.GLOBAL)
 
 
 def list_collateral(
@@ -474,6 +721,7 @@ def load_unacknowledged_errata(
 
 
 __all__ = [
+    "MAX_COLLATERAL_BLOB_BYTES",
     "CollateralSeverity",
     "CollateralType",
     "DesignCollateral",
@@ -481,4 +729,5 @@ __all__ = [
     "get_collateral",
     "list_collateral",
     "load_unacknowledged_errata",
+    "resolve_collateral_base_key",
 ]

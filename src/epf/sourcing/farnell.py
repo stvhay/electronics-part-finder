@@ -8,7 +8,6 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 import orjson
@@ -37,6 +36,7 @@ from epf.core.units import (
     derive_base_electrical_key,
     normalize_mpn,
 )
+from epf.sourcing.arrow import scrub_provider_payload, scrub_provider_text
 from epf.sourcing.base import (
     MissingCredentialsError,
     PartCandidate,
@@ -117,30 +117,14 @@ _install_http_log_redaction()
 
 
 def sanitize_farnell_text(text: str, secret: str | None = None) -> str:
-    """Redact Farnell ``callInfo.apiKey`` parameters and literal secret values."""
+    """Redact Farnell ``callInfo.apiKey`` parameters and literal/encoded secret values."""
+    secrets = [secret] if secret else []
     cleaned = _API_KEY_QUERY_RE.sub(r"\1[REDACTED]", text)
-    if secret:
-        cleaned = cleaned.replace(secret, "[REDACTED]")
-        encoded = quote(secret, safe="")
-        if encoded and encoded != secret:
-            cleaned = cleaned.replace(encoded, "[REDACTED]")
-    return cleaned
+    return scrub_provider_text(cleaned, secrets, min_secret_len=1)
 
 
 def _sanitize_payload(payload: Any, secret: str | None = None) -> Any:
-    if isinstance(payload, dict):
-        return {
-            k: _sanitize_payload(v, secret)
-            for k, v in payload.items()
-            if str(k).lower() not in ("apikey", "callinfo.apikey")
-        }
-    if isinstance(payload, list):
-        return [_sanitize_payload(item, secret) for item in payload]
-    if isinstance(payload, str):
-        if "apikey=" in payload.lower() or (secret and secret in payload):
-            return sanitize_farnell_text(payload, secret)
-        return payload
-    return payload
+    return scrub_provider_payload(payload, [secret] if secret else ())
 
 
 def _parse_decimal(raw: Any) -> Decimal | None:
@@ -388,7 +372,9 @@ class FarnellAdapter:
                 "Farnell API returned unexpected non-object response.",
                 status_code=resp.status_code,
             )
-        return body, quota, warnings, secret_raw
+        sanitized_body = scrub_provider_payload(body, [secret_raw])
+        assert isinstance(sanitized_body, dict)
+        return sanitized_body, quota, warnings, secret_raw
 
     @staticmethod
     def _extract_products(body: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int]:
@@ -588,8 +574,64 @@ class FarnellAdapter:
             raw_payload=_sanitize_payload(body, secret) if request.raw else None,
         )
 
+    def _select_exact_product(
+        self,
+        ident: str,
+        products: Sequence[dict[str, Any]],
+        *,
+        include_raw: bool,
+        secret: str | None,
+    ) -> PartCandidate:
+        ident_norm = normalize_mpn(ident)
+        ident_upper = ident.strip().upper()
+        sku_matches: list[PartCandidate] = []
+        mpn_matches: list[PartCandidate] = []
+
+        for rec in products:
+            cand = self._parse_product(rec, include_raw=include_raw, secret=secret)
+            sku_raw = str(rec.get("sku") or "").strip().upper()
+            has_sku = sku_raw == ident_upper or any(
+                o.distributor_sku.strip().upper() == ident_upper for o in cand.offers
+            )
+            if has_sku:
+                sku_matches.append(cand)
+            elif cand.part.mpn_norm == ident_norm:
+                mpn_matches.append(cand)
+
+        if sku_matches:
+            mfrs = {c.part.manufacturer_norm for c in sku_matches}
+            if len(mfrs) > 1:
+                raise PartNotFoundError(
+                    FARNELL_PROVIDER,
+                    ident,
+                    detail=f"Ambiguous multi-manufacturer SKU match on Farnell for {ident!r}.",
+                )
+            return sku_matches[0]
+
+        if mpn_matches:
+            mfrs = {c.part.manufacturer_norm for c in mpn_matches}
+            if len(mfrs) > 1:
+                raise PartNotFoundError(
+                    FARNELL_PROVIDER,
+                    ident,
+                    detail=(
+                        f"Ambiguous multi-manufacturer MPN match on Farnell for {ident!r} "
+                        f"({', '.join(sorted(mfrs))})."
+                    ),
+                )
+            return mpn_matches[0]
+
+        self.budgeter.record_negative_cache(
+            FARNELL_PROVIDER, f"part:{ident.upper()}", "no_farnell_exact_match"
+        )
+        raise PartNotFoundError(
+            FARNELL_PROVIDER,
+            ident,
+            detail=f"No exact MPN or SKU match on Farnell for {ident!r}.",
+        )
+
     def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
-        """Fetch canonical part details for an MPN or Farnell/Newark SKU."""
+        """Fetch canonical part details for an exact MPN or Farnell/Newark SKU."""
         ident = mpn_or_sku.strip()
         if not ident:
             raise PartNotFoundError(FARNELL_PROVIDER, mpn_or_sku, detail="Empty identifier.")
@@ -612,7 +654,7 @@ class FarnellAdapter:
             )
             raise PartNotFoundError(FARNELL_PROVIDER, ident, detail="No matching part on Farnell.")
 
-        cand = self._parse_product(products[0], include_raw=raw, secret=secret)
+        cand = self._select_exact_product(ident, products, include_raw=raw, secret=secret)
         return PartDetailsResult(
             provider=FARNELL_PROVIDER,
             part=cand.part,

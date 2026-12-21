@@ -681,6 +681,8 @@ def test_collateral_and_pack_cli_commands(tmp_path: Path, monkeypatch: pytest.Mo
             "collateral",
             "add",
             "STM32U575RIT6",
+            "--manufacturer",
+            "STMicroelectronics",
             "--type",
             "errata",
             "--title",
@@ -703,6 +705,7 @@ def test_collateral_and_pack_cli_commands(tmp_path: Path, monkeypatch: pytest.Mo
     assert res_add.exit_code == 0, res_add.stdout
     added = orjson.loads(res_add.stdout)["data"]
     cid = added["collateral_id"]
+    assert added["base_electrical_key"] == "stmicroelectronics:STM32U575RIT6"
     assert added["blob_sha256"] is not None
 
     res_list = runner.invoke(
@@ -711,6 +714,8 @@ def test_collateral_and_pack_cli_commands(tmp_path: Path, monkeypatch: pytest.Mo
             "collateral",
             "list",
             "STM32U575RIT6",
+            "--manufacturer",
+            "STMicroelectronics",
             "--type",
             "errata",
             "--project-root",
@@ -743,3 +748,1110 @@ def test_collateral_and_pack_cli_commands(tmp_path: Path, monkeypatch: pytest.Mo
     res_imp = runner.invoke(cli_app, ["pack", "import", str(pack_path), "--dry-run", "--json"])
     assert res_imp.exit_code == 0
     assert orjson.loads(res_imp.stdout)["data"]["dry_run"] is True
+
+
+# =============================================================================
+# Verify-M7c R1 Closure Tests: F1, F2, F3, F4, F5, F9
+# =============================================================================
+
+
+def _write_json_pack(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    extra_wrapper_fields: dict[str, Any] | None = None,
+    counts: dict[str, int] | None = None,
+) -> Path:
+    payload_bytes = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
+    manifest: dict[str, Any] = {
+        "schema_version": SPEC_PACK_SCHEMA_VERSION,
+        "payload_sha256": hashlib.sha256(payload_bytes).hexdigest(),
+    }
+    if counts is not None:
+        manifest["counts"] = counts
+    wrapper: dict[str, Any] = {"manifest": manifest, "payload": payload}
+    if extra_wrapper_fields:
+        wrapper.update(extra_wrapper_fields)
+    path.write_bytes(orjson.dumps(wrapper, option=orjson.OPT_SORT_KEYS))
+    return path
+
+
+def _write_tar_pack(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    counts: dict[str, int] | None = None,
+) -> Path:
+    payload_bytes = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
+    payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+    manifest: dict[str, Any] = {
+        "schema_version": SPEC_PACK_SCHEMA_VERSION,
+        "files": {"pack.json": payload_sha},
+        "payload_sha256": payload_sha,
+    }
+    if counts is not None:
+        manifest["counts"] = counts
+    manifest_bytes = orjson.dumps(manifest, option=orjson.OPT_SORT_KEYS)
+    buf = io.BytesIO()
+    with (
+        gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
+        for name, data in (("manifest.json", manifest_bytes), ("pack.json", payload_bytes)):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    path.write_bytes(buf.getvalue())
+    return path
+
+
+@pytest.mark.parametrize("global_store_state", ["fresh", "existing"])
+@pytest.mark.parametrize("via", ["api", "cli"])
+def test_f1_project_only_blob_never_escapes_to_global(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    global_store_state: str,
+    via: str,
+) -> None:
+    """F1: Project-only bytes cannot escape to global store via API or CLI; retries still fail."""
+    epf_home = tmp_path / "epf_home"
+    proj_root = tmp_path / "proj"
+    g_blobs_dir = epf_home / "blobs"
+    p_blobs_dir = proj_root / ".epf" / "blobs"
+
+    g_blobs = BlobStore(g_blobs_dir)
+    p_blobs = BlobStore(p_blobs_dir)
+
+    if global_store_state == "existing":
+        g_blobs.put_bytes(b"PREEXISTING_PUBLIC_SEED")
+
+    nda_bytes = b"TOP-SECRET-NDA-ERRATA-CONTENT-F1"
+    nda_file = tmp_path / "nda_errata.pdf"
+    nda_file.write_bytes(nda_bytes)
+    nda_rec = p_blobs.put_bytes(nda_bytes)
+
+    shared_bytes = b"SHARED_PUBLIC_DATASHEET_BYTES"
+    shared_file = tmp_path / "shared_public.pdf"
+    shared_file.write_bytes(shared_bytes)
+    g_blobs.put_bytes(shared_bytes) if global_store_state == "existing" else None
+    p_blobs.put_bytes(shared_bytes)
+
+    new_pub_bytes = b"BRAND_NEW_PUBLIC_APPNOTE_BYTES"
+    new_pub_file = tmp_path / "new_pub.pdf"
+    new_pub_file.write_bytes(new_pub_bytes)
+
+    gdb = _new_db(epf_home / "kb.sqlite")
+    pdb = _new_db(proj_root / ".epf" / "local.sqlite")
+    part = _make_part()
+    gdb.upsert_part(part)
+    pdb.register_blob(
+        sha256=nda_rec.sha256,
+        size_bytes=nda_rec.size_bytes,
+        rel_path=nda_rec.rel_path,
+        scope=Scope.PROJECT,
+    )
+
+    if via == "api":
+        # 1. Project-only bytes must be rejected AND leave zero global artifacts; retry also fails.
+        for attempt in range(2):
+            with pytest.raises(ValueError, match="project-local NDA blob"):
+                add_collateral(
+                    gdb,
+                    DesignCollateral(
+                        collateral_id=f"col-nda-leak-{attempt}",
+                        scope=Scope.GLOBAL,
+                        base_electrical_key=part.base_electrical_key,
+                        collateral_type=CollateralType.ERRATA,
+                        title="Should never land",
+                    ),
+                    blob_path=nda_file,
+                    blobs=g_blobs,
+                    project_db=pdb,
+                    project_blobs=p_blobs,
+                    global_blobs=g_blobs if global_store_state == "existing" else None,
+                )
+            assert not g_blobs.exists(nda_rec.sha256)
+            assert (
+                gdb.connection.execute(
+                    "SELECT COUNT(*) FROM blobs WHERE sha256 = ?", (nda_rec.sha256,)
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                gdb.connection.execute(
+                    "SELECT COUNT(*) FROM design_collateral WHERE collateral_id = ?",
+                    (f"col-nda-leak-{attempt}",),
+                ).fetchone()[0]
+                == 0
+            )
+
+        # 2. Embedded 64-hex project-only digest in text/metadata is also rejected before write.
+        with pytest.raises(ValueError, match="project-local NDA blob"):
+            add_collateral(
+                gdb,
+                DesignCollateral(
+                    collateral_id="col-embed-leak",
+                    scope=Scope.GLOBAL,
+                    base_electrical_key=part.base_electrical_key,
+                    collateral_type=CollateralType.ERRATA,
+                    title="Embedded ref",
+                    summary=f"See {nda_rec.sha256}",
+                ),
+                blob_path=new_pub_file,
+                blobs=g_blobs,
+                project_db=pdb,
+                project_blobs=p_blobs,
+                global_blobs=g_blobs if global_store_state == "existing" else None,
+            )
+        new_pub_sha = hashlib.sha256(new_pub_bytes).hexdigest()
+        assert not g_blobs.exists(new_pub_sha)
+
+        # 3. Shared-public bytes succeed when pre-existing in global store (and fail when fresh).
+        if global_store_state == "existing":
+            saved_shared = add_collateral(
+                gdb,
+                DesignCollateral(
+                    collateral_id="col-shared-ok",
+                    scope=Scope.GLOBAL,
+                    base_electrical_key=part.base_electrical_key,
+                    collateral_type=CollateralType.APP_NOTE,
+                    title="Shared public note",
+                ),
+                blob_path=shared_file,
+                blobs=g_blobs,
+                project_db=pdb,
+                project_blobs=p_blobs,
+                global_blobs=g_blobs,
+            )
+            assert saved_shared.blob_sha256 == hashlib.sha256(shared_bytes).hexdigest()
+
+        # 4. Brand new public bytes succeed cleanly.
+        saved_new = add_collateral(
+            gdb,
+            DesignCollateral(
+                collateral_id="col-new-pub-ok",
+                scope=Scope.GLOBAL,
+                base_electrical_key=part.base_electrical_key,
+                collateral_type=CollateralType.APP_NOTE,
+                title="New public note",
+            ),
+            blob_path=new_pub_file,
+            blobs=g_blobs,
+            project_db=pdb,
+            project_blobs=p_blobs,
+            global_blobs=g_blobs if global_store_state == "existing" else None,
+        )
+        assert saved_new.blob_sha256 == new_pub_sha
+        assert g_blobs.exists(new_pub_sha)
+    else:
+        gdb.close()
+        pdb.close()
+        monkeypatch.setenv("EPF_HOME", str(epf_home))
+        monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no_config.toml"))
+        cli_app = typer.Typer()
+        register_collateral_commands(cli_app)
+        runner = CliRunner()
+
+        for _attempt in range(2):
+            res = runner.invoke(
+                cli_app,
+                [
+                    "collateral",
+                    "add",
+                    "STM32U575RIT6",
+                    "--type",
+                    "errata",
+                    "--title",
+                    "CLI NDA leak attempt",
+                    "--file",
+                    str(nda_file),
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            )
+            assert res.exit_code == int(ExitCode.USAGE_ERROR), res.stdout
+            assert not g_blobs.exists(nda_rec.sha256)
+
+        with Database(epf_home / "kb.sqlite", read_only=True) as check_db:
+            assert (
+                check_db.connection.execute(
+                    "SELECT COUNT(*) FROM blobs WHERE sha256 = ?", (nda_rec.sha256,)
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                check_db.connection.execute("SELECT COUNT(*) FROM design_collateral").fetchone()[0]
+                == 0
+            )
+
+        # Shared-public (if existing) and new-public succeed via CLI.
+        if global_store_state == "existing":
+            res_shared = runner.invoke(
+                cli_app,
+                [
+                    "collateral",
+                    "add",
+                    "STM32U575RIT6",
+                    "--type",
+                    "app_note",
+                    "--title",
+                    "CLI shared public",
+                    "--file",
+                    str(shared_file),
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            )
+            assert res_shared.exit_code == 0, res_shared.stdout
+
+        res_pub = runner.invoke(
+            cli_app,
+            [
+                "collateral",
+                "add",
+                "STM32U575RIT6",
+                "--type",
+                "app_note",
+                "--title",
+                "CLI new public",
+                "--file",
+                str(new_pub_file),
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        )
+        assert res_pub.exit_code == 0, res_pub.stdout
+        return
+
+    gdb.close()
+    pdb.close()
+
+
+@pytest.mark.parametrize("fmt", ["json", "tar.gz"])
+@pytest.mark.parametrize(
+    ("provider", "fixture_name"),
+    [
+        ("arrow", "search_buck.json"),
+        ("nexar", "multi_match_imu.json"),
+        ("farnell", "search_mcu.json"),
+    ],
+)
+def test_f2_spec_pack_rejects_embedded_distributor_payloads_and_tiers(
+    tmp_path: Path,
+    fmt: str,
+    provider: str,
+    fixture_name: str,
+) -> None:
+    """F2: Frozen portable schemas reject distributor payloads, tiers, and extra wrapper keys."""
+    fixtures_dir = Path(__file__).resolve().parents[1] / "fixtures" / "sourcing"
+    dist_payload = json.loads((fixtures_dir / provider / fixture_name).read_text(encoding="utf-8"))
+    base_key = "stmicroelectronics:STM32U575RIT6"
+
+    # 1. Export rejects distributor fixture embedded in PinMap/Collateral metadata.
+    src_db = _new_db(tmp_path / "src_meta.sqlite")
+    src_db.upsert_part(_make_part())
+    pm_bad_meta = _make_pinmap(base_key).model_copy(update={"metadata": {"raw": dist_payload}})
+    upsert_pinmap(src_db, pm_bad_meta)
+    with pytest.raises(ToSViolationError):
+        export_spec_pack(src_db, tmp_path / f"bad_meta.{fmt}", pack_format=fmt)
+    src_db.close()
+
+    # 2. Export rejects distributor_api on PinMap primary_source_tier and per-pin source_tier.
+    for mode in ("primary", "per_pin"):
+        tier_db = _new_db(tmp_path / f"src_tier_{mode}.sqlite")
+        tier_db.upsert_part(_make_part())
+        if mode == "primary":
+            pm_dist = _make_pinmap(base_key).model_copy(
+                update={"primary_source_tier": SourceTier.DISTRIBUTOR_API}
+            )
+        else:
+            bad_pin = PinRecord(
+                pin_number="1",
+                pin_name="VBAT",
+                direction=PinDirection.POWER_IN,
+                power_domain="VDD_3V3",
+                source_tier=SourceTier.DISTRIBUTOR_API,
+            )
+            pm_dist = _make_pinmap(base_key).model_copy(update={"pins": [bad_pin]})
+        upsert_pinmap(tier_db, pm_dist)
+        with pytest.raises(ToSViolationError, match="distributor_api"):
+            export_spec_pack(tier_db, tmp_path / f"bad_tier_{mode}.{fmt}", pack_format=fmt)
+        tier_db.close()
+
+    # 3. Verify and import reject crafted valid-checksum packs with embedded fixtures & tiers.
+    dst_db = _new_db(tmp_path / "dst.sqlite")
+    writer = _write_json_pack if fmt == "json" else _write_tar_pack
+
+    crafted_meta = writer(
+        tmp_path / f"crafted_meta.{fmt}",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "design_collateral": [
+                DesignCollateral(
+                    collateral_id="col-bad-meta",
+                    scope=Scope.GLOBAL,
+                    base_electrical_key=base_key,
+                    collateral_type=CollateralType.APP_NOTE,
+                    title="Sneaky distributor dump",
+                    metadata={"catalog_dump": dist_payload},
+                ).model_dump(mode="json")
+            ],
+        },
+    )
+    with pytest.raises(ToSViolationError):
+        verify_spec_pack(crafted_meta)
+    with pytest.raises(ToSViolationError):
+        import_spec_pack(crafted_meta, dst_db)
+
+    crafted_pm_primary = writer(
+        tmp_path / f"crafted_pm_primary.{fmt}",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "pinmaps": [
+                _make_pinmap(base_key)
+                .model_copy(update={"primary_source_tier": SourceTier.DISTRIBUTOR_API})
+                .model_dump(mode="json")
+            ],
+        },
+    )
+    with pytest.raises(ToSViolationError, match="distributor_api"):
+        verify_spec_pack(crafted_pm_primary)
+    with pytest.raises(ToSViolationError, match="distributor_api"):
+        import_spec_pack(crafted_pm_primary, dst_db)
+
+    crafted_pm_pin = writer(
+        tmp_path / f"crafted_pm_pin.{fmt}",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "pinmaps": [
+                _make_pinmap(base_key)
+                .model_copy(
+                    update={
+                        "pins": [
+                            PinRecord(
+                                pin_number="1",
+                                pin_name="VBAT",
+                                direction=PinDirection.POWER_IN,
+                                source_tier=SourceTier.DISTRIBUTOR_API,
+                            )
+                        ]
+                    }
+                )
+                .model_dump(mode="json")
+            ],
+        },
+    )
+    with pytest.raises(ToSViolationError, match="distributor_api"):
+        verify_spec_pack(crafted_pm_pin)
+    with pytest.raises(ToSViolationError, match="distributor_api"):
+        import_spec_pack(crafted_pm_pin, dst_db)
+
+    # 4. JSON wrapper rejects extra top-level 'offers' field even with valid recomputed checksum.
+    if fmt == "json":
+        extra_offers_pack = _write_json_pack(
+            tmp_path / "extra_offers.json",
+            {"schema_version": SPEC_PACK_SCHEMA_VERSION},
+            extra_wrapper_fields={"offers": [dist_payload]},
+        )
+        with pytest.raises(ToSViolationError, match="offers"):
+            verify_spec_pack(extra_offers_pack)
+        with pytest.raises(ToSViolationError, match="offers"):
+            import_spec_pack(extra_offers_pack, dst_db)
+
+        extra_unknown_pack = _write_json_pack(
+            tmp_path / "extra_unknown.json",
+            {"schema_version": SPEC_PACK_SCHEMA_VERSION},
+            extra_wrapper_fields={"unexpected_section": []},
+        )
+        with pytest.raises(PackIntegrityError, match="Unexpected top-level"):
+            verify_spec_pack(extra_unknown_pack)
+
+    # 5. Valid engineering control with allowlisted scalar metadata succeeds end-to-end.
+    ctrl_db = _new_db(tmp_path / "ctrl.sqlite")
+    ctrl_db.upsert_part(_make_part())
+    upsert_pinmap(
+        ctrl_db,
+        _make_pinmap(base_key).model_copy(
+            update={"metadata": {"parser": "pinmux-stm32-xml-v1", "verification_note": "Rev 3"}}
+        ),
+    )
+    add_collateral(
+        ctrl_db,
+        DesignCollateral(
+            collateral_id="col-ctrl-1",
+            scope=Scope.GLOBAL,
+            base_electrical_key=base_key,
+            collateral_type=CollateralType.ERRATA,
+            title="Valid erratum",
+            metadata={"document_revision": "Rev4", "note": "Verified against PDF"},
+        ),
+    )
+    ctrl_pack = tmp_path / f"ctrl.{fmt}"
+    export_spec_pack(ctrl_db, ctrl_pack, pack_format=fmt)
+    assert verify_spec_pack(ctrl_pack).ok is True
+    imp = import_spec_pack(ctrl_pack, dst_db)
+    assert imp.imported["pinmaps"] == 1
+    assert imp.imported["design_collateral"] == 1
+
+    ctrl_db.close()
+    dst_db.close()
+
+
+def test_f3_nda_ownership_preflight_cross_scope_collisions_and_get_collateral(
+    tmp_path: Path,
+) -> None:
+    """F3: Enforce NDA ownership across filtered/unfiltered export, import collisions, and get."""
+    gdb = _new_db(tmp_path / "g.sqlite")
+    pdb = _new_db(tmp_path / "p.sqlite")
+    g_blobs = BlobStore(tmp_path / "g_blobs")
+    p_blobs = BlobStore(tmp_path / "p_blobs")
+
+    pub_part = _make_part("STM32U575RIT6")
+    nda_in_global = _make_part(
+        "SECRET-GLOBAL-NDA",
+        mfr_norm="acme",
+        mfr_display="Acme",
+        scope=Scope.GLOBAL,
+        is_custom_nda=True,
+    )
+    gdb.upsert_part(pub_part)
+    gdb.upsert_part(nda_in_global)
+    gdb.insert_claim(_make_claim(pub_part.base_electrical_key, "idd_run_a", 0.01, "A"))
+    gdb.insert_claim(_make_claim(nda_in_global.base_electrical_key, "vcore_v", 1.1, "V"))
+
+    # Unfiltered export fails when global DB has an is_custom_nda=True part.
+    with pytest.raises(NdaPackExportError):
+        export_spec_pack(gdb, tmp_path / "unfiltered.json")
+
+    # Filtered export targeting the NDA part also fails.
+    with pytest.raises(NdaPackExportError):
+        export_spec_pack(gdb, tmp_path / "filtered_nda.json", mpn_filters=["SECRET-GLOBAL-NDA"])
+
+    # Filtered export targeting ONLY the unrelated public part succeeds.
+    pub_pack = tmp_path / "filtered_pub.json"
+    exp_pub = export_spec_pack(gdb, pub_pack, mpn_filters=["STM32U575RIT6"])
+    assert exp_pub.counts["claims"] == 1
+
+    # Project-only digest reference is blocked on both export and import.
+    nda_blob = p_blobs.put_bytes(b"PROJECT_ONLY_BLOB_FOR_F3")
+    export_clean_db = _new_db(tmp_path / "exp_clean.sqlite")
+    export_clean_db.upsert_part(pub_part)
+    add_collateral(
+        export_clean_db,
+        DesignCollateral(
+            collateral_id="col-proj-digest-ref",
+            scope=Scope.GLOBAL,
+            base_electrical_key=pub_part.base_electrical_key,
+            collateral_type=CollateralType.ERRATA,
+            title="Cites project blob",
+            blob_sha256=nda_blob.sha256,
+        ),
+    )
+    with pytest.raises(NdaPackExportError, match="Project-local NDA blob digest"):
+        export_spec_pack(
+            export_clean_db,
+            tmp_path / "bad_digest.json",
+            project_db=pdb,
+            project_blobs=p_blobs,
+            global_blobs=g_blobs,
+        )
+    # Export without project_blobs succeeds, then import WITH project_blobs blocks it.
+    digest_pack = tmp_path / "digest_pack.json"
+    export_spec_pack(export_clean_db, digest_pack)
+    dst_db = _new_db(tmp_path / "dst_f3.sqlite")
+    with pytest.raises(NdaPackExportError, match="Project-local NDA blob digest"):
+        import_spec_pack(
+            digest_pack,
+            dst_db,
+            project_db=pdb,
+            project_blobs=p_blobs,
+            global_blobs=g_blobs,
+        )
+
+    # Cross-scope ID collision on design_collateral and behavioral_curves.
+    dst_db.connection.execute(
+        """
+        INSERT INTO design_collateral (
+            collateral_id, scope, base_electrical_key, package_code, collateral_type,
+            doc_code, title, summary, severity, affected_pins_json,
+            affected_revisions_json, source_url, blob_sha256, published_at,
+            acknowledged_default, metadata_json, created_at, updated_at
+        ) VALUES (?, 'project', ?, '', 'errata', 'NDA-1', 'Project row', NULL, 'warning',
+                  '[]', '[]', NULL, NULL, NULL, 0, '{}',
+                  '2026-12-20T00:00:00+00:00', '2026-12-20T00:00:00+00:00')
+        """,
+        ("col-collision-1", pub_part.base_electrical_key),
+    )
+    # Unscoped get_collateral MUST ignore the scope='project' row planted in nominal global DB!
+    assert get_collateral(dst_db, "col-collision-1") is None
+    assert list_collateral(dst_db, base_electrical_key=pub_part.base_electrical_key) == []
+
+    # Direct add_collateral rejects overwriting scope='project' row to scope='global'.
+    with pytest.raises(ValueError, match="Cross-scope collision"):
+        add_collateral(
+            dst_db,
+            DesignCollateral(
+                collateral_id="col-collision-1",
+                scope=Scope.GLOBAL,
+                base_electrical_key=pub_part.base_electrical_key,
+                collateral_type=CollateralType.ERRATA,
+                title="Attempt overwrite",
+            ),
+        )
+
+    # Spec-pack import rejects cross-scope collateral_id collision (dry_run and real).
+    col_pack = _write_json_pack(
+        tmp_path / "col_collide.json",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "design_collateral": [
+                DesignCollateral(
+                    collateral_id="col-collision-1",
+                    scope=Scope.GLOBAL,
+                    base_electrical_key=pub_part.base_electrical_key,
+                    collateral_type=CollateralType.ERRATA,
+                    title="Attempt pack overwrite",
+                ).model_dump(mode="json")
+            ],
+        },
+    )
+    for dry in (True, False):
+        with pytest.raises(NdaPackExportError, match="Cross-scope collision"):
+            import_spec_pack(col_pack, dst_db, dry_run=dry)
+    assert (
+        dst_db.connection.execute(
+            "SELECT scope FROM design_collateral WHERE collateral_id = 'col-collision-1'"
+        ).fetchone()["scope"]
+        == "project"
+    )
+
+    # Spec-pack import rejects cross-scope behavioral_curves.curve_id collision.
+    dst_db.connection.execute(
+        """
+        INSERT INTO behavioral_curves (
+            curve_id, scope, base_electrical_key, package_code, curve_type,
+            x_key, x_unit, y_key, y_unit, conditions_json, points_json,
+            source_tier, source_vendor, source_blob_sha256, metadata_json,
+            created_at, updated_at
+        ) VALUES ('curve-collision-1', 'project', ?, '', 'efficiency_vs_load',
+                  'iout_a', 'A', 'eff', '1', '{}', '[[0.1,0.9]]',
+                  'datasheet_verified', 'Acme', NULL, '{}',
+                  '2026-12-20T00:00:00+00:00', '2026-12-20T00:00:00+00:00')
+        """,
+        (pub_part.base_electrical_key,),
+    )
+    curve_pack = _write_json_pack(
+        tmp_path / "curve_collide.json",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "behavioral_curves": [
+                {
+                    "curve_id": "curve-collision-1",
+                    "scope": "global",
+                    "base_electrical_key": pub_part.base_electrical_key,
+                    "package_code": "",
+                    "curve_type": "efficiency_vs_load",
+                    "x_key": "iout_a",
+                    "x_unit": "A",
+                    "y_key": "eff",
+                    "y_unit": "1",
+                    "conditions_json": {},
+                    "points_json": [[0.1, 0.9]],
+                    "source_tier": "datasheet_verified",
+                    "source_vendor": "Acme",
+                    "source_blob_sha256": None,
+                    "metadata_json": {},
+                    "created_at": "2026-12-20T00:00:00+00:00",
+                    "updated_at": "2026-12-20T00:00:00+00:00",
+                }
+            ],
+        },
+    )
+    for dry in (True, False):
+        with pytest.raises(NdaPackExportError, match="Cross-scope collision"):
+            import_spec_pack(curve_pack, dst_db, dry_run=dry)
+    assert (
+        dst_db.connection.execute(
+            "SELECT scope FROM behavioral_curves WHERE curve_id = 'curve-collision-1'"
+        ).fetchone()["scope"]
+        == "project"
+    )
+
+    gdb.close()
+    pdb.close()
+    export_clean_db.close()
+    dst_db.close()
+
+
+def test_f4_atomic_import_rollback_and_dry_run_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4: Failed imports leave ZERO mutations across all KB tables and openness DB."""
+    from epf.silicon_truth import spec_pack as sp_mod
+
+    base_key = "stmicroelectronics:STM32U575RIT6"
+    valid_claim = _make_claim(base_key, "idd_run_a", 0.012, "A").model_dump(mode="json")
+    valid_pinmap = _make_pinmap(base_key).model_dump(mode="json")
+    valid_col = DesignCollateral(
+        collateral_id="col-atomic-1",
+        scope=Scope.GLOBAL,
+        base_electrical_key=base_key,
+        collateral_type=CollateralType.ERRATA,
+        title="Atomic erratum",
+    ).model_dump(mode="json")
+    valid_curve = {
+        "curve_id": "curve-atomic-1",
+        "scope": "global",
+        "base_electrical_key": base_key,
+        "package_code": "LQFP-64",
+        "curve_type": "efficiency_vs_load",
+        "x_key": "iout_a",
+        "x_unit": "A",
+        "y_key": "efficiency",
+        "y_unit": "1",
+        "conditions_json": {"vin_v": 3.3},
+        "points_json": [[0.1, 0.85], [0.5, 0.92]],
+        "source_tier": "datasheet_verified",
+        "source_vendor": "STMicro",
+        "source_blob_sha256": None,
+        "metadata_json": {},
+        "created_at": "2026-12-20T00:00:00+00:00",
+        "updated_at": "2026-12-20T00:00:00+00:00",
+    }
+    valid_override = OpennessOverride(
+        identifier="STM32U575RIT6",
+        openness_class=OpennessClass.OPEN_NO_BLOB,
+        evidence_url_or_ref="https://example.invalid/mainline",
+    ).model_dump(mode="json")
+
+    def _assert_all_empty(db: Database, open_path: Path) -> None:
+        for tbl in (
+            "spec_claims",
+            "pinmaps",
+            "pin_records",
+            "power_sequencing",
+            "design_collateral",
+            "behavioral_curves",
+        ):
+            assert db.connection.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] == 0, tbl
+        if open_path.exists():
+            with OpennessStore(open_path, read_only=True) as ostore:
+                assert ostore.list_overrides() == []
+
+    # 1. Malformed last curve `behavioral_curves: [{}]` rejected by verify, dry_run, and import.
+    bad_curve_pack = _write_json_pack(
+        tmp_path / "bad_curve.json",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "claims": [valid_claim],
+            "pinmaps": [valid_pinmap],
+            "design_collateral": [valid_col],
+            "behavioral_curves": [{}],
+            "openness_overrides": [valid_override],
+        },
+    )
+    dst1 = _new_db(tmp_path / "dst1.sqlite")
+    open1 = tmp_path / "open1.sqlite"
+    with pytest.raises(PackIntegrityError):
+        verify_spec_pack(bad_curve_pack)
+    for dry in (True, False):
+        with pytest.raises(PackIntegrityError):
+            import_spec_pack(bad_curve_pack, dst1, openness_db_path=open1, dry_run=dry)
+    _assert_all_empty(dst1, open1)
+    dst1.close()
+
+    # 2. Malformed openness override rejected upfront with zero mutations.
+    bad_ov_pack = _write_json_pack(
+        tmp_path / "bad_ov.json",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "claims": [valid_claim],
+            "pinmaps": [valid_pinmap],
+            "design_collateral": [valid_col],
+            "behavioral_curves": [valid_curve],
+            "openness_overrides": [
+                {
+                    "identifier": "STM32U575RIT6",
+                    "openness_class": "open_no_blob",
+                    "evidence_url_or_ref": "https://example.invalid/mainline",
+                    "commit_sha": "not-a-40-char-sha",
+                }
+            ],
+        },
+    )
+    dst2 = _new_db(tmp_path / "dst2.sqlite")
+    open2 = tmp_path / "open2.sqlite"
+    with pytest.raises(PackIntegrityError):
+        verify_spec_pack(bad_ov_pack)
+    for dry in (True, False):
+        with pytest.raises(PackIntegrityError):
+            import_spec_pack(bad_ov_pack, dst2, openness_db_path=open2, dry_run=dry)
+    _assert_all_empty(dst2, open2)
+    dst2.close()
+
+    # 3. Inject runtime failure at each write stage -> entire transaction rolls back cleanly.
+    good_pack = _write_json_pack(
+        tmp_path / "good_atomic.json",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "claims": [valid_claim],
+            "pinmaps": [valid_pinmap],
+            "design_collateral": [valid_col],
+            "behavioral_curves": [valid_curve],
+            "openness_overrides": [valid_override],
+        },
+    )
+    for hook_name in (
+        "_upsert_pinmap_in_conn",
+        "_upsert_collateral_in_conn",
+        "_upsert_curve_in_conn",
+        "_put_override_in_conn",
+    ):
+        dst_stage = _new_db(tmp_path / f"dst_{hook_name}.sqlite")
+        open_stage = tmp_path / f"open_{hook_name}.sqlite"
+
+        def _boom(*_args: Any, _name: str = hook_name, **_kwargs: Any) -> None:
+            raise RuntimeError(f"Injected failure in {_name}")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sp_mod, hook_name, _boom)
+            with pytest.raises(RuntimeError, match="Injected failure"):
+                import_spec_pack(good_pack, dst_stage, openness_db_path=open_stage, dry_run=False)
+        _assert_all_empty(dst_stage, open_stage)
+        dst_stage.close()
+
+
+def test_f5_bounded_archive_decompression_and_metadata_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5: Enforce file size, decompressed stream, member count, PAX/GNU, and truncation caps."""
+    from epf.silicon_truth import spec_pack as sp_mod
+
+    # 1. PAX metadata bomb rejected under reduced MAX_TAR_METADATA_BYTES.
+    pax_tar = tmp_path / "pax_bomb.tar.gz"
+    payload_bytes = orjson.dumps(
+        {"schema_version": SPEC_PACK_SCHEMA_VERSION}, option=orjson.OPT_SORT_KEYS
+    )
+    manifest_bytes = orjson.dumps(
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "files": {"pack.json": hashlib.sha256(payload_bytes).hexdigest()},
+        },
+        option=orjson.OPT_SORT_KEYS,
+    )
+    with tarfile.open(pax_tar, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+        info = tarfile.TarInfo(name="manifest.json")
+        info.size = len(manifest_bytes)
+        info.pax_headers = {"comment": "A" * 16384}
+        tf.addfile(info, io.BytesIO(manifest_bytes))
+        info2 = tarfile.TarInfo(name="pack.json")
+        info2.size = len(payload_bytes)
+        tf.addfile(info2, io.BytesIO(payload_bytes))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sp_mod, "MAX_TAR_METADATA_BYTES", 4096)
+        with pytest.raises(PackIntegrityError):
+            verify_spec_pack(pax_tar)
+
+    # 2. GNU longname metadata bomb rejected.
+    gnu_tar = tmp_path / "gnu_bomb.tar.gz"
+    with tarfile.open(gnu_tar, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+        info = tarfile.TarInfo(name="a" * 5000 + ".json")
+        info.size = 2
+        tf.addfile(info, io.BytesIO(b"{}"))
+    with monkeypatch.context() as mp:
+        mp.setattr(sp_mod, "MAX_TAR_METADATA_BYTES", 4096)
+        with pytest.raises(PackIntegrityError):
+            verify_spec_pack(gnu_tar)
+
+    # 3. Many headers (> MAX_TAR_MEMBERS) rejected.
+    many_tar = tmp_path / "many.tar.gz"
+    with tarfile.open(many_tar, "w:gz") as tf:
+        for idx in range(5):
+            info = tarfile.TarInfo(name="manifest.json" if idx == 0 else f"f{idx}.json")
+            info.size = 2
+            tf.addfile(info, io.BytesIO(b"{}"))
+    with monkeypatch.context() as mp:
+        mp.setattr(sp_mod, "MAX_TAR_MEMBERS", 3)
+        with pytest.raises(PackIntegrityError):
+            verify_spec_pack(many_tar)
+
+    # 4. Aggregate expansion bomb (tiny compressed .tar.gz expanding past MAX_UNCOMPRESSED_BYTES).
+    bomb_tar = tmp_path / "bomb.tar.gz"
+    zero_payload = b" " * (256 * 1024)
+    with tarfile.open(bomb_tar, "w:gz") as tf:
+        info = tarfile.TarInfo(name="pack.json")
+        info.size = len(zero_payload)
+        tf.addfile(info, io.BytesIO(zero_payload))
+    assert bomb_tar.stat().st_size < 4096  # Highly compressed
+    with monkeypatch.context() as mp:
+        mp.setattr(sp_mod, "MAX_UNCOMPRESSED_BYTES", 32 * 1024)
+        mp.setattr(sp_mod, "MAX_MEMBER_BYTES", 32 * 1024)
+        with pytest.raises(PackIntegrityError):
+            verify_spec_pack(bomb_tar)
+
+    # 5. Oversized JSON and oversized .tar.gz rejected before loading.
+    valid_json = _write_json_pack(
+        tmp_path / "oversized.json",
+        {"schema_version": SPEC_PACK_SCHEMA_VERSION, "mpn_filter": ["A" * 2048]},
+    )
+    valid_tar = _write_tar_pack(
+        tmp_path / "oversized.tar.gz",
+        {"schema_version": SPEC_PACK_SCHEMA_VERSION, "mpn_filter": ["B" * 2048]},
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(sp_mod, "MAX_PACK_FILE_BYTES", 128)
+        with pytest.raises(PackIntegrityError, match="exceeds maximum allowed size"):
+            verify_spec_pack(valid_json)
+        with pytest.raises(PackIntegrityError, match="exceeds maximum allowed size"):
+            verify_spec_pack(valid_tar)
+
+    # 6. Truncated gzip stream rejected.
+    trunc_tar = tmp_path / "truncated.tar.gz"
+    raw_tar_bytes = valid_tar.read_bytes()
+    trunc_tar.write_bytes(raw_tar_bytes[:-10])
+    with pytest.raises(PackIntegrityError):
+        verify_spec_pack(trunc_tar)
+
+    # 7. Valid near-limit round-trip succeeds under tight caps.
+    near_tar = _write_tar_pack(
+        tmp_path / "near_limit.tar.gz",
+        {"schema_version": SPEC_PACK_SCHEMA_VERSION, "mpn_filter": ["STM32U575RIT6"]},
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(sp_mod, "MAX_PACK_FILE_BYTES", near_tar.stat().st_size + 64)
+        mp.setattr(sp_mod, "MAX_UNCOMPRESSED_BYTES", 20 * 1024)
+        mp.setattr(sp_mod, "MAX_MEMBER_BYTES", 4096)
+        mp.setattr(sp_mod, "MAX_TAR_MEMBERS", 2)
+        mp.setattr(sp_mod, "MAX_TAR_METADATA_BYTES", 4096)
+        rep = verify_spec_pack(near_tar)
+        assert rep.ok is True
+
+
+def test_f9_unresolved_errata_identity_lifecycle_and_bom_strict_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9: Unresolved bare MPN rejected; pre-discovery canonical/manufacturer errata stay linked."""
+    epf_home = tmp_path / "epf_home"
+    proj_root = tmp_path / "proj"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no_config.toml"))
+
+    cli_app = typer.Typer()
+    register_collateral_commands(cli_app)
+    runner = CliRunner()
+
+    # 1. Bare unresolved MPN is rejected with exit 2 + actionable hint, creating no DB.
+    res_bare = runner.invoke(
+        cli_app,
+        [
+            "collateral",
+            "add",
+            "STM32U575RIT6",
+            "--type",
+            "errata",
+            "--severity",
+            "critical",
+            "--doc-code",
+            "ES0514",
+            "--title",
+            "Critical boot hang",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_bare.exit_code == int(ExitCode.USAGE_ERROR), res_bare.stdout
+    err_msg = orjson.loads(res_bare.stdout)["data"]["error"]
+    assert "--manufacturer" in err_msg
+    assert not (epf_home / "kb.sqlite").exists()
+
+    # 2. Add erratum BEFORE part discovery with --manufacturer -> later insert canonical part.
+    res_pre = runner.invoke(
+        cli_app,
+        [
+            "collateral",
+            "add",
+            "STM32U575RIT6",
+            "--manufacturer",
+            "STMicroelectronics",
+            "--type",
+            "errata",
+            "--severity",
+            "critical",
+            "--doc-code",
+            "ES0514",
+            "--title",
+            "Critical boot hang",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_pre.exit_code == 0, res_pre.stdout
+    assert (
+        orjson.loads(res_pre.stdout)["data"]["base_electrical_key"]
+        == "stmicroelectronics:STM32U575RIT6"
+    )
+
+    # Also add a packaging-variant erratum via canonical key BEFORE discovery (TI R vs T reel).
+    res_pkg = runner.invoke(
+        cli_app,
+        [
+            "collateral",
+            "add",
+            "TI:TPS62840YBGR",
+            "--type",
+            "errata",
+            "--severity",
+            "critical",
+            "--doc-code",
+            "TI-ERR-840",
+            "--title",
+            "Burst mode overshoot",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_pkg.exit_code == 0, res_pkg.stdout
+    assert (
+        orjson.loads(res_pkg.stdout)["data"]["base_electrical_key"]
+        == "texas_instruments:TPS62840YBG"
+    )
+
+    # Later discover & insert canonical parts into DB (including T reel variant TPS62840YBGT).
+    with Database(epf_home / "kb.sqlite") as gdb:
+        gdb.migrate()
+        gdb.upsert_part(_make_part("STM32U575RIT6"))
+        gdb.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="texas_instruments",
+                manufacturer_display="Texas Instruments",
+                mpn_norm="TPS62840YBGT",
+                mpn_display="TPS62840YBGT",
+                base_electrical_key="texas_instruments:TPS62840YBG",
+                package_code="DSBGA-6",
+                category="power_ics",
+            )
+        )
+
+    # `collateral list` now finds BOTH via bare MPNs!
+    res_list_stm = runner.invoke(
+        cli_app,
+        ["collateral", "list", "STM32U575RIT6", "--project-root", str(proj_root), "--json"],
+    )
+    assert res_list_stm.exit_code == 0
+    assert orjson.loads(res_list_stm.stdout)["data"]["count"] == 1
+
+    res_list_ti = runner.invoke(
+        cli_app,
+        ["collateral", "list", "TPS62840YBGT", "--project-root", str(proj_root), "--json"],
+    )
+    assert res_list_ti.exit_code == 0
+    assert orjson.loads(res_list_ti.stdout)["data"]["count"] == 1
+
+    # Strict `epf bom check --strict` exits 3 before ack and 0 after ack for both parts!
+    bom_unacked = BomDocument(
+        lines=[
+            BomLine(refdes=["U1"], mpn="STM32U575RIT6"),
+            BomLine(refdes=["U2"], mpn="TPS62840YBGT"),
+        ]
+    )
+    bom_path = tmp_path / "f9_bom.yaml"
+    save_bom_yaml(bom_unacked, bom_path)
+    res_chk_fail = runner.invoke(
+        root_app,
+        ["bom", "check", "--strict", "--bom", str(bom_path), "--json"],
+    )
+    assert res_chk_fail.exit_code == int(ExitCode.GATE_FAIL), res_chk_fail.stdout
+    chk_data = orjson.loads(res_chk_fail.stdout)["data"]
+    assert chk_data["flag_counts"].get("ERRATA_UNACKNOWLEDGED") == 2
+
+    bom_acked = BomDocument(
+        lines=[
+            BomLine(refdes=["U1"], mpn="STM32U575RIT6", acknowledged_errata=["ES0514"]),
+            BomLine(refdes=["U2"], mpn="TPS62840YBGT", acknowledged_errata=["TI-ERR-840"]),
+        ]
+    )
+    save_bom_yaml(bom_acked, bom_path)
+    res_chk_ok = runner.invoke(
+        root_app,
+        ["bom", "check", "--strict", "--bom", str(bom_path), "--json"],
+    )
+    assert res_chk_ok.exit_code == int(ExitCode.OK), res_chk_ok.stdout
+
+    # 3. Manufacturer collision (TI LM358 vs ST LM358): bare add/list rejected; qualified works.
+    with Database(epf_home / "kb.sqlite") as gdb:
+        gdb.upsert_part(_make_part("LM358", mfr_norm="texas_instruments", mfr_display="TI"))
+        gdb.upsert_part(
+            _make_part("LM358", mfr_norm="stmicroelectronics", mfr_display="STMicroelectronics")
+        )
+
+    res_ambig_add = runner.invoke(
+        cli_app,
+        [
+            "collateral",
+            "add",
+            "LM358",
+            "--type",
+            "errata",
+            "--title",
+            "Ambiguous",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_ambig_add.exit_code == int(ExitCode.USAGE_ERROR)
+
+    res_ambig_list = runner.invoke(
+        cli_app,
+        ["collateral", "list", "LM358", "--project-root", str(proj_root), "--json"],
+    )
+    assert res_ambig_list.exit_code == int(ExitCode.USAGE_ERROR)
+
+    res_ti_add = runner.invoke(
+        cli_app,
+        [
+            "collateral",
+            "add",
+            "LM358",
+            "--manufacturer",
+            "Texas Instruments",
+            "--type",
+            "errata",
+            "--severity",
+            "critical",
+            "--doc-code",
+            "TI-LM358-E1",
+            "--title",
+            "TI LM358 input clamp",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_ti_add.exit_code == 0, res_ti_add.stdout
+
+    with Database(epf_home / "kb.sqlite", read_only=True) as ro_db:
+        # ST LM358 line must NOT falsely trigger TI LM358 erratum.
+        st_rep = audit_bom(
+            BomDocument(lines=[BomLine(refdes=["U1"], mpn="LM358", manufacturer="ST")]),
+            global_db=ro_db,
+            strict=True,
+        )
+        assert not any(f.code == RiskFlagCode.ERRATA_UNACKNOWLEDGED for f in st_rep.all_flags)
+        assert st_rep.ok
+
+        # TI LM358 line MUST trigger TI LM358 erratum.
+        ti_rep = audit_bom(
+            BomDocument(lines=[BomLine(refdes=["U1"], mpn="LM358", manufacturer="TI")]),
+            global_db=ro_db,
+            strict=True,
+        )
+        assert any(f.code == RiskFlagCode.ERRATA_UNACKNOWLEDGED for f in ti_rep.all_flags)
+        assert not ti_rep.ok

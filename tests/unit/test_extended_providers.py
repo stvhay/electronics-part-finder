@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 import httpx
 import pytest
@@ -332,3 +336,645 @@ def test_farnell_adapter_stores_redaction_and_guards(tmp_path: Path) -> None:
     no_cred.close()
     no_cred_db.close()
     db.close()
+
+
+# =============================================================================
+# Verify-M7c R1 Closure Tests: F6, F7, F8
+# =============================================================================
+
+
+def _assert_no_sentinels(text: str, sentinels: list[str], *, context: str) -> None:
+    for secret in sentinels:
+        for variant in (secret, quote(secret, safe=""), quote_plus(secret)):
+            assert variant not in text, f"Secret sentinel leaked in {context}: {variant!r}"
+
+
+def test_f6_all_providers_scrub_credentials_before_models_raw_logs_and_db(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F6: All 3 providers scrub raw/encoded credentials & refreshed bearer tokens everywhere."""
+    caplog.set_level(logging.DEBUG)
+
+    # --- 1. Arrow ---
+    arrow_login = "ARW/LOGIN+SECRET 111"
+    arrow_key = "ARW/KEY+SECRET=222"
+    arrow_secrets = [arrow_login, arrow_key]
+    arrow_db_path = tmp_path / "arrow_f6.sqlite"
+    arrow_db = _new_db(tmp_path, "arrow_f6.sqlite")
+
+    def arrow_handler(request: httpx.Request) -> httpx.Response:
+        tok = request.url.params.get("search_token", "")
+        if tok == "BOOM":
+            return httpx.Response(
+                500,
+                text=f"err login={quote_plus(arrow_login)} apikey={quote(arrow_key, safe='')}",
+            )
+        ds_url = f"https://example.invalid/ds.pdf?apikey={quote(arrow_key, safe='')}"
+        buy_url = f"https://example.invalid/buy?login={quote_plus(arrow_login)}"
+        payload = {
+            "itemserviceresult": {
+                "metadata": {"totalResults": 1},
+                "data": [
+                    {
+                        "PartList": [
+                            {
+                                "partNum": "TPS62840DLCR",
+                                "manufacturer": {"mfrName": "Texas Instruments"},
+                                "desc": (
+                                    f"Buck {arrow_key} enc={quote(arrow_key, safe='')} "
+                                    f"login={quote_plus(arrow_login)}"
+                                ),
+                                "packageType": "VSON-8",
+                                "lifeCycleStatus": "Active",
+                                "dataSheetUrl": ds_url,
+                                f"echo_{arrow_key}": f"val_{arrow_login}",
+                                "InvOrg": {
+                                    "webSites": [
+                                        {
+                                            "sources": [
+                                                {
+                                                    "currency": "USD",
+                                                    "sourceParts": [
+                                                        {
+                                                            "sourcePartId": "ARROW-SKU-1",
+                                                            "buyUrl": buy_url,
+                                                            "Availability": [{"fohQty": 100}],
+                                                            "Prices": {
+                                                                "resaleList": [
+                                                                    {"minQty": 1, "price": "1.0"}
+                                                                ]
+                                                            },
+                                                        }
+                                                    ],
+                                                }
+                                            ]
+                                        }
+                                    ]
+                                },
+                                "crossReferences": [
+                                    {
+                                        "partNum": "TPS62841DLCR",
+                                        "manufacturer": "Texas Instruments",
+                                        "desc": f"Sub echo {arrow_key}",
+                                        "buyUrl": f"https://example.invalid/sub?k={arrow_key}",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ],
+            }
+        }
+        return httpx.Response(200, json=payload)
+
+    with ArrowAdapter(
+        arrow_db,
+        api_login=arrow_login,
+        api_key=arrow_key,
+        transport=httpx.MockTransport(arrow_handler),
+    ) as arrow:
+        for raw_flag in (False, True):
+            sr = arrow.search(SearchRequest(query="TPS62840DLCR", raw=raw_flag))
+            _assert_no_sentinels(sr.model_dump_json(), arrow_secrets, context="arrow.search")
+            gp = arrow.get_part("TPS62840DLCR", raw=raw_flag)
+            _assert_no_sentinels(gp.model_dump_json(), arrow_secrets, context="arrow.get_part")
+            persisted = arrow_db.upsert_part(gp.part)
+            for off in gp.offers:
+                arrow_db.upsert_offer(off.model_copy(update={"part_id": persisted.part_id}))
+            for cl in gp.claims:
+                arrow_db.insert_claim(cl)
+        ps = arrow.get_pricing_stock(["TPS62840DLCR"])
+        _assert_no_sentinels(ps.model_dump_json(), arrow_secrets, context="arrow.pricing")
+        subs = arrow.get_substitutions("TPS62840DLCR")
+        _assert_no_sentinels(subs.model_dump_json(), arrow_secrets, context="arrow.subs")
+        with pytest.raises(UpstreamError) as err:
+            arrow.get_part("BOOM")
+        _assert_no_sentinels(str(err.value), arrow_secrets, context="arrow.error")
+
+    arrow_db.close()
+    _assert_no_sentinels(
+        arrow_db_path.read_bytes().decode("latin1"), arrow_secrets, context="arrow.sqlite"
+    )
+
+    # --- 2. Nexar (including refreshed OAuth bearer token!) ---
+    nexar_cid = "NEXAR/CID+111"
+    nexar_sec = "NEXAR/SEC+222"
+    tok1 = "NEXAR-BEARER-TOK-1111"
+    tok2 = "NEXAR-BEARER-TOK-2222-REFRESHED"
+    nexar_secrets = [nexar_cid, nexar_sec, tok1, tok2]
+    nexar_db_path = tmp_path / "nexar_f6.sqlite"
+    nexar_db = _new_db(tmp_path, "nexar_f6.sqlite")
+    tok_num = 0
+    gql_num = 0
+
+    def nexar_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tok_num, gql_num
+        if str(request.url).endswith("/connect/token"):
+            tok_num += 1
+            return httpx.Response(
+                200, json={"access_token": tok1 if tok_num == 1 else tok2, "expires_in": 3600}
+            )
+        gql_num += 1
+        if gql_num == 2:
+            return httpx.Response(401, json={"error": "expired"})
+        req_body = json.loads(request.content.decode("utf-8"))
+        qtext = req_body.get("query", "")
+        vars_dict = req_body.get("variables", {})
+        active_tok = tok1 if tok_num == 1 else tok2
+        if "GQL_BOOM" in json.dumps(vars_dict):
+            return httpx.Response(
+                200,
+                json={"errors": [{"message": f"Denied for {nexar_sec} bearer {active_tok}"}]},
+            )
+        part_obj = {
+            "mpn": "BMI270",
+            "shortDescription": f"IMU {nexar_sec} {active_tok} {quote(nexar_cid, safe='')}",
+            "manufacturer": {"name": "Bosch Sensortec"},
+            "bestDatasheet": {
+                "url": f"https://example.invalid/bmi.pdf?token={quote_plus(active_tok)}"
+            },
+            f"key_{active_tok}": f"v_{nexar_sec}",
+            "specs": [
+                {
+                    "attribute": {"name": "Package", "shortname": "case_package"},
+                    "displayValue": "LGA-14",
+                }
+            ],
+            "similarParts": [
+                {
+                    "mpn": "BMI323",
+                    "shortDescription": f"Sim {active_tok} {nexar_cid}",
+                    "manufacturer": {"name": "Bosch Sensortec"},
+                }
+            ],
+            "sellers": [
+                {
+                    "company": {"name": "DigiKey"},
+                    "offers": [
+                        {
+                            "sku": "828-BMI270-CT-ND",
+                            "inventoryLevel": 500,
+                            "clickUrl": (
+                                f"https://example.invalid/dk?auth={tok1}&ref={active_tok}"
+                                f"&s={nexar_sec}"
+                            ),
+                            "prices": [{"quantity": 1, "price": 2.5, "currency": "USD"}],
+                        }
+                    ],
+                }
+            ],
+        }
+        if "supSearchMpn" in qtext:
+            return httpx.Response(
+                200, json={"data": {"supSearchMpn": {"hits": 1, "results": [{"part": part_obj}]}}}
+            )
+        return httpx.Response(
+            200, json={"data": {"supMultiMatch": [{"hits": 1, "parts": [part_obj]}]}}
+        )
+
+    with NexarAdapter(
+        nexar_db,
+        client_id=nexar_cid,
+        client_secret=nexar_sec,
+        transport=httpx.MockTransport(nexar_handler),
+    ) as nexar:
+        for raw_flag in (False, True):
+            sr = nexar.search(SearchRequest(query="BMI270", raw=raw_flag))
+            _assert_no_sentinels(sr.model_dump_json(), nexar_secrets, context="nexar.search")
+            gp = nexar.get_part("BMI270", raw=raw_flag)
+            _assert_no_sentinels(gp.model_dump_json(), nexar_secrets, context="nexar.get_part")
+            persisted = nexar_db.upsert_part(gp.part)
+            for off in gp.offers:
+                nexar_db.upsert_offer(off.model_copy(update={"part_id": persisted.part_id}))
+            for cl in gp.claims:
+                nexar_db.insert_claim(cl)
+        ps = nexar.get_pricing_stock(["BMI270"])
+        _assert_no_sentinels(ps.model_dump_json(), nexar_secrets, context="nexar.pricing")
+        subs = nexar.get_substitutions("BMI270")
+        _assert_no_sentinels(subs.model_dump_json(), nexar_secrets, context="nexar.subs")
+        with pytest.raises(UpstreamError) as nerr:
+            nexar.get_part("GQL_BOOM")
+        _assert_no_sentinels(str(nerr.value), nexar_secrets, context="nexar.error")
+
+    nexar_db.close()
+    _assert_no_sentinels(
+        nexar_db_path.read_bytes().decode("latin1"), nexar_secrets, context="nexar.sqlite"
+    )
+
+    # --- 3. Farnell ---
+    farnell_key = "FNL/KEY+SECRET 333"
+    farnell_secrets = [farnell_key]
+    farnell_db_path = tmp_path / "farnell_f6.sqlite"
+    farnell_db = _new_db(tmp_path, "farnell_f6.sqlite")
+
+    def farnell_handler(request: httpx.Request) -> httpx.Response:
+        term = request.url.params.get("term", "")
+        if "BOOM" in term:
+            return httpx.Response(502, text=f"bad callInfo.apiKey={quote(farnell_key, safe='')}")
+        prod_url = f"https://example.invalid/f?callInfo.apiKey={quote(farnell_key, safe='')}"
+        product = {
+            "sku": "3682951",
+            "translatedManufacturerPartNumber": "STM32U575RIT6",
+            "vendorName": "STMICROELECTRONICS",
+            "displayName": f"MCU {farnell_key} {quote_plus(farnell_key)}",
+            "productStatus": "STOCKED",
+            "productUrl": prod_url,
+            f"k_{farnell_key}": "v",
+            "datasheets": [
+                {"url": f"https://example.invalid/ds.pdf?key={quote_plus(farnell_key)}"}
+            ],
+            "stock": {"level": 100, "leastLeadTime": 14},
+            "prices": [{"from": 1, "cost": 5.0}],
+            "alternativeProducts": [
+                {
+                    "sku": "3682999",
+                    "translatedManufacturerPartNumber": "STM32U585RIT6",
+                    "vendorName": "STMICROELECTRONICS",
+                    "displayName": f"Alt {farnell_key}",
+                    "productUrl": f"https://example.invalid/alt?apiKey={farnell_key}",
+                }
+            ],
+        }
+        return httpx.Response(
+            200,
+            json={"keywordSearchReturn": {"numberOfResults": 1, "products": [product]}},
+        )
+
+    with FarnellAdapter(
+        farnell_db,
+        api_key=farnell_key,
+        transport=httpx.MockTransport(farnell_handler),
+    ) as farnell:
+        for raw_flag in (False, True):
+            sr = farnell.search(SearchRequest(query="STM32U575RIT6", raw=raw_flag))
+            _assert_no_sentinels(sr.model_dump_json(), farnell_secrets, context="farnell.search")
+            gp = farnell.get_part("STM32U575RIT6", raw=raw_flag)
+            _assert_no_sentinels(gp.model_dump_json(), farnell_secrets, context="farnell.get_part")
+            persisted = farnell_db.upsert_part(gp.part)
+            for off in gp.offers:
+                farnell_db.upsert_offer(off.model_copy(update={"part_id": persisted.part_id}))
+            for cl in gp.claims:
+                farnell_db.insert_claim(cl)
+        ps = farnell.get_pricing_stock(["3682951"])
+        _assert_no_sentinels(ps.model_dump_json(), farnell_secrets, context="farnell.pricing")
+        subs = farnell.get_substitutions("STM32U575RIT6")
+        _assert_no_sentinels(subs.model_dump_json(), farnell_secrets, context="farnell.subs")
+        with pytest.raises(UpstreamError) as ferr:
+            farnell.get_part("BOOM")
+        _assert_no_sentinels(str(ferr.value), farnell_secrets, context="farnell.error")
+
+    farnell_db.close()
+    _assert_no_sentinels(
+        farnell_db_path.read_bytes().decode("latin1"), farnell_secrets, context="farnell.sqlite"
+    )
+    _assert_no_sentinels(
+        caplog.text, [*arrow_secrets, *nexar_secrets, *farnell_secrets], context="logs"
+    )
+
+
+def test_f7_nexar_token_cache_permissions_symlink_and_atomic_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F7: Nexar refuses 0644/symlink/malformed/expired caches, reuses 0600, cleans up on error."""
+    db = _new_db(tmp_path, "nexar_f7.sqlite")
+    token_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal token_calls
+        if str(request.url).endswith("/connect/token"):
+            token_calls += 1
+            return httpx.Response(
+                200,
+                json={"access_token": f"fresh-tok-{token_calls}", "expires_in": 3600},
+            )
+        return httpx.Response(200, json={"data": {"supSearchMpn": {"hits": 0, "results": []}}})
+
+    future_iso = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    past_iso = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+
+    # 1. 0644 world-readable cache is refused -> fresh token fetched & written with 0600.
+    cache_0644 = tmp_path / "tok_0644.json"
+    cache_0644.write_text(
+        json.dumps({"access_token": "stale-insecure-tok", "expires_at": future_iso}),
+        encoding="utf-8",
+    )
+    os.chmod(cache_0644, 0o644)
+    with NexarAdapter(
+        db,
+        client_id="cid",
+        client_secret="sec",
+        token_cache_path=cache_0644,
+        transport=httpx.MockTransport(handler),
+    ) as adapter:
+        adapter.search(SearchRequest(query="BMI270"))
+        assert token_calls == 1
+        assert (os.stat(cache_0644).st_mode & 0o777) == 0o600
+
+    # 2. Fresh 0600 cache is reused by a new adapter instance with 0 new token calls.
+    with NexarAdapter(
+        db,
+        client_id="cid",
+        client_secret="sec",
+        token_cache_path=cache_0644,
+        transport=httpx.MockTransport(handler),
+    ) as adapter2:
+        adapter2.search(SearchRequest(query="BMI270"))
+        assert token_calls == 1
+
+    # 3. Symlink cache is refused -> fetches fresh token.
+    real_target = tmp_path / "real_target.json"
+    real_target.write_text(
+        json.dumps({"access_token": "symlink-tok", "expires_at": future_iso}),
+        encoding="utf-8",
+    )
+    os.chmod(real_target, 0o600)
+    symlink_cache = tmp_path / "tok_symlink.json"
+    symlink_cache.symlink_to(real_target)
+    with NexarAdapter(
+        db,
+        client_id="cid",
+        client_secret="sec",
+        token_cache_path=symlink_cache,
+        transport=httpx.MockTransport(handler),
+    ) as adapter3:
+        adapter3.search(SearchRequest(query="BMI270"))
+        assert token_calls == 2
+        assert not symlink_cache.is_symlink()
+
+    # 4. Malformed and expired 0600 caches are gracefully ignored -> fetch fresh token.
+    for name, body in (
+        ("malformed.json", "{not-json"),
+        ("expired.json", json.dumps({"access_token": "old", "expires_at": past_iso})),
+    ):
+        p = tmp_path / name
+        p.write_text(body, encoding="utf-8")
+        os.chmod(p, 0o600)
+        before = token_calls
+        with NexarAdapter(
+            db,
+            client_id="cid",
+            client_secret="sec",
+            token_cache_path=p,
+            transport=httpx.MockTransport(handler),
+        ) as adapter4:
+            adapter4.search(SearchRequest(query="BMI270"))
+            assert token_calls == before + 1
+
+    # 5. Atomic write failure cleans up unique temp file.
+    err_dir = tmp_path / "atomic_err"
+    err_dir.mkdir()
+    err_cache = err_dir / "token.json"
+
+    def _fail_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("simulated replace failure")
+
+    with (
+        monkeypatch.context() as mp,
+        NexarAdapter(
+            db,
+            client_id="cid",
+            client_secret="sec",
+            token_cache_path=err_cache,
+            transport=httpx.MockTransport(handler),
+        ) as adapter5,
+    ):
+        mp.setattr(os, "replace", _fail_replace)
+        with pytest.raises(OSError, match="simulated replace failure"):
+            adapter5.search(SearchRequest(query="BMI270"))
+    assert list(err_dir.glob(".nexar_token_*.tmp")) == []
+    db.close()
+
+
+def test_f8_exact_identity_matching_disambiguation_and_nexar_seller_skus(tmp_path: Path) -> None:
+    """F8: Never blindly pick candidates[0]; handle exact/ambiguous/SKU/seller-SKU/subs."""
+    # --- 1. Arrow ---
+    arrow_db = _new_db(tmp_path, "arrow_f8.sqlite")
+
+    def _arrow_rec(mpn: str, mfr: str, sku: str) -> dict[str, Any]:
+        return {
+            "partNum": mpn,
+            "manufacturer": {"mfrName": mfr},
+            "InvOrg": {
+                "webSites": [
+                    {
+                        "sources": [
+                            {
+                                "currency": "USD",
+                                "sourceParts": [
+                                    {
+                                        "sourcePartId": sku,
+                                        "Availability": [{"fohQty": 100}],
+                                        "Prices": {"resaleList": [{"minQty": 1, "price": "1.0"}]},
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            },
+            "crossReferences": [{"partNum": "ALT-1", "manufacturer": mfr}],
+        }
+
+    def arrow_handler(request: httpx.Request) -> httpx.Response:
+        tok = request.url.params.get("search_token", "")
+        if tok == "EXACT_FIRST":
+            parts = [
+                _arrow_rec("EXACT_FIRST", "Texas Instruments", "ARW-EF"),
+                _arrow_rec("OTHER_PART", "TI", "ARW-O"),
+            ]
+        elif tok == "EXACT_LAST":
+            parts = [
+                _arrow_rec("UNRELATED_1", "Acme", "ARW-U1"),
+                _arrow_rec("EXACT_LAST", "Texas Instruments", "ARW-EL"),
+            ]
+        elif tok in ("UNRELATED_ONLY", "UNRELATED_SUB"):
+            parts = [_arrow_rec("TOTALLY_DIFFERENT", "Acme", "ARW-DIFF")]
+        elif tok == "LM358":
+            parts = [
+                _arrow_rec("LM358", "Texas Instruments", "ARW-TI-358"),
+                _arrow_rec("LM358", "STMicroelectronics", "ARW-ST-358"),
+            ]
+        elif tok == "ARW-SKU-ONLY":
+            parts = [
+                _arrow_rec("OTHER", "Acme", "ARW-NOPE"),
+                _arrow_rec("MPN-999", "TI", "ARW-SKU-ONLY"),
+            ]
+        else:
+            parts = []
+        return httpx.Response(200, json={"itemserviceresult": {"data": [{"PartList": parts}]}})
+
+    with ArrowAdapter(
+        arrow_db,
+        api_login="login1234",
+        api_key="key1234",
+        transport=httpx.MockTransport(arrow_handler),
+    ) as arrow:
+        assert arrow.get_part("EXACT_FIRST").part.mpn_display == "EXACT_FIRST"
+        assert arrow.get_part("EXACT_LAST").part.mpn_display == "EXACT_LAST"
+        assert arrow.get_part("ARW-SKU-ONLY").part.mpn_display == "MPN-999"
+        with pytest.raises(PartNotFoundError):
+            arrow.get_part("UNRELATED_ONLY")
+        with pytest.raises(PartNotFoundError, match="Ambiguous"):
+            arrow.get_part("LM358")
+        with pytest.raises(PartNotFoundError):
+            arrow.get_substitutions("UNRELATED_SUB")
+        ps = arrow.get_pricing_stock(["EXACT_LAST", "UNRELATED_ONLY", "ARW-SKU-ONLY"])
+        assert {o.distributor_sku for o in ps.offers} == {"ARW-EL", "ARW-SKU-ONLY"}
+        assert ps.missing_skus == ["UNRELATED_ONLY"]
+    arrow_db.close()
+
+    # --- 2. Nexar (including seller-qualified SKU round-trip!) ---
+    nexar_db = _new_db(tmp_path, "nexar_f8.sqlite")
+    seen_queries: list[list[dict[str, Any]]] = []
+
+    def _nexar_part(mpn: str, mfr: str, seller: str, sku: str) -> dict[str, Any]:
+        return {
+            "mpn": mpn,
+            "manufacturer": {"name": mfr},
+            "similarParts": [{"mpn": "SIM-1", "manufacturer": {"name": mfr}}],
+            "sellers": [
+                {
+                    "company": {"name": seller},
+                    "offers": [
+                        {
+                            "sku": sku,
+                            "inventoryLevel": 250,
+                            "prices": [{"quantity": 1, "price": 1.25, "currency": "USD"}],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def nexar_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/connect/token"):
+            return httpx.Response(200, json={"access_token": "tok-f8-1234", "expires_in": 3600})
+        body = json.loads(request.content.decode("utf-8"))
+        queries = body.get("variables", {}).get("queries", [])
+        seen_queries.append(queries)
+        out_matches: list[dict[str, Any]] = []
+        for q in queries:
+            if q.get("sku") == "828-BMI270-CT-ND" and q.get("seller") == "DigiKey":
+                parts = [
+                    _nexar_part("BMI270", "Bosch Sensortec", "Mouser", "MOUSER-BMI270"),
+                    _nexar_part("BMI270", "Bosch Sensortec", "DigiKey", "828-BMI270-CT-ND"),
+                ]
+            elif q.get("mpn") == "EXACT_FIRST":
+                parts = [
+                    _nexar_part("EXACT_FIRST", "Bosch", "DigiKey", "DK-EF"),
+                    _nexar_part("OTHER", "Acme", "DigiKey", "DK-O"),
+                ]
+            elif q.get("mpn") == "EXACT_LAST":
+                parts = [
+                    _nexar_part("WRONG", "Acme", "DigiKey", "DK-W"),
+                    _nexar_part("EXACT_LAST", "Bosch", "DigiKey", "DK-EL"),
+                ]
+            elif q.get("mpn") in ("UNRELATED_ONLY", "UNRELATED_SUB"):
+                parts = [_nexar_part("SOMETHING_ELSE", "Acme", "DigiKey", "DK-SE")]
+            elif q.get("mpn") == "LM358":
+                parts = [
+                    _nexar_part("LM358", "Texas Instruments", "DigiKey", "DK-TI"),
+                    _nexar_part("LM358", "STMicroelectronics", "DigiKey", "DK-ST"),
+                ]
+            elif q.get("mpn") == "BARE-SKU-77":
+                parts = [_nexar_part("REAL-MPN", "Bosch", "DigiKey", "BARE-SKU-77")]
+            else:
+                parts = []
+            out_matches.append({"hits": len(parts), "parts": parts})
+        return httpx.Response(200, json={"data": {"supMultiMatch": out_matches}})
+
+    with NexarAdapter(
+        nexar_db,
+        client_id="cid1234",
+        client_secret="sec1234",
+        transport=httpx.MockTransport(nexar_handler),
+    ) as nexar:
+        assert nexar.get_part("EXACT_FIRST").part.mpn_display == "EXACT_FIRST"
+        assert nexar.get_part("EXACT_LAST").part.mpn_display == "EXACT_LAST"
+        assert nexar.get_part("BARE-SKU-77").part.mpn_display == "REAL-MPN"
+        with pytest.raises(PartNotFoundError):
+            nexar.get_part("UNRELATED_ONLY")
+        with pytest.raises(PartNotFoundError, match="Ambiguous"):
+            nexar.get_part("LM358")
+        with pytest.raises(PartNotFoundError):
+            nexar.get_substitutions("UNRELATED_SUB")
+
+        # Seller-qualified SKU round-trip: must send seller + sku (NOT verbatim mpn) & filter!
+        qual_part = nexar.get_part("DigiKey:828-BMI270-CT-ND")
+        assert qual_part.part.mpn_display == "BMI270"
+        assert [o.distributor_sku for o in qual_part.offers] == ["DigiKey:828-BMI270-CT-ND"]
+        assert seen_queries[-1][0]["sku"] == "828-BMI270-CT-ND"
+        assert seen_queries[-1][0]["seller"] == "DigiKey"
+        assert "mpn" not in seen_queries[-1][0]
+
+        ps = nexar.get_pricing_stock(
+            ["DigiKey:828-BMI270-CT-ND", "UNRELATED_ONLY", "Mouser:MISSING-99"]
+        )
+        assert [o.distributor_sku for o in ps.offers] == ["DigiKey:828-BMI270-CT-ND"]
+        assert ps.missing_skus == ["UNRELATED_ONLY", "Mouser:MISSING-99"]
+    nexar_db.close()
+
+    # --- 3. Farnell ---
+    farnell_db = _new_db(tmp_path, "farnell_f8.sqlite")
+
+    def _farnell_rec(mpn: str, mfr: str, sku: str) -> dict[str, Any]:
+        return {
+            "sku": sku,
+            "translatedManufacturerPartNumber": mpn,
+            "vendorName": mfr,
+            "stock": {"level": 50},
+            "prices": [{"from": 1, "cost": 2.0}],
+            "alternativeProducts": [
+                {"sku": "9999999", "translatedManufacturerPartNumber": "ALT-F", "vendorName": mfr}
+            ],
+        }
+
+    def farnell_handler(request: httpx.Request) -> httpx.Response:
+        term = request.url.params.get("term", "")
+        if term == "manuPartNum:EXACT_FIRST":
+            prods = [
+                _farnell_rec("EXACT_FIRST", "STMicroelectronics", "1001"),
+                _farnell_rec("OTHER", "Acme", "1002"),
+            ]
+        elif term == "manuPartNum:EXACT_LAST":
+            prods = [
+                _farnell_rec("WRONG", "Acme", "1003"),
+                _farnell_rec("EXACT_LAST", "STMicroelectronics", "1004"),
+            ]
+        elif term in ("manuPartNum:UNRELATED_ONLY", "manuPartNum:UNRELATED_SUB"):
+            prods = [_farnell_rec("DIFFERENT_MPN", "Acme", "1005")]
+        elif term == "manuPartNum:LM358":
+            prods = [
+                _farnell_rec("LM358", "Texas Instruments", "2001"),
+                _farnell_rec("LM358", "STMicroelectronics", "2002"),
+            ]
+        elif term == "id:3682951":
+            prods = [
+                _farnell_rec("OTHER", "Acme", "9999"),
+                _farnell_rec("STM32U575RIT6", "STMicroelectronics", "3682951"),
+            ]
+        else:
+            prods = []
+        return httpx.Response(
+            200, json={"keywordSearchReturn": {"numberOfResults": len(prods), "products": prods}}
+        )
+
+    with FarnellAdapter(
+        farnell_db,
+        api_key="fnl-key-1234",
+        transport=httpx.MockTransport(farnell_handler),
+    ) as farnell:
+        assert farnell.get_part("EXACT_FIRST").part.mpn_display == "EXACT_FIRST"
+        assert farnell.get_part("EXACT_LAST").part.mpn_display == "EXACT_LAST"
+        assert farnell.get_part("3682951").part.mpn_display == "STM32U575RIT6"
+        with pytest.raises(PartNotFoundError):
+            farnell.get_part("UNRELATED_ONLY")
+        with pytest.raises(PartNotFoundError, match="Ambiguous"):
+            farnell.get_part("LM358")
+        with pytest.raises(PartNotFoundError):
+            farnell.get_substitutions("UNRELATED_SUB")
+        ps = farnell.get_pricing_stock(["3682951", "UNRELATED_ONLY", "EXACT_LAST"])
+        assert {o.distributor_sku for o in ps.offers} == {"3682951", "1004"}
+        assert ps.missing_skus == ["UNRELATED_ONLY"]
+    farnell_db.close()

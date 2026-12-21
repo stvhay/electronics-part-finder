@@ -24,8 +24,8 @@ from epf.silicon_truth.collateral import (
     add_collateral,
     get_collateral,
     list_collateral,
+    resolve_collateral_base_key,
 )
-from epf.silicon_truth.pinmap_store import resolve_base_electrical_key
 from epf.silicon_truth.service import resolve_global_store_paths, resolve_project_store_paths
 from epf.silicon_truth.spec_pack import (
     NdaPackExportError,
@@ -104,14 +104,18 @@ def _parse_scope(raw: str) -> Scope:
 def _resolve_target_key(
     mpn_or_key: str,
     *,
+    manufacturer: str | None = None,
     global_db: Database | None,
     project_db: Database | None,
+    require_canonical: bool = True,
 ) -> str:
-    if global_db is not None:
-        return resolve_base_electrical_key(global_db, mpn_or_key, project_db=project_db)
-    if project_db is not None:
-        return resolve_base_electrical_key(project_db, mpn_or_key)
-    return mpn_or_key.strip()
+    return resolve_collateral_base_key(
+        mpn_or_key,
+        manufacturer=manufacturer,
+        global_db=global_db,
+        project_db=project_db,
+        require_canonical=require_canonical,
+    )
 
 
 @collateral_app.command("add")
@@ -125,6 +129,14 @@ def collateral_add(
         ),
     ],
     title: Annotated[str, typer.Option("--title", help="Concise collateral title.")],
+    manufacturer: Annotated[
+        str | None,
+        typer.Option(
+            "--manufacturer",
+            "-m",
+            help="Manufacturer name to derive canonical base_electrical_key for unresolved MPNs.",
+        ),
+    ] = None,
     doc_code: Annotated[
         str | None,
         typer.Option("--doc-code", help="Vendor document/errata code (e.g. ES0514)."),
@@ -188,24 +200,38 @@ def collateral_add(
     global_db_ro: Database | None = None
     project_db_ro: Database | None = None
     try:
+        if global_db_path.is_file():
+            global_db_ro = Database(global_db_path, read_only=True)
+        if proj_db_path.is_file():
+            project_db_ro = Database(proj_db_path, read_only=True)
+
+        # Resolve and validate canonical identity before creating/mutating any DB or blob store.
+        base_key = _resolve_target_key(
+            mpn,
+            manufacturer=manufacturer,
+            global_db=global_db_ro,
+            project_db=project_db_ro,
+            require_canonical=True,
+        )
+        record = DesignCollateral(
+            scope=parsed_scope,
+            base_electrical_key=base_key,
+            package_code=package.strip(),
+            collateral_type=parsed_type,
+            doc_code=doc_code,
+            title=title,
+            summary=summary,
+            severity=parsed_sev,
+            affected_pins=list(pins or ()),
+            source_url=source_url,
+        )
+
         if parsed_scope == Scope.GLOBAL:
+            if global_db_ro is not None:
+                global_db_ro.close()
+                global_db_ro = None
             with Database(global_db_path) as target_db:
                 target_db.migrate()
-                if proj_db_path.is_file():
-                    project_db_ro = Database(proj_db_path, read_only=True)
-                base_key = _resolve_target_key(mpn, global_db=target_db, project_db=project_db_ro)
-                record = DesignCollateral(
-                    scope=Scope.GLOBAL,
-                    base_electrical_key=base_key,
-                    package_code=package.strip(),
-                    collateral_type=parsed_type,
-                    doc_code=doc_code,
-                    title=title,
-                    summary=summary,
-                    severity=parsed_sev,
-                    affected_pins=list(pins or ()),
-                    source_url=source_url,
-                )
                 saved = add_collateral(
                     target_db,
                     record,
@@ -216,23 +242,11 @@ def collateral_add(
                     global_blobs=BlobStore(global_blobs_dir) if global_blobs_dir.is_dir() else None,
                 )
         else:
+            if project_db_ro is not None:
+                project_db_ro.close()
+                project_db_ro = None
             with Database(proj_db_path) as target_db:
                 target_db.migrate()
-                if global_db_path.is_file():
-                    global_db_ro = Database(global_db_path, read_only=True)
-                base_key = _resolve_target_key(mpn, global_db=global_db_ro, project_db=target_db)
-                record = DesignCollateral(
-                    scope=Scope.PROJECT,
-                    base_electrical_key=base_key,
-                    package_code=package.strip(),
-                    collateral_type=parsed_type,
-                    doc_code=doc_code,
-                    title=title,
-                    summary=summary,
-                    severity=parsed_sev,
-                    affected_pins=list(pins or ()),
-                    source_url=source_url,
-                )
                 saved = add_collateral(
                     target_db,
                     record,
@@ -281,6 +295,14 @@ def collateral_add(
 @collateral_app.command("list")
 def collateral_list(
     mpn: Annotated[str, typer.Argument(help="MPN or canonical base_electrical_key.")],
+    manufacturer: Annotated[
+        str | None,
+        typer.Option(
+            "--manufacturer",
+            "-m",
+            help="Manufacturer name to disambiguate or derive canonical base_electrical_key.",
+        ),
+    ] = None,
     collateral_type: Annotated[
         str | None,
         typer.Option("--type", help="Filter by collateral type."),
@@ -329,7 +351,13 @@ def collateral_list(
             global_db = Database(global_db_path, read_only=True)
         if parsed_scope != Scope.GLOBAL and proj_db_path.is_file():
             project_db = Database(proj_db_path, read_only=True)
-        base_key = _resolve_target_key(mpn, global_db=global_db, project_db=project_db)
+        base_key = _resolve_target_key(
+            mpn,
+            manufacturer=manufacturer,
+            global_db=global_db,
+            project_db=project_db,
+            require_canonical=False,
+        )
         items = list_collateral(
             global_db,
             base_electrical_key=base_key,
@@ -337,6 +365,14 @@ def collateral_list(
             collateral_type=parsed_type,
             scope=parsed_scope,
             project_db=project_db,
+        )
+    except ValueError as exc:
+        _fail(
+            str(exc),
+            started=started,
+            json_out=json_out,
+            title=cmd_title,
+            exit_code=ExitCode.USAGE_ERROR,
         )
     except sqlite3.DatabaseError as exc:
         _fail(
@@ -491,8 +527,8 @@ def pack_export(
     json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=cmd_title)
 
     try:
-        global_db_path, _ = resolve_global_store_paths()
-        proj_db_path, _ = resolve_project_store_paths(project_root)
+        global_db_path, global_blobs_dir = resolve_global_store_paths()
+        proj_db_path, proj_blobs_dir = resolve_project_store_paths(project_root)
         eff_openness = openness_db if openness_db is not None else resolve_openness_db_path()
     except ConfigError as exc:
         _fail(
@@ -524,6 +560,8 @@ def pack_export(
                 mpn_filters=mpns,
                 openness_db_path=eff_openness if eff_openness.is_file() else None,
                 project_db=project_db_ro,
+                project_blobs=BlobStore(proj_blobs_dir) if proj_blobs_dir.is_dir() else None,
+                global_blobs=BlobStore(global_blobs_dir) if global_blobs_dir.is_dir() else None,
             )
     except (ToSViolationError, NdaPackExportError) as exc:
         _fail(
@@ -627,6 +665,10 @@ def pack_import(
         Path | None,
         typer.Option("--openness-db", help="Optional path to openness/upstream.sqlite."),
     ] = None,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Optional project root to guard against NDA leaks."),
+    ] = None,
     json_flag: Annotated[
         bool,
         typer.Option("--json", help="Emit structured JSON envelope."),
@@ -642,7 +684,8 @@ def pack_import(
     json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=cmd_title)
 
     try:
-        global_db_path, _ = resolve_global_store_paths()
+        global_db_path, global_blobs_dir = resolve_global_store_paths()
+        proj_db_path, proj_blobs_dir = resolve_project_store_paths(project_root)
         eff_openness = openness_db if openness_db is not None else resolve_openness_db_path()
     except ConfigError as exc:
         _fail(
@@ -653,16 +696,47 @@ def pack_import(
             exit_code=ExitCode.CONFIG_ERROR,
         )
 
+    project_db_ro: Database | None = None
     try:
-        with Database(global_db_path) as global_db:
-            if not dry_run:
+        if proj_db_path.is_file():
+            project_db_ro = Database(proj_db_path, read_only=True)
+        proj_blobs = BlobStore(proj_blobs_dir) if proj_blobs_dir.is_dir() else None
+        glob_blobs = BlobStore(global_blobs_dir) if global_blobs_dir.is_dir() else None
+
+        if dry_run and global_db_path.is_file():
+            with Database(global_db_path, read_only=True) as global_db:
+                report = import_spec_pack(
+                    pack_path,
+                    global_db,
+                    openness_db_path=eff_openness,
+                    dry_run=True,
+                    project_db=project_db_ro,
+                    project_blobs=proj_blobs,
+                    global_blobs=glob_blobs,
+                )
+        elif dry_run:
+            with Database(Path(":memory:")) as global_db:
+                report = import_spec_pack(
+                    pack_path,
+                    global_db,
+                    openness_db_path=eff_openness,
+                    dry_run=True,
+                    project_db=project_db_ro,
+                    project_blobs=proj_blobs,
+                    global_blobs=glob_blobs,
+                )
+        else:
+            with Database(global_db_path) as global_db:
                 global_db.migrate()
-            report = import_spec_pack(
-                pack_path,
-                global_db,
-                openness_db_path=eff_openness,
-                dry_run=dry_run,
-            )
+                report = import_spec_pack(
+                    pack_path,
+                    global_db,
+                    openness_db_path=eff_openness,
+                    dry_run=False,
+                    project_db=project_db_ro,
+                    project_blobs=proj_blobs,
+                    global_blobs=glob_blobs,
+                )
     except (ToSViolationError, NdaPackExportError, PackIntegrityError, SpecPackError) as exc:
         _fail(
             str(exc),
@@ -679,6 +753,9 @@ def pack_import(
             title=cmd_title,
             exit_code=ExitCode.CONFIG_ERROR,
         )
+    finally:
+        if project_db_ro is not None:
+            project_db_ro.close()
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     emit_envelope(
