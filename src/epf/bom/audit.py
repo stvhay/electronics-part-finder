@@ -9,6 +9,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from epf.bom._db_helpers import (
+    collect_part_artifacts_readonly,
+    lookup_pinmap_readonly,
+)
 from epf.bom.models import (
     BomAuditReport,
     BomDocument,
@@ -51,10 +55,9 @@ from epf.openness.models import OpennessRiskFlag, get_policy
 from epf.openness.store import OpennessStore
 from epf.silicon_truth.ecad import EcadFindingCode, check_ecad_readiness
 from epf.silicon_truth.pinmap_models import DefectSeverity, PinMap, SymbolDefectCode
-from epf.silicon_truth.pinmap_store import get_pinmap, list_pinmaps
 from epf.silicon_truth.verify_symbol import SymbolLoadError, verify_symbol_file
 from epf.sourcing.jlcpcb import JlcpcbCatalog
-from epf.sourcing.query import _load_active_claims, evaluate_part, parse_constraint
+from epf.sourcing.query import evaluate_part, parse_constraint
 
 # Compact voltage tokens such as 1V8, 3V3, 0V9, 2V85, VDD3V3 (excluding REV1V2).
 _COMPACT_VOLT_RE = re.compile(r"(?<!REV)(?<!rev)(?<![0-9])(\d+)[vV](\d+)(?![0-9A-Za-z])")
@@ -94,68 +97,6 @@ _PROTOCOL_PIN_HINTS: dict[str, tuple[str, ...]] = {
 _IO_DOMAIN_HINTS: tuple[str, ...] = ("VDDIO", "VIO", "IO", "DVDD", "I2C", "SPI", "UART")
 
 
-def _table_exists(db: Database, table_name: str) -> bool:
-    row = db.connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        (table_name,),
-    ).fetchone()
-    return row is not None
-
-
-def _find_part_readonly(
-    db: Database,
-    mpn: str,
-    manufacturer: str | None = None,
-) -> CanonicalPart | None:
-    if not _table_exists(db, "parts"):
-        return None
-    mpn_norm = normalize_mpn(mpn)
-    if not mpn_norm:
-        return None
-    explicit_mfr_norm: str | None = None
-    if manufacturer and manufacturer.strip():
-        mfg_norm = canonicalize_manufacturer(manufacturer)
-        explicit_mfr_norm = mfg_norm if mfg_norm != "unknown" else None
-        exact = db.find_part_by_mpn(mfg_norm, mpn_norm)
-        if exact is not None:
-            return exact
-    if explicit_mfr_norm is not None:
-        # Never silently fall back to a different known manufacturer's claims/offers.
-        row = db.connection.execute(
-            """
-            SELECT * FROM parts
-            WHERE (mpn_norm = ? OR UPPER(mpn_display) = UPPER(?))
-              AND manufacturer_norm = 'unknown'
-            ORDER BY updated_at DESC
-            LIMIT 1
-            """,
-            (mpn_norm, mpn.strip()),
-        ).fetchone()
-    else:
-        row = db.connection.execute(
-            """
-            SELECT * FROM parts
-            WHERE mpn_norm = ? OR UPPER(mpn_display) = UPPER(?)
-            ORDER BY updated_at DESC
-            LIMIT 1
-            """,
-            (mpn_norm, mpn.strip()),
-        ).fetchone()
-    return db._row_to_part(row) if row is not None else None
-
-
-def _load_claims_readonly(db: Database, part: CanonicalPart) -> list[SpecClaim]:
-    if not _table_exists(db, "spec_claims"):
-        return []
-    return _load_active_claims(db, part)
-
-
-def _load_offers_readonly(db: Database, part_id: str) -> list[DistributorOffer]:
-    if not _table_exists(db, "distributor_offers"):
-        return []
-    return db.get_offers_for_part(part_id)
-
-
 def _resolve_line_artifacts(
     line: BomLine,
     *,
@@ -164,102 +105,16 @@ def _resolve_line_artifacts(
     jlcpcb_catalog: JlcpcbCatalog | None = None,
 ) -> tuple[CanonicalPart, list[DistributorOffer], list[SpecClaim], bool]:
     """Resolve part, offers, and active claims strictly isolated by line scope."""
-    explicit_mfr_norm: str | None = None
-    if line.manufacturer and line.manufacturer.strip():
-        cand_mfr = canonicalize_manufacturer(line.manufacturer)
-        explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
-
-    proj_part = (
-        _find_part_readonly(project_db, line.mpn, line.manufacturer)
-        if (project_db is not None and line.scope == Scope.PROJECT)
-        else None
+    is_project = line.scope == Scope.PROJECT
+    primary, offers, claims = collect_part_artifacts_readonly(
+        line.mpn,
+        manufacturer=line.manufacturer,
+        global_db=None if is_project else global_db,
+        project_db=project_db if is_project else None,
+        jlcpcb_catalog=None if is_project else jlcpcb_catalog,
+        preferred_lcsc=line.preferred_skus.get("lcsc") or line.preferred_skus.get("jlcpcb"),
     )
-    glob_part = (
-        _find_part_readonly(global_db, line.mpn, line.manufacturer)
-        if (global_db is not None and line.scope != Scope.PROJECT)
-        else None
-    )
-
-    offers: list[DistributorOffer] = []
-    claims: list[SpecClaim] = []
-    seen_offers: set[tuple[str, str]] = set()
-    seen_claims: set[str] = set()
-
-    if proj_part is not None and project_db is not None and line.scope == Scope.PROJECT:
-        for o in _load_offers_readonly(project_db, proj_part.part_id):
-            key = (o.provider, o.distributor_sku)
-            if key not in seen_offers:
-                seen_offers.add(key)
-                offers.append(o)
-        for c in _load_claims_readonly(project_db, proj_part):
-            if c.claim_id not in seen_claims:
-                seen_claims.add(c.claim_id)
-                claims.append(c)
-
-    if glob_part is not None and global_db is not None and line.scope != Scope.PROJECT:
-        for o in _load_offers_readonly(global_db, glob_part.part_id):
-            key = (o.provider, o.distributor_sku)
-            if key not in seen_offers:
-                seen_offers.add(key)
-                offers.append(o)
-        for c in _load_claims_readonly(global_db, glob_part):
-            if c.claim_id not in seen_claims:
-                seen_claims.add(c.claim_id)
-                claims.append(c)
-
-    primary = proj_part or glob_part
     found_in_store = primary is not None
-
-    # Consult offline JLCPCB catalog read-only for global lines only.
-    if (
-        line.scope != Scope.PROJECT
-        and jlcpcb_catalog is not None
-        and jlcpcb_catalog.status().exists
-    ):
-        jlc_hits = []
-        line_mpn_norm = normalize_mpn(line.mpn)
-        lcsc_pref = line.preferred_skus.get("lcsc") or line.preferred_skus.get("jlcpcb")
-        if lcsc_pref:
-            by_sku = jlcpcb_catalog.get_by_lcsc(lcsc_pref)
-            if (
-                by_sku is not None
-                and (
-                    explicit_mfr_norm is None
-                    or by_sku.part.manufacturer_norm in (explicit_mfr_norm, "unknown")
-                )
-                and (
-                    normalize_mpn(by_sku.part.mpn_norm) == line_mpn_norm
-                    or normalize_mpn(by_sku.part.mpn_display) == line_mpn_norm
-                )
-            ):
-                jlc_hits.append(by_sku)
-        if not jlc_hits:
-            jlc_hits = jlcpcb_catalog.lookup_by_mpn(
-                normalize_mpn(line.mpn),
-                manufacturer_norm=(
-                    canonicalize_manufacturer(line.manufacturer) if line.manufacturer else None
-                ),
-            )
-            if not jlc_hits and line.manufacturer:
-                mpn_only = jlcpcb_catalog.lookup_by_mpn(normalize_mpn(line.mpn))
-                jlc_hits = (
-                    [c for c in mpn_only if c.part.manufacturer_norm == "unknown"]
-                    if explicit_mfr_norm is not None
-                    else mpn_only
-                )
-        for cand in jlc_hits:
-            if primary is None:
-                primary = cand.part
-                found_in_store = True
-            for o in cand.offers:
-                key = (o.provider, o.distributor_sku)
-                if key not in seen_offers:
-                    seen_offers.add(key)
-                    offers.append(o)
-            for c in cand.claims:
-                if c.claim_id not in seen_claims:
-                    seen_claims.add(c.claim_id)
-                    claims.append(c)
 
     if primary is None:
         mfg_disp = (line.manufacturer or "").strip()
@@ -291,34 +146,7 @@ def _resolve_line_artifacts(
     return primary, offers, claims, found_in_store
 
 
-def _lookup_pinmap_readonly(
-    base_electrical_key: str,
-    package_code: str | None,
-    *,
-    global_db: Database | None,
-    project_db: Database | None,
-) -> PinMap | None:
-    valid_global = (
-        global_db if global_db is not None and _table_exists(global_db, "pinmaps") else None
-    )
-    valid_proj = (
-        project_db if project_db is not None and _table_exists(project_db, "pinmaps") else None
-    )
-    primary = valid_global if valid_global is not None else valid_proj
-    if primary is None:
-        return None
-    overlay = valid_proj if valid_global is not None else None
-
-    pkg = (package_code or "").strip()
-    if pkg:
-        found = get_pinmap(primary, base_electrical_key, pkg, project_db=overlay)
-        if found is not None:
-            return found
-
-    all_pms = list_pinmaps(primary, base_electrical_key=base_electrical_key, project_db=overlay)
-    if len(all_pms) == 1:
-        return all_pms[0]
-    return None
+_lookup_pinmap_readonly = lookup_pinmap_readonly
 
 
 def _parse_voltages_from_label(label: str) -> list[float]:

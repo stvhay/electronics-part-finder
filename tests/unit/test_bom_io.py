@@ -1460,3 +1460,24 @@ def test_io_r4_delimited_file_uri_mpn_redacted_everywhere() -> None:
         res = export_bom(bom, fmt, build_qty=1)
         assert "drawing.pdf" not in res.content, fmt.value
         assert all("drawing.pdf" not in w for w in res.warnings), fmt.value
+
+
+def test_io_fu018_legitimate_http_urls_with_commas_and_ipv6_preserved() -> None:
+    url_comma = "https://docs.example.com/spec?ids=1,2&next=/catalog/item"
+    url_ipv6 = "https://[2001:db8::1]/.EPF/BLOBS/item"
+    bom = BomDocument(
+        project_name="fu018-urls",
+        lines=[
+            BomLine(refdes=["U1"], mpn="PUB1", notes=url_comma),
+            BomLine(refdes=["U2"], mpn="PUB2", notes=url_ipv6),
+        ],
+    )
+    json_payload = orjson.loads(export_bom_json(bom, build_qty=1).content)
+    by_id = {entry["line_id"]: entry for entry in json_payload["lines"]}
+    assert by_id["U1"]["notes"] == url_comma
+    assert by_id["U2"]["notes"] == url_ipv6
+
+    dk_rows = _parse_csv(export_bom_digikey_csv(bom, build_qty=1).content)
+    dk_by_ref = {r[4]: r[6] for r in dk_rows[1:]}
+    assert dk_by_ref["U1"] == url_comma
+    assert dk_by_ref["U2"] == url_ipv6

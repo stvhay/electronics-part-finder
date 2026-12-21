@@ -191,9 +191,16 @@ def test_case_insensitive_private_paths_and_intraline_duplicate_refdes() -> None
 
 
 def test_private_path_regex_avoids_https_and_embedded_substring_false_positives() -> None:
-    assert contains_private_path("https://docs.example.com/.EPF/BLOBS/item") is False
-    assert contains_private_path("VENDOR/PROFILE:/ABC") is False
-    assert contains_private_path('=HYPERLINK("http://evil.example","click")') is False
+    for allowed in (
+        "https://docs.example.com/.EPF/BLOBS/item",
+        "https://docs.example.com/spec?ids=1,2&next=/catalog/item",
+        "https://[2001:db8::1]/.EPF/BLOBS/item",
+        "https://[2001:db8::1]:8443/docs?a=1,2#sec",
+        "https://docs.example.com/a,b/c",
+        "VENDOR/PROFILE:/ABC",
+        '=HYPERLINK("http://evil.example","click")',
+    ):
+        assert contains_private_path(allowed) is False, allowed
     assert contains_private_path("see https://example.com and /Users/alice/secret") is True
     for leaked in (
         "<file:///Users/alice/nda/drawing.pdf>",
@@ -201,5 +208,8 @@ def test_private_path_regex_avoids_https_and_embedded_substring_false_positives(
         "[file:///Users/alice/nda/drawing.pdf]",
         "https://docs.example.com,/Users/alice/nda/drawing.pdf",
         "https://docs.example.com|.epf/blobs/private",
+        "https://docs.example.com/page,/Users/alice/nda/drawing.pdf",
+        "https://docs.example.com/spec?a=1,/Users/alice/nda/drawing.pdf",
+        "https://docs.example.com/spec?a=1,file:///Users/alice/x",
     ):
         assert contains_private_path(leaked) is True, leaked
