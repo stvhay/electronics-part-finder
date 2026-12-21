@@ -42,6 +42,9 @@ from epf.core.units import (
     parse_quantity,
     parse_range,
 )
+from epf.core.units import (
+    derive_base_electrical_key as derive_base_electrical_key,
+)
 from epf.sourcing.base import (
     MissingCredentialsError,
     PartCandidate,
@@ -134,18 +137,6 @@ _DUAL_CURRENT_TA_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Conservative manufacturer-specific packaging-only suffix rules (SPEC.md §4.1 & S1 §7 #9).
-# Murata 18-char MLCC MPNs: final single letter [DJKLBE] is tape/reel/bulk packaging only;
-# preceding 3 chars (e.g. E05 vs E15) encode thickness/spec and are ALWAYS preserved!
-_MURATA_MLCC_RE = re.compile(
-    r"^(G[A-Z]{2}\d{3}[A-Z0-9]{2}[A-Z0-9]{2}\d{3}[A-Z][A-Z0-9]{3})([DJKLBE])$"
-)
-# Texas Instruments tape-and-reel packaging suffix R (large reel) vs T (mini-reel) after a
-# 3-letter package code (e.g., TPS62840YBGR / TPS62840YBGT -> TPS62840YBG).
-_TI_REEL_SUFFIX_RE = re.compile(
-    r"^((?:TPS|TLV|LM|LMR|INA|TMP|BQ|SN|ADS|DAC|MSP|CC|LP|UCC|DRV|TCA|TXS|TXB|PCA)[A-Z0-9]{3,10}[A-Z]{3})([RT])$"
-)
-
 
 @dataclass(frozen=True, slots=True)
 class DigiKeyCategoryNode:
@@ -176,32 +167,6 @@ def sanitize_digikey_payload(payload: Any) -> Any:
     if isinstance(payload, list):
         return [sanitize_digikey_payload(item) for item in payload]
     return payload
-
-
-def derive_base_electrical_key(
-    manufacturer_norm: str,
-    mpn_norm: str,
-    category: str | None = None,
-) -> str:
-    """Derive a conservative ``base_electrical_key`` without merging distinct specs/packages.
-
-    Never blindly trusts DigiKey ``BaseProductNumber`` (S1 proved ``GRM155R60J`` merges
-    mechanically distinct ``0.70 mm`` and ``0.65 mm`` MLCCs).
-    """
-    mfr = manufacturer_norm.strip().lower() or "unknown"
-    mpn = normalize_mpn(mpn_norm)
-
-    if mfr == "murata":
-        match = _MURATA_MLCC_RE.match(mpn)
-        if match:
-            return f"{mfr}:{match.group(1)}"
-
-    if mfr == "texas_instruments":
-        match = _TI_REEL_SUFFIX_RE.match(mpn)
-        if match:
-            return f"{mfr}:{match.group(1)}"
-
-    return f"{mfr}:{mpn}"
 
 
 def normalize_packaging_type(package_type: Mapping[str, Any] | None) -> PackagingType:

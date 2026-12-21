@@ -64,6 +64,11 @@ def resolve_global_blobs_dir(environ: Mapping[str, str] | None = None) -> Path:
     return resolve_epf_home(environ) / "blobs"
 
 
+def resolve_catalogs_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """Return path to the global offline distributor catalogs directory."""
+    return resolve_epf_home(environ) / "catalogs"
+
+
 def resolve_project_db_path(project_root: Path | None = None) -> Path:
     """Return path to the project-local NDA overlay SQLite file."""
     base = Path.cwd() if project_root is None else project_root
@@ -393,9 +398,60 @@ CREATE VIEW IF NOT EXISTS extra_specs AS
     SELECT * FROM spec_claims WHERE superseded_by IS NULL;
 """
 
+_MIGRATION_V3_SQL = """
+CREATE TABLE IF NOT EXISTS ecad_refs (
+    ecad_ref_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'project')),
+    base_electrical_key TEXT NOT NULL,
+    package_code TEXT NOT NULL DEFAULT '',
+    kicad_symbol_ref TEXT,
+    kicad_symbol_path TEXT,
+    kicad_footprint_ref TEXT,
+    kicad_footprint_path TEXT,
+    kicad_pad_count INTEGER,
+    kicad_pin_count INTEGER,
+    footprint_mount_type TEXT,
+    footprint_pitch_m REAL,
+    has_exposed_pad INTEGER NOT NULL DEFAULT 0,
+    kicad_3d_model_ref TEXT,
+    step_blob_sha256 TEXT,
+    step_source_url TEXT,
+    easyeda_id TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (scope, base_electrical_key, package_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ecad_refs_key
+    ON ecad_refs(base_electrical_key, package_code);
+CREATE INDEX IF NOT EXISTS idx_ecad_refs_lcsc
+    ON ecad_refs(easyeda_id)
+    WHERE easyeda_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS mpn_aliases (
+    alias_id TEXT PRIMARY KEY,
+    alias_manufacturer_norm TEXT NOT NULL,
+    alias_mpn_norm TEXT NOT NULL,
+    canonical_part_id TEXT REFERENCES parts(part_id) ON DELETE SET NULL,
+    canonical_base_electrical_key TEXT NOT NULL,
+    provider TEXT,
+    reason TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 1.0,
+    created_at TEXT NOT NULL,
+    UNIQUE (alias_manufacturer_norm, alias_mpn_norm, canonical_base_electrical_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mpn_aliases_lookup
+    ON mpn_aliases(alias_manufacturer_norm, alias_mpn_norm);
+CREATE INDEX IF NOT EXISTS idx_mpn_aliases_key
+    ON mpn_aliases(canonical_base_electrical_key);
+"""
+
 MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "initial_core_schema", _MIGRATION_V1_SQL),
     (2, "silicon_truth_datasheet_and_pinmap_tables", _MIGRATION_V2_SQL),
+    (3, "m3_ecad_refs_and_mpn_aliases", _MIGRATION_V3_SQL),
 ]
 
 

@@ -514,7 +514,54 @@ _MANUFACTURER_ALIASES: dict[str, str] = {
     "broadcom": "broadcom",
     "skyworks": "skyworks",
     "qorvo": "qorvo",
+    # M3 JLCPCB/LCSC & Mouser vendor aliases
+    "uni royal uniroyal elec": "uniroyal",
+    "uniroyal": "uniroyal",
+    "uni-royal": "uniroyal",
+    "fh guangdong fenghua advanced tech": "fenghua",
+    "fenghua": "fenghua",
+    "jiangsu changjing electronics technology": "jscj",
+    "jscj": "jscj",
+    "changjiang": "jscj",
+    "taiwan semiconductor": "taiwan_semiconductor",
+    "littelfuse": "littelfuse",
+    "bourns": "bourns",
+    "coilcraft": "coilcraft",
+    "maxim": "maxim",
+    "maxim integrated": "maxim",
+    "linear technology": "linear_technology",
+    "renesas": "renesas",
+    "renesas electronics": "renesas",
+    "silicon labs": "silicon_labs",
+    "silicon laboratories": "silicon_labs",
+    "winbond": "winbond",
+    "winbond electronics": "winbond",
+    "gigadevice": "gigadevice",
+    "micron": "micron",
+    "kioxia": "kioxia",
+    "kyocera": "kyocera",
+    "avx": "kyocera_avx",
+    "kyocera avx": "kyocera_avx",
+    "nichicon": "nichicon",
+    "epson": "epson",
+    "txc": "txc",
+    "abracon": "abracon",
+    "murata electronics": "murata",
+    "murata electronics north america": "murata",
+    "tdk corporation": "tdk",
 }
+
+# Conservative manufacturer-specific packaging-only suffix rules (SPEC.md §4.1 & S1 §7 #9).
+# Murata 18-char MLCC MPNs: final single letter [DJKLBE] is tape/reel/bulk packaging only;
+# preceding 3 chars (e.g. E05 vs E15) encode thickness/spec and are ALWAYS preserved!
+_MURATA_MLCC_RE = re.compile(
+    r"^(G[A-Z]{2}\d{3}[A-Z0-9]{2}[A-Z0-9]{2}\d{3}[A-Z][A-Z0-9]{3})([DJKLBE])$"
+)
+# Texas Instruments tape-and-reel packaging suffix R (large reel) vs T (mini-reel) after a
+# 3-letter package code (e.g., TPS62840YBGR / TPS62840YBGT -> TPS62840YBG).
+_TI_REEL_SUFFIX_RE = re.compile(
+    r"^((?:TPS|TLV|LM|LMR|INA|TMP|BQ|SN|ADS|DAC|MSP|CC|LP|UCC|DRV|TCA|TXS|TXB|PCA)[A-Z0-9]{3,10}[A-Z]{3})([RT])$"
+)
 
 _LEGAL_SUFFIX_RE = re.compile(
     r"\b(?:inc|incorporated|corp|corporation|co|company|ltd|limited|llc|gmbh|ag|sa|nv|plc|"
@@ -554,3 +601,30 @@ def canonicalize_manufacturer(name: str) -> str:
 def normalize_mpn(mpn: str) -> str:
     """Normalize MPN for canonical matching (uppercase, trimmed, collapsed whitespace)."""
     return "".join(mpn.strip().upper().split())
+
+
+def derive_base_electrical_key(
+    manufacturer_norm: str,
+    mpn_norm: str,
+    category: str | None = None,
+) -> str:
+    """Derive a conservative ``base_electrical_key`` without merging distinct specs/packages.
+
+    Never blindly trusts DigiKey ``BaseProductNumber`` (S1 proved ``GRM155R60J`` merges
+    mechanically distinct ``0.70 mm`` and ``0.65 mm`` MLCCs).
+    """
+    _ = category
+    mfr = manufacturer_norm.strip().lower() or "unknown"
+    mpn = normalize_mpn(mpn_norm)
+
+    if mfr == "murata":
+        match = _MURATA_MLCC_RE.match(mpn)
+        if match:
+            return f"{mfr}:{match.group(1)}"
+
+    if mfr == "texas_instruments":
+        match = _TI_REEL_SUFFIX_RE.match(mpn)
+        if match:
+            return f"{mfr}:{match.group(1)}"
+
+    return f"{mfr}:{mpn}"

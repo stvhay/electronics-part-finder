@@ -12,6 +12,7 @@ import pytest
 
 from epf.core.db import (
     Database,
+    resolve_catalogs_dir,
     resolve_epf_home,
     resolve_global_db_path,
     resolve_project_db_path,
@@ -35,6 +36,7 @@ def test_path_resolution_precedence(tmp_path: Path) -> None:
     assert resolve_epf_home({"EPF_HOME": str(tmp_path / "custom")}) == tmp_path / "custom"
     assert resolve_epf_home({"XDG_DATA_HOME": str(tmp_path / "xdg")}) == tmp_path / "xdg" / "epf"
     assert resolve_global_db_path({"EPF_HOME": str(tmp_path)}) == tmp_path / "kb.sqlite"
+    assert resolve_catalogs_dir({"EPF_HOME": str(tmp_path)}) == tmp_path / "catalogs"
     assert resolve_project_db_path(tmp_path) == tmp_path / ".epf" / "local.sqlite"
 
 
@@ -48,9 +50,9 @@ def test_wal_fk_and_idempotent_migrations(tmp_path: Path) -> None:
 
         first = db.migrate()
         second = db.migrate()
-        assert first == [1, 2]
+        assert first == [1, 2, 3]
         assert second == []
-        assert db.schema_version() == 2
+        assert db.schema_version() == 3
 
         tables = {
             row[0]
@@ -77,7 +79,22 @@ def test_wal_fk_and_idempotent_migrations(tmp_path: Path) -> None:
             "pin_records",
             "power_sequencing",
             "extra_specs",
+            "ecad_refs",
+            "mpn_aliases",
         }.issubset(tables)
+
+        indexes = {
+            row[0]
+            for row in db.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+        assert {
+            "idx_ecad_refs_key",
+            "idx_ecad_refs_lcsc",
+            "idx_mpn_aliases_lookup",
+            "idx_mpn_aliases_key",
+        }.issubset(indexes)
 
 
 def test_foreign_key_enforced_on_offers(tmp_db: Database) -> None:
