@@ -3,6 +3,32 @@ name = "electronics-part-finder"
 version = "0.1.0"
 description = "Local-first, agent-first Silicon Truth, Component Intelligence, Openness & BOM Engine"
 readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Steve Hay" }]
+keywords = [
+    "electronics",
+    "pcb",
+    "bom",
+    "eda",
+    "kicad",
+    "digikey",
+    "mouser",
+    "jlcpcb",
+    "datasheet",
+    "mcp",
+    "open-hardware",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Manufacturing",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
 requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2.10",
@@ -16,6 +42,13 @@ dependencies = [
     "pyyaml>=6.0",
     "mcp>=2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/stvhay/electronics-part-finder"
+Repository = "https://github.com/stvhay/electronics-part-finder"
+Documentation = "https://github.com/stvhay/electronics-part-finder/tree/main/docs"
+Issues = "https://github.com/stvhay/electronics-part-finder/issues"
+Changelog = "https://github.com/stvhay/electronics-part-finder/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Lint, Typecheck, Test, Leak Scan & Wheel Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Sync locked dependencies
+        run: uv sync --locked --dev
+
+      - name: Ruff lint
+        run: uv run ruff check src tests spikes/s1_digikey/leak_scan.py
+
+      - name: Ruff format check
+        run: uv run ruff format --check src tests spikes/s1_digikey/leak_scan.py
+
+      - name: Mypy strict typecheck
+        run: uv run mypy src tests
+
+      - name: Pytest offline suite
+        run: uv run pytest -o addopts=""
+
+      - name: Secret & PII pattern scan
+        run: uv run python spikes/s1_digikey/leak_scan.py --ci
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Smoke-test built wheel in isolated environment
+        run: |
+          uv run --isolated --no-project --with dist/*.whl epf --version
+          uv run --isolated --no-project --with dist/*.whl epf --help
+          uv run --isolated --no-project --with dist/*.whl epf-mcp --version
+          uv run --isolated --no-project --with dist/*.whl epf-mcp --help

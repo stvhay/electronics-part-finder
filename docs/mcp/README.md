@@ -22,9 +22,11 @@ Select the smallest profile your agent needs to minimize tool-schema context:
 - **Claude Desktop:** [claude-desktop.json](claude-desktop.json)
 - **Codex CLI:** [codex.toml](codex.toml)
 
-If `epf-mcp` is not on your `PATH`, replace `"command": "epf-mcp"` with
-`uvx` and prepend `"--from", "electronics-part-finder", "epf-mcp"` to `args`
-(or `"uv", "run", "--python", "3.12", "epf-mcp"` for a local checkout).
+If `epf-mcp` is not on your `PATH`, replace `"command": "epf-mcp"` with `uvx` and
+prepend `"--from", "git+https://github.com/stvhay/electronics-part-finder.git@v0.1.0", "epf-mcp"`
+to `args` (bare `"electronics-part-finder"` applies once published to PyPI), or
+use `"uv"` with `"--directory", "/path/to/electronics-part-finder", "run", "--python", "3.12", "epf-mcp"`
+for a local checkout so it launches reliably from any client working directory.
 
 ## Transports
 
@@ -41,6 +43,10 @@ If `epf-mcp` is not on your `PATH`, replace `"command": "epf-mcp"` with
   command hooks in `~/.config/epf/config.toml` — never place literal secrets in
   MCP client configs.
 - `system_status` never invokes secret command hooks or emits secret values.
-- Pass `--project-root <dir>` (or per-call `project_root`) to enable
-  the project-local `.epf/` NDA overlay; project records are never written into
-  `~/.local/share/epf/kb.sqlite`.
+- Pass `--project-root <dir>` (or per-call `project_root`) to mount the
+  project-local `.epf/` NDA overlay. For **new or unrecognized** confidential
+  targets, also pass explicit `scope="project"` (or register the part first via
+  `epf part add-custom --scope project`) because unrecognized write targets
+  default to global scope. For strictly offline confidential discovery, pass
+  `source="local"` (default `source="auto"` may contact configured distributors
+  on cache misses).
