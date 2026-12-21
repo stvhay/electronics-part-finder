@@ -6,6 +6,7 @@ from epf.core.categories import (
     CATEGORY_PROFILES,
     build_extra_spec_claim,
     check_physics_invariants,
+    get_attr_tolerances,
     get_category_profile,
     is_known_attr,
 )
@@ -105,3 +106,10 @@ def test_physics_invariants_allow_zero_ohm_jumper_only() -> None:
     assert {v.rule for v in neg_r} == {"resistance_ohm_non_negative"}
     zero_c_l = check_physics_invariants({"capacitance_f": 0.0, "inductance_h": 0.0})
     assert {v.rule for v in zero_c_l} == {"capacitance_f_positive", "inductance_h_positive"}
+
+
+def test_get_attr_tolerances_uses_category_profiles_and_defaults() -> None:
+    rel, abs_ = get_attr_tolerances("resistance_ohm", "resistors")
+    assert rel == CATEGORY_PROFILES["resistors"].attributes["resistance_ohm"].rel_tol
+    assert abs_ == CATEGORY_PROFILES["resistors"].attributes["resistance_ohm"].abs_tol
+    assert get_attr_tolerances("custom_unknown_attr") == (0.01, 1e-18)

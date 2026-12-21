@@ -10,6 +10,10 @@ dependencies = [
     "orjson>=3.10",
     "httpx>=0.28",
     "rich>=13.9",
+    "pymupdf>=1.25",
+    "pdfplumber>=0.11",
+    "ecdtools>=0.7.0",
+    "pyyaml>=6.0",
 ]
 
 [dependency-groups]
@@ -17,6 +21,7 @@ dev = [
     "pytest>=8.3",
     "ruff>=0.9",
     "mypy>=1.14",
+    "types-PyYAML>=6.0",
 ]
 
 [project.scripts]
@@ -57,3 +62,16 @@ warn_unused_configs = true
 init_forbid_extra = true
 init_typed = true
 warn_required_dynamic_aliases = true
+
+[[tool.mypy.overrides]]
+module = [
+    "fitz",
+    "fitz.*",
+    "pymupdf",
+    "pymupdf.*",
+    "pdfplumber",
+    "pdfplumber.*",
+    "ecdtools",
+    "ecdtools.*",
+]
+ignore_missing_imports = true

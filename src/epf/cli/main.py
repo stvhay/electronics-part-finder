@@ -137,7 +137,25 @@ def config_init(
             return
         written_path = cfg_path
     else:
-        written_path = write_default_config(cfg_path, force=force)
+        try:
+            written_path = write_default_config(cfg_path, force=force)
+        except OSError as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            msg = f"Failed to write configuration file {cfg_path}: {exc.strerror or exc}"
+            emit_envelope(
+                {
+                    "config_path": str(cfg_path),
+                    "config_valid": False,
+                    "error": msg,
+                },
+                ok=False,
+                warnings=[msg],
+                meta=EnvelopeMeta(timing_ms=elapsed_ms),
+                json_output=json_out,
+                title="epf config init",
+                exit_code=ExitCode.CONFIG_ERROR,
+            )
+            return
         try:
             cfg = load_config(written_path)
         except ConfigError as exc:

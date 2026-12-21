@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 import orjson
 
+from epf.core.categories import get_attr_tolerances
 from epf.core.models import (
     CanonicalPart,
     ClaimGroup,
@@ -256,8 +257,145 @@ CREATE TABLE IF NOT EXISTS taxonomy_cache (
 );
 """
 
+_MIGRATION_V2_SQL = """
+CREATE TABLE IF NOT EXISTS datasheet_documents (
+    sha256 TEXT PRIMARY KEY,
+    part_id TEXT REFERENCES parts(part_id) ON DELETE SET NULL,
+    subject_key TEXT,
+    scope TEXT NOT NULL DEFAULT 'global',
+    source_url TEXT,
+    page_count INTEGER NOT NULL,
+    has_corrupted_cmap INTEGER NOT NULL DEFAULT 0,
+    corrupted_pages_json TEXT NOT NULL DEFAULT '[]',
+    toc_json TEXT NOT NULL DEFAULT '[]',
+    indexed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_datasheet_docs_subject ON datasheet_documents(subject_key);
+CREATE INDEX IF NOT EXISTS idx_datasheet_docs_part_id ON datasheet_documents(part_id);
+
+CREATE TABLE IF NOT EXISTS datasheet_pages (
+    doc_sha256 TEXT NOT NULL REFERENCES datasheet_documents(sha256) ON DELETE CASCADE,
+    page_num INTEGER NOT NULL,
+    raw_text TEXT NOT NULL,
+    norm_text TEXT NOT NULL,
+    has_corrupted_cmap INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (doc_sha256, page_num)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS datasheet_pages_fts USING fts5(
+    doc_sha256 UNINDEXED,
+    page_num UNINDEXED,
+    raw_text,
+    norm_text,
+    content='datasheet_pages',
+    content_rowid='rowid'
+);
+
+CREATE TRIGGER IF NOT EXISTS datasheet_pages_ai AFTER INSERT ON datasheet_pages BEGIN
+    INSERT INTO datasheet_pages_fts(rowid, doc_sha256, page_num, raw_text, norm_text)
+    VALUES (new.rowid, new.doc_sha256, new.page_num, new.raw_text, new.norm_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS datasheet_pages_ad AFTER DELETE ON datasheet_pages BEGIN
+    INSERT INTO datasheet_pages_fts(
+        datasheet_pages_fts, rowid, doc_sha256, page_num, raw_text, norm_text
+    ) VALUES ('delete', old.rowid, old.doc_sha256, old.page_num, old.raw_text, old.norm_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS datasheet_pages_au AFTER UPDATE ON datasheet_pages BEGIN
+    INSERT INTO datasheet_pages_fts(
+        datasheet_pages_fts, rowid, doc_sha256, page_num, raw_text, norm_text
+    ) VALUES ('delete', old.rowid, old.doc_sha256, old.page_num, old.raw_text, old.norm_text);
+    INSERT INTO datasheet_pages_fts(rowid, doc_sha256, page_num, raw_text, norm_text)
+    VALUES (new.rowid, new.doc_sha256, new.page_num, new.raw_text, new.norm_text);
+END;
+
+CREATE TABLE IF NOT EXISTS datasheet_tables (
+    table_id TEXT PRIMARY KEY,
+    doc_sha256 TEXT NOT NULL REFERENCES datasheet_documents(sha256) ON DELETE CASCADE,
+    page_num INTEGER NOT NULL,
+    table_index INTEGER NOT NULL,
+    extractor TEXT NOT NULL,
+    headers_json TEXT NOT NULL DEFAULT '[]',
+    rows_json TEXT NOT NULL DEFAULT '[]',
+    bbox_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_datasheet_tables_doc_page
+    ON datasheet_tables(doc_sha256, page_num);
+
+CREATE TABLE IF NOT EXISTS pinmaps (
+    pinmap_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'global',
+    base_electrical_key TEXT NOT NULL,
+    package_code TEXT NOT NULL,
+    pin_count INTEGER NOT NULL,
+    primary_source_tier TEXT NOT NULL,
+    source_doc_sha256 TEXT,
+    verification_status TEXT NOT NULL DEFAULT 'unverified',
+    content_hash TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (scope, base_electrical_key, package_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pinmaps_key ON pinmaps(base_electrical_key, package_code);
+
+CREATE TABLE IF NOT EXISTS pin_records (
+    pinmap_id TEXT NOT NULL REFERENCES pinmaps(pinmap_id) ON DELETE CASCADE,
+    pin_number TEXT NOT NULL,
+    ball_coord TEXT,
+    pin_name TEXT NOT NULL,
+    alt_functions_json TEXT NOT NULL DEFAULT '[]',
+    power_domain TEXT,
+    abs_max_min_v REAL,
+    abs_max_max_v REAL,
+    direction TEXT NOT NULL,
+    active_polarity TEXT NOT NULL DEFAULT 'na',
+    diff_pair_group TEXT,
+    diff_polarity TEXT NOT NULL DEFAULT 'na',
+    strapping_role TEXT,
+    power_sequence_group TEXT,
+    errata_notes_json TEXT NOT NULL DEFAULT '[]',
+    source_tier TEXT NOT NULL,
+    source_doc_sha256 TEXT,
+    pdf_page INTEGER,
+    verbatim_quote TEXT,
+    PRIMARY KEY (pinmap_id, pin_number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pin_records_ball ON pin_records(pinmap_id, ball_coord);
+CREATE INDEX IF NOT EXISTS idx_pin_records_diff ON pin_records(pinmap_id, diff_pair_group);
+
+CREATE TABLE IF NOT EXISTS power_sequencing (
+    seq_id TEXT PRIMARY KEY,
+    pinmap_id TEXT NOT NULL REFERENCES pinmaps(pinmap_id) ON DELETE CASCADE,
+    rail_name TEXT NOT NULL,
+    nominal_v REAL,
+    min_v REAL,
+    max_v REAL,
+    direction_phase TEXT NOT NULL,
+    order_index INTEGER NOT NULL,
+    dependency_rule TEXT,
+    min_delay_s REAL,
+    max_delay_s REAL,
+    monotonic_required INTEGER NOT NULL DEFAULT 0,
+    source_doc_sha256 TEXT,
+    pdf_page INTEGER,
+    verbatim_quote TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_power_seq_pinmap ON power_sequencing(pinmap_id, order_index);
+
+CREATE VIEW IF NOT EXISTS extra_specs AS
+    SELECT * FROM spec_claims WHERE superseded_by IS NULL;
+"""
+
 MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "initial_core_schema", _MIGRATION_V1_SQL),
+    (2, "silicon_truth_datasheet_and_pinmap_tables", _MIGRATION_V2_SQL),
 ]
 
 
@@ -655,11 +793,14 @@ class Database:
         self,
         claim: SpecClaim,
         *,
-        rel_tol: float = 0.01,
-        abs_tol: float = 1e-18,
+        rel_tol: float | None = None,
+        abs_tol: float | None = None,
     ) -> SpecClaim:
         """Insert a SpecClaim, retaining disagreements and flagging ``has_conflict``."""
-        _validate_tolerances(rel_tol, abs_tol)
+        default_rel, default_abs = get_attr_tolerances(claim.attr_key)
+        eff_rel = default_rel if rel_tol is None else rel_tol
+        eff_abs = default_abs if abs_tol is None else abs_tol
+        _validate_tolerances(eff_rel, eff_abs)
         validate_spec_claim_payload(claim.value_type, claim.value_json, claim.conditions_json)
         cond_str = canonical_conditions_json(claim.conditions_json)
         norm_cond = orjson.loads(cond_str)
@@ -682,7 +823,7 @@ class Database:
 
             candidate = claim.model_copy(update={"conditions_json": norm_cond})
             active_claims = [*existing, candidate] if candidate.is_active else list(existing)
-            group_has_conflict = any_pair_disagrees(active_claims, rel_tol, abs_tol) or any(
+            group_has_conflict = any_pair_disagrees(active_claims, eff_rel, eff_abs) or any(
                 c.has_conflict for c in active_claims
             )
             stored_conflict = group_has_conflict if candidate.is_active else candidate.has_conflict
@@ -744,10 +885,13 @@ class Database:
         scope: Scope = Scope.GLOBAL,
         conditions_json: dict[str, Any] | None = None,
         package_code: str | None = None,
-        rel_tol: float = 0.01,
-        abs_tol: float = 1e-18,
+        rel_tol: float | None = None,
+        abs_tol: float | None = None,
     ) -> ClaimGroup:
-        _validate_tolerances(rel_tol, abs_tol)
+        default_rel, default_abs = get_attr_tolerances(attr_key)
+        eff_rel = default_rel if rel_tol is None else rel_tol
+        eff_abs = default_abs if abs_tol is None else abs_tol
+        _validate_tolerances(eff_rel, eff_abs)
         cond_str = canonical_conditions_json(conditions_json)
         norm_cond = orjson.loads(cond_str)
         pkg_key = package_code or ""
@@ -771,8 +915,8 @@ class Database:
             attr_key=attr_key,
             conditions_json=norm_cond,
             claims=claims,
-            rel_tol=rel_tol,
-            abs_tol=abs_tol,
+            rel_tol=eff_rel,
+            abs_tol=eff_abs,
         )
 
     def resolve_claim(
@@ -781,11 +925,14 @@ class Database:
         *,
         note: str | None = None,
         reject_ids: list[str] | None = None,
-        rel_tol: float = 0.01,
-        abs_tol: float = 1e-18,
+        rel_tol: float | None = None,
+        abs_tol: float | None = None,
     ) -> ClaimGroup:
         """Accept one claim and supersede conflicting siblings while retaining full history."""
-        _validate_tolerances(rel_tol, abs_tol)
+        if rel_tol is not None:
+            _validate_tolerances(rel_tol, 0.0)
+        if abs_tol is not None:
+            _validate_tolerances(0.0, abs_tol)
         with self._write_tx():
             accepted_row = self._conn.execute(
                 "SELECT * FROM spec_claims WHERE claim_id = ?",
@@ -797,6 +944,10 @@ class Database:
                 raise ValueError(f"Cannot accept already superseded claim: {accepted_claim_id!r}")
 
             accepted = self._row_to_claim(accepted_row)
+            default_rel, default_abs = get_attr_tolerances(accepted.attr_key)
+            eff_rel = default_rel if rel_tol is None else rel_tol
+            eff_abs = default_abs if abs_tol is None else abs_tol
+            _validate_tolerances(eff_rel, eff_abs)
             cond_str = str(accepted_row["conditions_json"])
             pkg_key = accepted.package_code or ""
             group_key = (
@@ -886,7 +1037,7 @@ class Database:
                 group_key,
             ).fetchall()
             active_claims = [self._row_to_claim(r) for r in active_rows]
-            group_has_conflict = any_pair_disagrees(active_claims, rel_tol, abs_tol)
+            group_has_conflict = any_pair_disagrees(active_claims, eff_rel, eff_abs)
 
             if active_claims:
                 active_ids = [c.claim_id for c in active_claims]
@@ -902,8 +1053,8 @@ class Database:
             scope=accepted.scope,
             conditions_json=accepted.conditions_json,
             package_code=accepted.package_code,
-            rel_tol=rel_tol,
-            abs_tol=abs_tol,
+            rel_tol=eff_rel,
+            abs_tol=eff_abs,
         )
 
     def register_blob(

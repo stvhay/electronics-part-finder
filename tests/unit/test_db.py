@@ -48,14 +48,14 @@ def test_wal_fk_and_idempotent_migrations(tmp_path: Path) -> None:
 
         first = db.migrate()
         second = db.migrate()
-        assert first == [1]
+        assert first == [1, 2]
         assert second == []
-        assert db.schema_version() == 1
+        assert db.schema_version() == 2
 
         tables = {
             row[0]
             for row in db.connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
             ).fetchall()
         }
         assert {
@@ -69,6 +69,14 @@ def test_wal_fk_and_idempotent_migrations(tmp_path: Path) -> None:
             "rate_limits",
             "negative_cache",
             "taxonomy_cache",
+            "datasheet_documents",
+            "datasheet_pages",
+            "datasheet_pages_fts",
+            "datasheet_tables",
+            "pinmaps",
+            "pin_records",
+            "power_sequencing",
+            "extra_specs",
         }.issubset(tables)
 
 

@@ -275,6 +275,24 @@ def is_known_attr(category_id: str | None, attr_key: str) -> bool:
     return attr_key in profile.attributes
 
 
+def get_attr_tolerances(
+    attr_key: str,
+    category_id: str | None = None,
+) -> tuple[float, float]:
+    """Return ``(rel_tol, abs_tol)`` for ``attr_key`` from CATEGORY_PROFILES, or defaults."""
+    key = attr_key.strip().lower()
+    if category_id:
+        profile = CATEGORY_PROFILES.get(category_id.strip().lower())
+        if profile is not None and key in profile.attributes:
+            spec = profile.attributes[key]
+            return (spec.rel_tol, spec.abs_tol)
+    for profile in CATEGORY_PROFILES.values():
+        if key in profile.attributes:
+            spec = profile.attributes[key]
+            return (spec.rel_tol, spec.abs_tol)
+    return (0.01, 1e-18)
+
+
 def build_extra_spec_claim(
     *,
     subject_key: str,

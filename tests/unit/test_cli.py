@@ -37,8 +37,8 @@ def test_config_init_and_doctor_json_envelope(
     init_payload = orjson.loads(init_res.output)
     assert init_payload["ok"] is True
     assert init_payload["meta"]["schema_version"] == "1"
-    assert init_payload["data"]["schema_version"] == 1
-    assert init_payload["data"]["migrations_applied"] == [1]
+    assert init_payload["data"]["schema_version"] == 2
+    assert init_payload["data"]["migrations_applied"] == [1, 2]
     assert cfg_path.is_file()
     assert (home_path / "kb.sqlite").is_file()
 
@@ -49,7 +49,7 @@ def test_config_init_and_doctor_json_envelope(
     assert doc_payload["ok"] is True
     assert doc_payload["data"]["config_valid"] is True
     assert doc_payload["data"]["global_db_exists"] is True
-    assert doc_payload["data"]["global_schema_version"] == 1
+    assert doc_payload["data"]["global_schema_version"] == 2
     assert doc_payload["data"]["project_db_exists"] is False
 
 
@@ -319,3 +319,21 @@ def test_config_init_and_doctor_reject_unknown_home_username(
         assert payload["ok"] is False
         assert payload["data"]["config_valid"] is False
         assert "home directory" in payload["data"]["error"].lower()
+
+
+def test_config_init_wraps_write_oserror_in_json_envelope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Point EPF_CONFIG inside a regular file so parent mkdir/write raises OSError.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a dir", encoding="utf-8")
+    cfg_path = blocker / "config.toml"
+    monkeypatch.setenv("EPF_CONFIG", str(cfg_path))
+    monkeypatch.setenv("EPF_HOME", str(tmp_path / "home"))
+
+    res = runner.invoke(app, ["config", "init", "--json"])
+    assert res.exit_code == int(ExitCode.CONFIG_ERROR)
+    payload = orjson.loads(res.output)
+    assert payload["ok"] is False
+    assert payload["data"]["config_valid"] is False
+    assert "failed to write configuration file" in payload["data"]["error"].lower()
