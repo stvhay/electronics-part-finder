@@ -1,6 +1,6 @@
 # Implementation Roadmap — `electronics-part-finder` (`epf` / `epf-mcp`)
 
-> **Status:** Canonical v1.0 planning roadmap (stop gate for user review before implementation).  
+> **Status:** Canonical v1.1 planning roadmap (adds M6b Public Release & AGPL-3.0-or-later licensing).  
 > **Companion specification:** [SPEC.md](SPEC.md)  
 > **Naming:** Repository/package `electronics-part-finder`, CLI `epf`, MCP server `epf-mcp` (see [SPEC.md Appendix A](SPEC.md#appendix-a--naming--path-conventions)).
 
@@ -44,6 +44,7 @@ flowchart LR
     M3 --> M5
     M4 --> M5
     M5 --> M6["M6: MCP Parity & Profiles"]
+    M6 --> M6b["M6b: Docs, CI & Public Release (AGPL-3.0)"]
     M6 --> M7a["M7a: Behavioral Curves (Layer C)"]
     M6 --> M7b["M7b: Tier-3 LLM/VLM & Docling"]
     M6 --> M7c["M7c: Collateral (Layer D) & Extended Providers"]
@@ -53,6 +54,7 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 - **Spikes S1–S4** can all run concurrently before **M1–M4**.
 - **M2a (`silicon_truth` PDFs)** and **M4 (`openness`)** are completely independent of **M1/M3 (`sourcing`)** once **M0** domain models land.
 - **M7a**, **M7b**, and **M7c** are three independent post-MCP slices.
+- **M6b (Public Release)** gates the public v0.1.0 GitHub launch after **M6** and can run ahead of or alongside **M7a–M7c**.
 
 ---
 
@@ -213,6 +215,21 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
   3. **Turn & Context Budget:** `40–59` LLM calls, `70–120` tool calls, `~216k` peak ctx.
   4. **Token Range & Variance Drivers:** Output+think `47.9k–90.2k`; fresh input `344.3k–655.6k`; cache reads `5.78M–11.91M`. *Drivers:* MCP client schema-ergonomics quirks and keeping tool descriptions tight for context efficiency.
 
+### M6b — Documentation, CI, Audit & Public GitHub Release (v0.1.0, AGPL-3.0)
+- **License:** `AGPL-3.0-or-later` (aligns with `pymupdf`'s AGPL-3.0 open-source license and all MIT/BSD-3-Clause/Apache-2.0/MPL-2.0 dependencies; user-generated BOMs, lockfiles, and `epf.symbol.v1` JSON files remain user data).
+- **Deliverables:**
+  - `LICENSE` (GNU AGPL v3.0) + `pyproject.toml` metadata (`license = "AGPL-3.0-or-later"`, `urls`, `classifiers`, `keywords`).
+  - Rewritten user-facing `README.md` (problem statement, 60-second quickstart, verified CLI workflow examples, architecture diagram, MCP client setup snippets, status/roadmap).
+  - Focused user docs complementing `docs/SPEC.md` and `docs/ROADMAP.md`: `docs/QUICKSTART.md` (install + BYO DigiKey/Mouser key hooks), `docs/CLI_REFERENCE.md` (command tree, JSON envelope, exit codes `0, 2, 3, 4, 5`), `docs/MCP_SETUP.md` (`full`/`sourcing`/`silicon` profiles, `stdio`/`http`, T3 Code/Claude Desktop/Codex configs), `docs/SYMBOL_CONTRACT.md` (standalone `epf.symbol.v1` JSON & KiCad `.kicad_sym` `verify-symbol` contract), and `docs/PRIVACY_AND_NDA.md` (`.epf/` vs `~/.local/share/epf/` zero-leakage guarantees, zero-plaintext-secret policy, distributor ToS boundaries).
+  - Public repo hygiene & automation: `.github/workflows/ci.yml` (`pytest`, `ruff check`, `mypy`, `leak_scan.py`, wheel build check), `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`.
+  - Pre-public full-history secret/PII audit (`gitleaks` / `leak_scan.py` over all commits and fixtures) and public GitHub repo launch (`github.com/stvhay/electronics-part-finder`, description, topics, social preview from `assets/icon.svg`, `v0.1.0` tag). *(An optional private repo may be created earlier for backup/CI and flipped to `PUBLIC` here.)*
+- **Verification / Exit Gate:** Clean-venv quickstart walk-through passes all documented CLI & MCP commands; GitHub Actions CI passes green on `main`; full git-history secret/PII scan reports `0` findings; `LICENSE` & `pyproject.toml` SPDX metadata validate cleanly; `v0.1.0` published publicly.
+- **Calibrated Effort:**
+  1. **Tier & Parallelism:** `M` (1 worker + non-author doc/secret-audit pass; runs after `M6` and can overlap with `M7a–M7c`).
+  2. **Active Time vs. Waits:** `11.8–18.9m` active (`P50–P85`) + human waits: final README/docs review and GitHub repo creation / visibility flip.
+  3. **Turn & Context Budget:** `40–59` LLM calls, `70–120` tool calls, `~216k` peak ctx.
+  4. **Token Range & Variance Drivers:** Output+think `47.9k–90.2k`; fresh input `344.3k–655.6k`; cache reads `5.78M–11.91M`. *Drivers:* Capturing real verified CLI/MCP examples across all modules and auditing full git history/fixtures for stray PII or absolute paths.
+
 ### M7 — Deep Engineering Intelligence (3 Independent Slices)
 
 #### M7a — Behavioral & Derating Curves (Layer C)
@@ -250,8 +267,9 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | **Spikes** | `S1`–`S4` | 17.4–35.7m | 79–123 | 112–272 | 74.5k–198.4k | 0.50M–1.39M | 6.22M–17.02M | DigiKey key setup, PDF/mirror/git downloads |
 | **Core Engine** | `M0`–`M6` | 209.4–364.6m | 645–923 | 978–1,554 | 613.1k–1.16M | 4.92M–9.12M | 117.47M–223.71M | Mouser key setup, human milestone reviews |
+| **Public Release** | `M6b` | 11.8–18.9m | 40–59 | 70–120 | 47.9k–90.2k | 0.34M–0.66M | 5.78M–11.91M | Final README review, GitHub repo publish |
 | **Extended Slices** | `M7a`–`M7c` | 45.9–76.1m | 150–218 | 248–414 | 164.6k–310.1k | 1.23M–2.32M | 23.82M–47.41M | Optional LLM/VLM/Arrow/Nexar/Farnell keys |
-| **Grand Total** | **`S1`–`M7c`** | **272.7–476.4m** | **874–1,264** | **1,338–2,240** | **852.2k–1.66M** | **6.65M–12.83M** | **147.51M–288.14M** | *Tracked separately above* |
+| **Grand Total** | **`S1`–`M7c`** | **284.5–495.3m** | **914–1,323** | **1,408–2,360** | **900.1k–1.75M** | **6.99M–13.49M** | **153.29M–300.05M** | *Tracked separately above* |
 
 - **Parallel wall-time compression:** Running independent slices concurrently (`S1`–`S4`; `M2a`/`M2b`/`M4` alongside `M1`/`M3`; `M7a`/`M7b`/`M7c`) reduces active wall time substantially, while adding **`+15–25%`** total tokens for independent non-author Critic/Verifier passes after each `L`-tier milestone.
 - **Scenario 1 sequencing:** `M0`–`M6` delivers Scenarios 2–8 end-to-end; **Scenario 1** (MLCC DC-bias curve verification) closes in `M7a`.
@@ -265,6 +283,7 @@ Independent lanes that can run in parallel after **M0** (with disjoint module ow
 - Local workstation has Python 3.12+, `uv`, and sufficient disk for optional offline JLCPCB SQLite (`~265 MB` lean SI-indexed; `~515 MB` raw CDFER download uncompressed), compact upstream openness metadata (`< 50 MB` after indexing), and cached datasheets.
 - Most modern silicon datasheets are digital-native PDFs with selectable text; vendor BSDL/IBIS/pinmux exports are used whenever publicly available.
 - Canonical naming and filesystem paths follow [SPEC.md Appendix A](SPEC.md#appendix-a--naming--path-conventions) (`electronics-part-finder`, `epf`, `epf-mcp`, `src/epf/`, `EPF_*`, `~/.local/share/epf/`, `.epf/`).
+- Repository license is `AGPL-3.0-or-later` (compatible with `pymupdf`'s AGPL-3.0 tier and all MIT/BSD-3-Clause/Apache-2.0/MPL-2.0 dependencies); user project BOMs, lockfiles, and `epf.symbol.v1` JSON outputs remain user data.
 
 ### 6.2 Residual Risks
 | Risk | Mitigation Built Into Design |
