@@ -1,0 +1,512 @@
+{
+  "spike": "S2",
+  "description": "Real public vendor PDFs and machine-readable silicon files benchmarked in Spike S2 (raw large files kept outside git in /tmp/epf-spike-s2/).",
+  "sources": [
+    {
+      "filename": "tps62840.pdf",
+      "type": "pdf",
+      "category": "buck_pmic",
+      "manufacturer": "Texas Instruments",
+      "part": "TPS62840",
+      "url": "https://www.ti.com/lit/ds/symlink/tps62840.pdf",
+      "bytes": 3178504,
+      "sha256": "b715ae80beb8f08b5c4a417537c5f52e01ad0a52f3791c240146b72fec5f3214",
+      "pages": 45,
+      "pdf_producer": "iText 2.1.7 by 1T3XT"
+    },
+    {
+      "filename": "tpd4e05u06.pdf",
+      "type": "pdf",
+      "category": "usb_c_esd",
+      "manufacturer": "Texas Instruments",
+      "part": "TPD4E05U06",
+      "url": "https://www.ti.com/lit/ds/symlink/tpd4e05u06.pdf",
+      "bytes": 2800803,
+      "sha256": "798ab5d3cf58d18abb1de446de304b402e794f10dbdba0d04bc40ea256002df8",
+      "pages": 39,
+      "pdf_producer": "iText 2.1.7 by 1T3XT"
+    },
+    {
+      "filename": "tmp102.pdf",
+      "type": "pdf",
+      "category": "i2c_sensor",
+      "manufacturer": "Texas Instruments",
+      "part": "TMP102",
+      "url": "https://www.ti.com/lit/ds/symlink/tmp102.pdf",
+      "bytes": 1151760,
+      "sha256": "c9da6620ef95f75ce94372f670a84d168e05922dd32cebfaa6517083f15ebfaf",
+      "pages": 33,
+      "pdf_producer": "iText 2.1.7 by 1T3XT"
+    },
+    {
+      "filename": "tlv320aic3104.pdf",
+      "type": "pdf",
+      "category": "audio_codec",
+      "manufacturer": "Texas Instruments",
+      "part": "TLV320AIC3104",
+      "url": "https://www.ti.com/lit/ds/symlink/tlv320aic3104.pdf",
+      "bytes": 3189462,
+      "sha256": "17ce38b2b2b35e44fedaad6c44fcb9c2133722dccfd5ef80e9ec2e3b8f281e9a",
+      "pages": 103,
+      "pdf_producer": "iText 2.1.7 by 1T3XT"
+    },
+    {
+      "filename": "lis2dw12.pdf",
+      "type": "pdf",
+      "category": "mems_sensor",
+      "manufacturer": "STMicroelectronics",
+      "part": "LIS2DW12",
+      "url": "https://www.st.com/resource/en/datasheet/lis2dw12.pdf",
+      "bytes": 3215600,
+      "sha256": "5208623aa91c63a33be0e930518c20f5210c4eb76932350f35369687ae1d0dd5",
+      "pages": 65,
+      "pdf_producer": "Antenna House PDF Output Library 7.2.1732; modified using iText 2.1.7 by 1T3XT"
+    },
+    {
+      "filename": "ntd18n06l-d.pdf",
+      "type": "pdf",
+      "category": "logic_mosfet",
+      "manufacturer": "onsemi",
+      "part": "NTD18N06L",
+      "url": "https://www.onsemi.com/pdf/datasheet/ntd18n06l-d.pdf",
+      "bytes": 317959,
+      "sha256": "173e3fe90b5f17d37838ab070d5af4754489ac7866e56981cee07e61759bcb37",
+      "pages": 9,
+      "pdf_producer": "Acrobat Distiller 24.0 (Windows)"
+    },
+    {
+      "filename": "KEM_C1006_X5R_SMD.pdf",
+      "type": "pdf",
+      "category": "mlcc_capacitor",
+      "manufacturer": "KEMET (Yageo Group)",
+      "part": "C1006_X5R",
+      "url": "https://content.kemet.com/datasheets/KEM_C1006_X5R_SMD.pdf",
+      "bytes": 2797980,
+      "sha256": "9847c2d168995a12120b7d3c0c9b94a0f85d4ca669bc47618949ca87ec103b76",
+      "pages": 21,
+      "pdf_producer": "Adobe PDF Library 18.0"
+    },
+    {
+      "filename": "STM32G431_441_UFBGA64.bsd",
+      "type": "bsdl",
+      "category": "mcu_bsdl",
+      "manufacturer": "STMicroelectronics",
+      "part": "STM32G431/441 UFBGA64",
+      "url": "https://raw.githubusercontent.com/chriesibaum/cb_bsdl_db/main/bsdl_file_db/stm32g4_bsdl/STM32G431_441_UFBGA64.bsd",
+      "bytes": 26285,
+      "sha256": "80b0e37ac82670c307225e57233539d2cd435e0c8586c7a775a7049e17dd9fdf"
+    },
+    {
+      "filename": "lae5um25fcsfbga285.bsm",
+      "type": "bsdl",
+      "category": "fpga_bsdl",
+      "manufacturer": "Lattice Semiconductor",
+      "part": "LAE5UM-25F csFBGA285",
+      "url": "https://raw.githubusercontent.com/opengateware-labs/BSDL/main/Lattice/ECP5/lae5um25fcsfbga285.bsm",
+      "bytes": 41151,
+      "sha256": "d0f9d9402ec7bb931fefa41246b8d9d853f918e4964af763fe83024e6722aaf7"
+    },
+    {
+      "filename": "90cr288.ibs",
+      "type": "ibis",
+      "category": "lvds_ibis",
+      "manufacturer": "TI / National Semiconductor",
+      "part": "DS90CR288MTD",
+      "url": "https://www.ti.com/lit/mo/snlm039/snlm039.zip (contains 90cr288.ibs)",
+      "bytes": 24253,
+      "sha256": "23f4a084908be887ad7067c6ef1531cae70be8be08611ced75530ac3e089575a"
+    },
+    {
+      "filename": "diff_pecl_term.ibs",
+      "type": "ibis",
+      "category": "diff_ibis_sample",
+      "manufacturer": "IBIS Open Forum sample",
+      "part": "DIFF_PECL_TERM",
+      "url": "https://raw.githubusercontent.com/russdill/pybis/master/samples/diff_pecl_term.ibs",
+      "bytes": 6084,
+      "sha256": "78561960f90673d0ba9d07971b1c7b05a2b216b36fefc586a64bf7bd31fa6278"
+    },
+    {
+      "filename": "sample2.ibs",
+      "type": "ibis",
+      "category": "diff_ibis_sample",
+      "manufacturer": "IBIS Open Forum sample",
+      "part": "XYZ123",
+      "url": "https://raw.githubusercontent.com/russdill/pybis/master/samples/sample2.ibs",
+      "bytes": 161443,
+      "sha256": "054751b13840cdf922f65d5185bb21a4661c87ac4bba3f9c9438cc1237f6dc6e"
+    },
+    {
+      "filename": "STM32G031Fx.xml",
+      "type": "pinmux_xml",
+      "category": "mcu_pinmux_xml",
+      "manufacturer": "STMicroelectronics",
+      "part": "STM32G031F(4-6-8)Px",
+      "url": "https://raw.githubusercontent.com/STMicroelectronics/STM32_open_pin_data/master/mcu/STM32G031F(4-6-8)Px.xml",
+      "bytes": 13339,
+      "sha256": "73990654d1843ac7764948675638723faca06f0742f651a2ce0516723ec316b2"
+    },
+    {
+      "filename": "STM32F405RGTx.xml",
+      "type": "pinmux_xml",
+      "category": "mcu_pinmux_xml",
+      "manufacturer": "STMicroelectronics",
+      "part": "STM32F405RGTx",
+      "url": "https://raw.githubusercontent.com/STMicroelectronics/STM32_open_pin_data/master/mcu/STM32F405RGTx.xml",
+      "bytes": 23077,
+      "sha256": "3e965c28403876ea586deaf403f5cff069bb127341913fadb58985ddc135b6d3"
+    }
+  ],
+  "blocked_or_failed_urls": [
+    {
+      "url": "https://assets.nexperia.com/documents/data-sheet/BSS138BK.pdf",
+      "status": 403,
+      "note": "Akamai/bot 403; switched to onsemi NTD18N06L"
+    },
+    {
+      "url": "https://product.tdk.com/system/files/dam/doc/product/capacitor/ceramic/mlcc/catalog/mlcc_commercial_general_en.pdf",
+      "status": 403,
+      "note": "AkamaiGHost 403; switched to KEMET/Yageo X5R SMD PDF"
+    },
+    {
+      "url": "https://www.murata.com/en-us/api/pdfdownloadapi?cate=&partno=GRM155R60J106ME15%23",
+      "status": 301,
+      "note": "Redirects to HTML PIM print view, not raw PDF"
+    },
+    {
+      "url": "https://search.murata.co.jp/Ceramy/image/img/A01X/G101/ENG/GRM155R60J106ME15-01.pdf",
+      "status": 404,
+      "note": "Not found on S3/CloudFront"
+    },
+    {
+      "url": "https://www.yageo.com/upload/media/product/productsearch/datasheet/mlcc/UPY-GPHC_X5R_4V-to-50V_26.pdf",
+      "status": 404,
+      "note": "Redirects to yageogroup.com 404"
+    }
+  ],
+  "quotes": [
+    {
+      "id": "Q01",
+      "file": "tps62840.pdf",
+      "page": 1,
+      "section": "features",
+      "tags": [
+        "unicode_micro"
+      ],
+      "quote": "80% efficiency at 1 µA IOUT (3.6 VIN to 1.8 VOUT)"
+    },
+    {
+      "id": "Q02",
+      "file": "tps62840.pdf",
+      "page": 5,
+      "section": "pinout",
+      "tags": [
+        "wrapped_cell",
+        "unicode_micro"
+      ],
+      "quote": "A 4.7-µF ceramic capacitor is required."
+    },
+    {
+      "id": "Q03",
+      "file": "tps62840.pdf",
+      "page": 6,
+      "section": "footnote",
+      "tags": [
+        "unicode_ohm",
+        "wrapped_cell"
+      ],
+      "quote": "a 100-pF capacitor discharged through a 1.5-kΩ resistor into each pin."
+    },
+    {
+      "id": "Q04",
+      "file": "tps62840.pdf",
+      "page": 6,
+      "section": "electrical",
+      "tags": [
+        "unicode_ohm_sign_U2126",
+        "unicode_minus"
+      ],
+      "quote": "Nominal resistance range for external voltage selection resistor (E96 resistor series) 0.909 267 kΩ"
+    },
+    {
+      "id": "Q05",
+      "file": "tps62840.pdf",
+      "page": 7,
+      "section": "electrical",
+      "tags": [
+        "unicode_micro",
+        "wrapped_cell",
+        "ascii_micro_variant"
+      ],
+      "quote": "Operating quiescent current into pin VIN STOP = High, VOUT = 1.8V, TJ = -40°C to 85°C 70 175 uA"
+    },
+    {
+      "id": "Q06",
+      "file": "tpd4e05u06.pdf",
+      "page": 1,
+      "section": "features",
+      "tags": [
+        "plus_minus",
+        "unicode_dash"
+      ],
+      "quote": "Industrial temperature range: -40°C to +125°C"
+    },
+    {
+      "id": "Q07",
+      "file": "tpd4e05u06.pdf",
+      "page": 4,
+      "section": "pinout",
+      "tags": [
+        "wrapped_cell"
+      ],
+      "quote": "Not connected; Used for optional straight-through routing. Can be left floating or grounded"
+    },
+    {
+      "id": "Q08",
+      "file": "tpd4e05u06.pdf",
+      "page": 6,
+      "section": "footnote",
+      "tags": [
+        "unicode_celsius_U2103"
+      ],
+      "quote": "Measured at 25°C"
+    },
+    {
+      "id": "Q09",
+      "file": "tpd4e05u06.pdf",
+      "page": 6,
+      "section": "abs_max",
+      "tags": [
+        "hyphen_wrap",
+        "wrapped_cell"
+      ],
+      "quote": "Human body model (HBM), per ANSI/ESDA/JEDEC JS-001"
+    },
+    {
+      "id": "Q10",
+      "file": "tpd4e05u06.pdf",
+      "page": 7,
+      "section": "electrical",
+      "tags": [
+        "unicode_f_hook_U0192",
+        "unicode_micro"
+      ],
+      "quote": "Line capacitance (3) VIO = 2.5 V; f = 1 MHz , I/O to GND"
+    },
+    {
+      "id": "Q11",
+      "file": "tmp102.pdf",
+      "page": 1,
+      "section": "features",
+      "tags": [
+        "unicode_mu_U03BC"
+      ],
+      "quote": "7.5μA active (maximum)"
+    },
+    {
+      "id": "Q12",
+      "file": "tmp102.pdf",
+      "page": 4,
+      "section": "abs_max",
+      "tags": [
+        "unicode_le",
+        "wrapped_cell"
+      ],
+      "quote": "Voltage at ALERT ((V+) + 0.3) and ≤ 4 V"
+    },
+    {
+      "id": "Q13",
+      "file": "tmp102.pdf",
+      "page": 4,
+      "section": "thermal",
+      "tags": [
+        "unicode_theta",
+        "unicode_degree"
+      ],
+      "quote": "RθJA Junction-to-ambient thermal resistance 240.2 °C/W"
+    },
+    {
+      "id": "Q14",
+      "file": "tmp102.pdf",
+      "page": 5,
+      "section": "electrical",
+      "tags": [
+        "unicode_micro",
+        "wrapped_cell"
+      ],
+      "quote": "Serial bus inactive, CR1 = 0, CR0 = 1 3.2 5 µA"
+    },
+    {
+      "id": "Q15",
+      "file": "tlv320aic3104.pdf",
+      "page": 5,
+      "section": "pinout",
+      "tags": [
+        "unicode_dash"
+      ],
+      "quote": "Analog DAC voltage supply, 2.7 V–3.6 V"
+    },
+    {
+      "id": "Q16",
+      "file": "tlv320aic3104.pdf",
+      "page": 5,
+      "section": "pinout",
+      "tags": [
+        "unicode_dash"
+      ],
+      "quote": "High-power output driver (left – or multi-functional)"
+    },
+    {
+      "id": "Q17",
+      "file": "tlv320aic3104.pdf",
+      "page": 7,
+      "section": "abs_max",
+      "tags": [
+        "unicode_dash",
+        "unicode_theta"
+      ],
+      "quote": "Power dissipation (TJ Max – TA) / RθJA W"
+    },
+    {
+      "id": "Q18",
+      "file": "tlv320aic3104.pdf",
+      "page": 7,
+      "section": "electrical",
+      "tags": [
+        "unicode_ohm_sign_U2126"
+      ],
+      "quote": "Stereo line output load resistance 10 kΩ"
+    },
+    {
+      "id": "Q19",
+      "file": "lis2dw12.pdf",
+      "page": 1,
+      "section": "features",
+      "tags": [
+        "unicode_micro",
+        "plus_minus"
+      ],
+      "quote": "Ultralow power consumption: 50 nA in power-down mode, below 1 µA in active"
+    },
+    {
+      "id": "Q20",
+      "file": "lis2dw12.pdf",
+      "page": 4,
+      "section": "pinout",
+      "tags": [
+        "wrapped_cell"
+      ],
+      "quote": "Internally not connected. Can be tied to VDD, VDDIO, or GND."
+    },
+    {
+      "id": "Q21",
+      "file": "lis2dw12.pdf",
+      "page": 5,
+      "section": "electrical",
+      "tags": [
+        "unicode_ohm_sign_U2126"
+      ],
+      "quote": "Typ. (kΩ) 1.7 V 54.4 1.8 V 49.2"
+    },
+    {
+      "id": "Q22",
+      "file": "lis2dw12.pdf",
+      "page": 7,
+      "section": "electrical",
+      "tags": [
+        "unicode_micro",
+        "wrapped_cell"
+      ],
+      "quote": "Supply current in high-performance mode(3) @ ODR range 12.5 Hz - 1600 Hz, 14-bit 90 µA"
+    },
+    {
+      "id": "Q23",
+      "file": "ntd18n06l-d.pdf",
+      "page": 1,
+      "section": "abs_max",
+      "tags": [
+        "unicode_minus",
+        "corrupted_cmap"
+      ],
+      "quote": "Drain-to-Gate Voltage (RGS = 10 MΩ)"
+    },
+    {
+      "id": "Q24",
+      "file": "ntd18n06l-d.pdf",
+      "page": 1,
+      "section": "thermal",
+      "tags": [
+        "unicode_theta",
+        "corrupted_cmap"
+      ],
+      "quote": "RθJA 100"
+    },
+    {
+      "id": "Q25",
+      "file": "ntd18n06l-d.pdf",
+      "page": 2,
+      "section": "electrical",
+      "tags": [
+        "unicode_minus",
+        "corrupted_cmap"
+      ],
+      "quote": "Gate-Body Leakage Current (VGS = ±15 Vdc, VDS = 0 Vdc)"
+    },
+    {
+      "id": "Q26",
+      "file": "ntd18n06l-d.pdf",
+      "page": 2,
+      "section": "electrical",
+      "tags": [
+        "unicode_ohm",
+        "corrupted_cmap"
+      ],
+      "quote": "Static Drain-to-Source On-Resistance (Note 3) (VGS = 5.0 Vdc, ID = 9.0 Adc) RDS(on) - 54 65 mΩ"
+    },
+    {
+      "id": "Q27",
+      "file": "KEM_C1006_X5R_SMD.pdf",
+      "page": 1,
+      "section": "features",
+      "tags": [
+        "unicode_mu_U03BC",
+        "plus_minus"
+      ],
+      "quote": "Capacitance offerings ranging from 0.01 μF to 100 μF"
+    },
+    {
+      "id": "Q28",
+      "file": "KEM_C1006_X5R_SMD.pdf",
+      "page": 2,
+      "section": "mechanical",
+      "tags": [
+        "unicode_ge",
+        "unicode_micro"
+      ],
+      "quote": "For capacitance values ≥ 4.7 µF add 0.15 (0.006) to the width and length tolerance dimensions."
+    },
+    {
+      "id": "Q29",
+      "file": "KEM_C1006_X5R_SMD.pdf",
+      "page": 3,
+      "section": "electrical",
+      "tags": [
+        "unicode_minus",
+        "unicode_degree"
+      ],
+      "quote": "Operating Temperature Range -55°C to +85°C"
+    },
+    {
+      "id": "Q30",
+      "file": "KEM_C1006_X5R_SMD.pdf",
+      "page": 3,
+      "section": "footnote",
+      "tags": [
+        "unicode_ohm",
+        "unicode_micro",
+        "unicode_dash"
+      ],
+      "quote": "divide MΩ-µF value by the capacitance and compare to GΩ limit."
+    }
+  ]
+}
