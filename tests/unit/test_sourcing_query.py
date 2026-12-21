@@ -152,9 +152,7 @@ def test_min_trust_blocks_distributor_only_claims() -> None:
     # Without min_trust -> PASS
     assert evaluate_part(cap, [dist_claim], [c_height]).verdict == ConstraintVerdict.PASS
     # With --min-trust datasheet_verified -> UNKNOWN_SPEC
-    ev_trust = evaluate_part(
-        cap, [dist_claim], [c_height], min_trust=SourceTier.DATASHEET_VERIFIED
-    )
+    ev_trust = evaluate_part(cap, [dist_claim], [c_height], min_trust=SourceTier.DATASHEET_VERIFIED)
     assert ev_trust.verdict == ConstraintVerdict.UNKNOWN_SPEC
 
 
@@ -250,9 +248,7 @@ def test_ranking_strict_and_openness_hook(tmp_path: Path) -> None:
         assert [c.part.mpn_norm for c in res_strict.candidates] == ["CAP_PASS"]
 
         # Openness hook integration
-        def fake_openness_gate(
-            part: CanonicalPart, policy: str
-        ) -> tuple[str, list[str]]:
+        def fake_openness_gate(part: CanonicalPart, policy: str) -> tuple[str, list[str]]:
             assert policy == "open-phone-strict"
             if part.mpn_norm == "CAP_PASS":
                 return ("PASS", ["mainline_verified"])

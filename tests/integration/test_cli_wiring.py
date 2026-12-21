@@ -485,9 +485,7 @@ def test_m2b_m2a_quote_verifier_hook_and_p3_guards(
     assert isinstance(BlobStore(epf_home / "blobs"), BlobStore)
 
 
-def test_nda_isolation_across_wired_cli(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_nda_isolation_across_wired_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     epf_home, _ = _setup_env(monkeypatch, tmp_path)
     project_root = tmp_path / "nda_proj"
     project_root.mkdir()

@@ -359,7 +359,10 @@ def test_get_part_exact_match_and_negative_cache_24h(tmp_path: Path) -> None:
         assert res.part.temp_min_c == pytest.approx(-40.0)
         assert res.part.temp_max_c == pytest.approx(125.0)
         assert res.part.max_height_m == pytest.approx(0.0005)
-        assert res.part.primary_datasheet_url == "https://www.mouser.com/datasheet/2/405/tps62840-example.pdf"
+        assert (
+            res.part.primary_datasheet_url
+            == "https://www.mouser.com/datasheet/2/405/tps62840-example.pdf"
+        )
 
         offer = res.offers[0]
         assert offer.stock_qty == 2450
@@ -694,7 +697,6 @@ def test_http_429_and_json_too_many_requests_handling(tmp_path: Path) -> None:
         with pytest.raises(QuotaExhaustedError):
             mouser2.get_part("TPS62840YBGR")
         assert calls == 1
-
 
     # 3. JSON DailyLimitExceeded marks daily remaining = 0
     def handler_daily_limit(_request: httpx.Request) -> httpx.Response:

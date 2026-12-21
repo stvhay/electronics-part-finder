@@ -55,9 +55,7 @@ def validate_tolerances(rel_tol: float, abs_tol: float) -> None:
         try:
             fval = float(val)
         except OverflowError:
-            raise ValueError(
-                f"{name} must be a finite non-negative number, got {val!r}"
-            ) from None
+            raise ValueError(f"{name} must be a finite non-negative number, got {val!r}") from None
         if not math.isfinite(fval) or fval < 0.0:
             raise ValueError(f"{name} must be a finite non-negative number, got {val!r}")
 
@@ -108,9 +106,7 @@ def validate_spec_claim_payload(
         if "points" in value_json:
             if not isinstance(value_json["points"], list):
                 raise ValueError("curve claim 'points' must be a list")
-        elif not (
-            isinstance(value_json.get("x"), list) and isinstance(value_json.get("y"), list)
-        ):
+        elif not (isinstance(value_json.get("x"), list) and isinstance(value_json.get("y"), list)):
             raise ValueError("curve claim value_json must contain 'points' or 'x'/'y' lists")
     elif value_type == ValueType.TABLE and (
         "rows" not in value_json or not isinstance(value_json["rows"], list)
@@ -477,8 +473,10 @@ def claims_disagree(
             bb = vb.get(bound)
             if (ba is None) != (bb is None):
                 return True
-            if ba is not None and bb is not None and _numbers_disagree(
-                ba, bb, rel_tol=rel_tol, abs_tol=abs_tol
+            if (
+                ba is not None
+                and bb is not None
+                and _numbers_disagree(ba, bb, rel_tol=rel_tol, abs_tol=abs_tol)
             ):
                 return True
         return False

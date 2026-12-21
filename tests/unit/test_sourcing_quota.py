@@ -187,9 +187,7 @@ def test_taxonomy_cache_7_day_ttl(tmp_path: Path) -> None:
         assert cached3 is None
         assert stale3 is False
 
-        cached4, stale4 = budgeter.get_taxonomy_cache(
-            "digikey", "categories_v4", allow_stale=True
-        )
+        cached4, stale4 = budgeter.get_taxonomy_cache("digikey", "categories_v4", allow_stale=True)
         assert cached4 == payload
         assert stale4 is True
 

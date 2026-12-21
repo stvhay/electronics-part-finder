@@ -100,9 +100,7 @@ def _resolve_storage_paths(
         epf_home = expand_user_path(
             cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()
         )
-        resolved_project_root = (
-            expand_user_path(project_root) if project_root is not None else None
-        )
+        resolved_project_root = expand_user_path(project_root) if project_root is not None else None
     except (ConfigError, RuntimeError) as exc:
         msg = str(exc) if isinstance(exc, ConfigError) else "Unable to resolve EPF home path"
         emit_envelope(
@@ -581,10 +579,7 @@ def pinmap_put(
                     f"Payload base_electrical_key {raw_key!r} does not match CLI target {key!r}."
                 )
             raw_pkg = payload.get("package_code")
-            if (
-                raw_pkg is not None
-                and str(raw_pkg).strip().upper() != package.strip().upper()
-            ):
+            if raw_pkg is not None and str(raw_pkg).strip().upper() != package.strip().upper():
                 raise ValueError(
                     f"Payload package_code {raw_pkg!r} does not match --package {package!r}."
                 )

@@ -75,11 +75,7 @@ _CANONICAL_UNITS: frozenset[str] = frozenset(
         "V/sqrt(Hz)",
         "bytes",
     }
-    | {
-        attr.unit
-        for profile in CATEGORY_PROFILES.values()
-        for attr in profile.attributes.values()
-    }
+    | {attr.unit for profile in CATEGORY_PROFILES.values() for attr in profile.attributes.values()}
 )
 
 _STRICTLY_POSITIVE_ATTRS: frozenset[str] = frozenset(
@@ -283,8 +279,7 @@ def _check_claim_batch_physics(db: Database, claims: Sequence[SpecClaim]) -> Non
             f"Physics/EE invariant violation(s): {summary}",
             details={
                 "violations": [
-                    {"rule": v.rule, "message": v.message, "attrs": list(v.attrs)}
-                    for v in unique
+                    {"rule": v.rule, "message": v.message, "attrs": list(v.attrs)} for v in unique
                 ]
             },
         )
@@ -337,8 +332,7 @@ def _sanitize_caller_claim(claim: SpecClaim, *, expected_scope: Scope | None) ->
 
 def _needs_quote_verification(claim: SpecClaim) -> bool:
     return (
-        claim.source_tier
-        in (SourceTier.DATASHEET_VERIFIED, SourceTier.DATASHEET_LLM_UNVERIFIED)
+        claim.source_tier in (SourceTier.DATASHEET_VERIFIED, SourceTier.DATASHEET_LLM_UNVERIFIED)
         or claim.source_ref.source_doc_sha256 is not None
     )
 
@@ -491,12 +485,9 @@ def _verify_single_claim_quote(
             )
             return (promoted, match, True, False, [], [])
 
-        warn_msg = (
-            mismatch_reason
-            or (
-                f"QUOTE_VALUE_MISMATCH: verbatim quote on page {page_num} of {digest} "
-                "does not bind the claimed value; downgraded to datasheet_llm_unverified."
-            )
+        warn_msg = mismatch_reason or (
+            f"QUOTE_VALUE_MISMATCH: verbatim quote on page {page_num} of {digest} "
+            "does not bind the claimed value; downgraded to datasheet_llm_unverified."
         )
         hint_msg = (
             f"Run `epf datasheet slice {claim.subject_key} --pages {page_num}` and submit a "
@@ -728,10 +719,7 @@ class SpecService:
                 if group.active_claims or key not in merged:
                     merged[key] = group
 
-        return [
-            merged[key]
-            for key in sorted(merged.keys())
-        ]
+        return [merged[key] for key in sorted(merged.keys())]
 
     @staticmethod
     def verify_spec(
@@ -833,8 +821,4 @@ class SpecService:
                 if group.active_claims or key not in merged:
                     merged[key] = group
 
-        return [
-            merged[key]
-            for key in sorted(merged.keys())
-            if merged[key].has_conflict
-        ]
+        return [merged[key] for key in sorted(merged.keys()) if merged[key].has_conflict]

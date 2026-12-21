@@ -178,9 +178,8 @@ class RateLimitBudgeter:
                 is_midnight_reset = (
                     reset_utc.hour == 0 and reset_utc.minute == 0 and reset_utc.second == 0
                 )
-                same_utc_day = (
-                    updated_at is not None
-                    and now < next_utc_midnight(_ensure_utc(updated_at))
+                same_utc_day = updated_at is not None and now < next_utc_midnight(
+                    _ensure_utc(updated_at)
                 )
                 is_short_burst_cooldown = (
                     entry.remaining_minute == 0
@@ -229,9 +228,7 @@ class RateLimitBudgeter:
         results: dict[str, QuotaEntry] = {}
         for row in rows:
             updated_raw = row["updated_at"]
-            updated_dt = (
-                _ensure_utc(datetime.fromisoformat(updated_raw)) if updated_raw else None
-            )
+            updated_dt = _ensure_utc(datetime.fromisoformat(updated_raw)) if updated_raw else None
             results[str(row["provider"])] = self._apply_window_rollover(
                 self._row_to_quota(row), now, updated_at=updated_dt
             )
@@ -369,9 +366,7 @@ class RateLimitBudgeter:
             "x-ratelimit-remaining-minute",
         )
 
-        retry_after_s, retry_after_dt = parse_retry_after(
-            headers_lower.get("retry-after"), now
-        )
+        retry_after_s, retry_after_dt = parse_retry_after(headers_lower.get("retry-after"), now)
         reset_dt = parse_reset_header(headers_lower.get("x-ratelimit-reset"), now)
 
         # Merge with previously persisted values if headers were partial.

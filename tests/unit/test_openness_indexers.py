@@ -506,8 +506,7 @@ Licence: Licensed under the MIT license.
         "restricted_drv",
     ):
         assert (
-            by_name[drv].redistributable_class
-            == WhenceRedistributableClass.OPEN_DRIVER_VENDOR_BLOB
+            by_name[drv].redistributable_class == WhenceRedistributableClass.OPEN_DRIVER_VENDOR_BLOB
         ), f"{drv} should be OPEN_DRIVER_VENDOR_BLOB"
         assert by_name[drv].no_source_visible is False
 

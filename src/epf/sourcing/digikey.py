@@ -445,9 +445,7 @@ def _flatten_category_tree(
         path = f"{parent_path} > {name}" if parent_path else name
         children = node.get("Children") or node.get("ChildCategories") or []
         child_list = (
-            [c for c in children if isinstance(c, Mapping)]
-            if isinstance(children, list)
-            else []
+            [c for c in children if isinstance(c, Mapping)] if isinstance(children, list) else []
         )
         product_count = int(node.get("ProductCount") or 0)
         is_leaf = len(child_list) == 0
@@ -460,9 +458,7 @@ def _flatten_category_tree(
             is_leaf=is_leaf,
         )
         if child_list:
-            out.update(
-                _flatten_category_tree(child_list, parent_id=cid_raw, parent_path=path)
-            )
+            out.update(_flatten_category_tree(child_list, parent_id=cid_raw, parent_path=path))
     return out
 
 
@@ -519,19 +515,19 @@ class DigiKeyAdapter:
         self.locale_currency = locale_currency or str(dk_cfg.get("locale_currency") or "USD")
 
         self._client_id_override = (
-            client_id if isinstance(client_id, SecretValue) else (
-                SecretValue(client_id) if client_id else None
-            )
+            client_id
+            if isinstance(client_id, SecretValue)
+            else (SecretValue(client_id) if client_id else None)
         )
         self._client_secret_override = (
-            client_secret if isinstance(client_secret, SecretValue) else (
-                SecretValue(client_secret) if client_secret else None
-            )
+            client_secret
+            if isinstance(client_secret, SecretValue)
+            else (SecretValue(client_secret) if client_secret else None)
         )
         self._account_id_override = (
-            account_id if isinstance(account_id, SecretValue) else (
-                SecretValue(account_id) if account_id else None
-            )
+            account_id
+            if isinstance(account_id, SecretValue)
+            else (SecretValue(account_id) if account_id else None)
         )
 
         self._cached_token: _CachedToken | None = None
@@ -816,11 +812,7 @@ class DigiKeyAdapter:
         raw = sanitize_digikey_payload(self._decode_json(resp, context="categories"))
         # Ignore misleading top-level ProductCount: 50 (counts root categories, not SKUs).
         categories_list = raw.get("Categories")
-        nodes = (
-            _flatten_category_tree(categories_list)
-            if isinstance(categories_list, list)
-            else {}
-        )
+        nodes = _flatten_category_tree(categories_list) if isinstance(categories_list, list) else {}
         serialized = {
             "nodes": [
                 {
@@ -974,8 +966,9 @@ class DigiKeyAdapter:
         description: str | None = None
         if isinstance(desc_obj, Mapping):
             description = (
-                str(desc_obj.get("DetailedDescription") or desc_obj.get("ProductDescription") or "")
-                .strip()
+                str(
+                    desc_obj.get("DetailedDescription") or desc_obj.get("ProductDescription") or ""
+                ).strip()
                 or None
             )
         elif isinstance(desc_obj, str):
@@ -1149,9 +1142,7 @@ class DigiKeyAdapter:
                             conditions_json=cond,
                         )
                     else:
-                        warnings.append(
-                            f"MALFORMED_PARAMETER_VALUE: Rds On (Max) {val_text!r}"
-                        )
+                        warnings.append(f"MALFORMED_PARAMETER_VALUE: Rds On (Max) {val_text!r}")
                 elif pid == 1236:  # Vgs(th) (Max) @ Id
                     parsed_vth = _parse_coupled_param(
                         val_text, expected_dim="voltage", cond_key="id_a", cond_dim="current"
@@ -1379,9 +1370,7 @@ class DigiKeyAdapter:
             filter_opts["CategoryFilter"] = [{"Id": str(cat_id)}]
 
         offset = (
-            int(request.cursor)
-            if (request.cursor and request.cursor.isdigit())
-            else request.offset
+            int(request.cursor) if (request.cursor and request.cursor.isdigit()) else request.offset
         )
         body: dict[str, Any] = {
             "Keywords": request.query,

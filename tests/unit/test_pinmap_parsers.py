@@ -332,7 +332,7 @@ def test_parse_kicad_sym_multi_unit_and_alternates() -> None:
 
 def test_parse_kicad_sym_malformed_raises() -> None:
     with pytest.raises(KicadSymParseError):
-        parse_kicad_sym_text("(kicad_symbol_lib (symbol \"UNCLOSED\"")
+        parse_kicad_sym_text('(kicad_symbol_lib (symbol "UNCLOSED"')
 
 
 def test_parse_kicad_sym_diff_polarity_normalization_and_invalid_raises() -> None:

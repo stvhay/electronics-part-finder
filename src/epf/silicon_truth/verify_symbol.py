@@ -146,9 +146,7 @@ def verify_symbol(
 
     untrusted_pins = [p for p in pinmap.pins if not p.source_tier.meets_min_trust(min_trust)]
     if untrusted_pins:
-        offending = ", ".join(
-            f"{p.pin_number}({p.source_tier.value})" for p in untrusted_pins[:10]
-        )
+        offending = ", ".join(f"{p.pin_number}({p.source_tier.value})" for p in untrusted_pins[:10])
         if len(untrusted_pins) > 10:
             offending += f", ... (+{len(untrusted_pins) - 10} more)"
         weakest_pin_tier = max((p.source_tier for p in untrusted_pins), key=lambda t: t.rank)
@@ -555,8 +553,8 @@ def verify_symbol_file(
 def diff_pinmaps(pinmap_a: PinMap, pinmap_b: PinMap) -> PinMapDiffReport:
     """Compare two PinMaps pin-for-pin and classify drop-in / repin / re-layout compatibility."""
     same_package = pinmap_a.package_code.strip().upper() == pinmap_b.package_code.strip().upper()
-    same_pin_count = (
-        pinmap_a.pin_count == pinmap_b.pin_count and len(pinmap_a.pins) == len(pinmap_b.pins)
+    same_pin_count = pinmap_a.pin_count == pinmap_b.pin_count and len(pinmap_a.pins) == len(
+        pinmap_b.pins
     )
 
     pins_a = {p.pin_number: p for p in pinmap_a.pins}
@@ -698,8 +696,7 @@ def diff_pinmaps(pinmap_a: PinMap, pinmap_b: PinMap) -> PinMapDiffReport:
     elif not differences:
         compat = PinCompatibilityClass.DROP_IN_PIN_COMPATIBLE
         summary = (
-            f"drop_in_pin_compatible: all {matched_pins} pins match across "
-            f"{pinmap_a.package_code}"
+            f"drop_in_pin_compatible: all {matched_pins} pins match across {pinmap_a.package_code}"
         )
     else:
         compat = PinCompatibilityClass.FOOTPRINT_COMPATIBLE_REPIN

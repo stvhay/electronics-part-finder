@@ -263,9 +263,7 @@ class PinMap(EpfModel):
             "source_doc_sha256": self.source_doc_sha256,
             "verification_status": self.verification_status.value,
             "pins": [p.model_dump(mode="json") for p in sorted_pins],
-            "power_sequencing": [
-                r.model_dump(mode="json", exclude={"seq_id"}) for r in sorted_seq
-            ],
+            "power_sequencing": [r.model_dump(mode="json", exclude={"seq_id"}) for r in sorted_seq],
             "metadata": self.metadata,
         }
         raw = orjson.dumps(canonical_payload, option=orjson.OPT_SORT_KEYS)

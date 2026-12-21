@@ -853,15 +853,11 @@ def spec_put_cmd(
             project_db, project_blobs = _open_optional_project_store(project_root, create=True)
             assert project_db is not None and project_blobs is not None
             target_db, target_blobs = project_db, project_blobs
-            subject_key, part = _resolve_subject_key(
-                target, global_db=None, project_db=project_db
-            )
+            subject_key, part = _resolve_subject_key(target, global_db=None, project_db=project_db)
             eff_scope = Scope.PROJECT
         elif explicit_scope == Scope.GLOBAL:
             global_db, global_blobs = _open_global_store()
-            subject_key, part = _resolve_subject_key(
-                target, global_db=global_db, project_db=None
-            )
+            subject_key, part = _resolve_subject_key(target, global_db=global_db, project_db=None)
             target_db, target_blobs = global_db, global_blobs
             eff_scope = Scope.GLOBAL
         else:
@@ -1094,9 +1090,7 @@ def spec_conflicts_cmd(
     project_db: Database | None = None
     try:
         global_db, _gb = _open_optional_global_store(read_only=True)
-        project_db, _pb = _open_optional_project_store(
-            project_root, create=False, read_only=True
-        )
+        project_db, _pb = _open_optional_project_store(project_root, create=False, read_only=True)
         subject_key: str | None = None
         if target is not None:
             subject_key, _part = _resolve_subject_key(

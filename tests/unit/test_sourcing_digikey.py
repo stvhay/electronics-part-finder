@@ -170,15 +170,18 @@ def test_oauth2_caching_proactive_refresh_and_0600_file_not_in_sqlite(tmp_path: 
         )
 
     token_file = tmp_path / ".digikey_token.json"
-    with _make_db(tmp_path) as db, DigiKeyAdapter(
-        db,
-        client_id="SYNTHETIC_CLIENT_ID",
-        client_secret="SYNTHETIC_CLIENT_SECRET",
-        account_id="ACCT-99",
-        token_cache_path=token_file,
-        transport=httpx.MockTransport(handler),
-        clock=lambda: current[0],
-    ) as dk:
+    with (
+        _make_db(tmp_path) as db,
+        DigiKeyAdapter(
+            db,
+            client_id="SYNTHETIC_CLIENT_ID",
+            client_secret="SYNTHETIC_CLIENT_SECRET",
+            account_id="ACCT-99",
+            token_cache_path=token_file,
+            transport=httpx.MockTransport(handler),
+            clock=lambda: current[0],
+        ) as dk,
+    ):
         res1 = dk.get_part("296-TPS62840YBGRTR-ND", raw=True)
         assert token_calls == 1
         assert res1.part.mpn_norm == "TPS62840YBGR"
@@ -228,12 +231,15 @@ def test_categories_tree_ignores_root_count_50_and_caches_7_days(tmp_path: Path)
             headers={"x-ratelimit-limit": "1000", "x-ratelimit-remaining": "999"},
         )
 
-    with _make_db(tmp_path) as db, DigiKeyAdapter(
-        db,
-        client_id="id",
-        client_secret="sec",
-        transport=httpx.MockTransport(handler),
-    ) as dk:
+    with (
+        _make_db(tmp_path) as db,
+        DigiKeyAdapter(
+            db,
+            client_id="id",
+            client_secret="sec",
+            transport=httpx.MockTransport(handler),
+        ) as dk,
+    ):
         nodes = dk.get_categories()
         assert calls == 1
         assert 60 in nodes and nodes[60].is_leaf is True
@@ -271,12 +277,15 @@ def test_mlcc_param_filter_unicode_mu_and_height_1500_to_1501_fallback(tmp_path:
             headers={"x-ratelimit-limit": "1000", "x-ratelimit-remaining": "990"},
         )
 
-    with _make_db(tmp_path) as db, DigiKeyAdapter(
-        db,
-        client_id="id",
-        client_secret="sec",
-        transport=httpx.MockTransport(handler),
-    ) as dk:
+    with (
+        _make_db(tmp_path) as db,
+        DigiKeyAdapter(
+            db,
+            client_id="id",
+            client_secret="sec",
+            transport=httpx.MockTransport(handler),
+        ) as dk,
+    ):
         req = SearchRequest(
             query="",
             category="capacitors",
@@ -353,12 +362,15 @@ def test_mosfet_malformed_rds_on_degrades_gracefully_without_raising(tmp_path: P
             headers={"x-ratelimit-limit": "1000", "x-ratelimit-remaining": "997"},
         )
 
-    with _make_db(tmp_path) as db, DigiKeyAdapter(
-        db,
-        client_id="id",
-        client_secret="sec",
-        transport=httpx.MockTransport(handler),
-    ) as dk:
+    with (
+        _make_db(tmp_path) as db,
+        DigiKeyAdapter(
+            db,
+            client_id="id",
+            client_secret="sec",
+            transport=httpx.MockTransport(handler),
+        ) as dk,
+    ):
         res = dk.search(
             SearchRequest(query="logic level N-channel MOSFET", category="mosfets_bjts")
         )
@@ -416,12 +428,15 @@ def test_substitutions_dedup_string_price_and_404_negative_cache(tmp_path: Path)
             headers={"x-ratelimit-limit": "1000", "x-ratelimit-remaining": "994"},
         )
 
-    with _make_db(tmp_path) as db, DigiKeyAdapter(
-        db,
-        client_id="id",
-        client_secret="sec",
-        transport=httpx.MockTransport(handler),
-    ) as dk:
+    with (
+        _make_db(tmp_path) as db,
+        DigiKeyAdapter(
+            db,
+            client_id="id",
+            client_secret="sec",
+            transport=httpx.MockTransport(handler),
+        ) as dk,
+    ):
         res = dk.get_substitutions("296-TPS62840YBGRTR-ND")
         assert res.total_raw_count == 3
         # 3 packaging SKUs (TR/CT/DKR) deduplicated into 1 canonical substitute!
@@ -432,7 +447,10 @@ def test_substitutions_dedup_string_price_and_404_negative_cache(tmp_path: Path)
         assert sub.unit_price == Decimal("1.17")
         assert sub.quantity_available == 3402
         assert len(sub.distributor_skus) == 3
-        assert sub.product_url == "https://www.digikey.com/en/products/detail/richtek-usa-inc/RT5707AWSC/9178343"
+        assert (
+            sub.product_url
+            == "https://www.digikey.com/en/products/detail/richtek-usa-inc/RT5707AWSC/9178343"
+        )
 
         # Ambiguous base MPN returns 404 -> helpful hint + 24h negative cache!
         with pytest.raises(PartNotFoundError) as exc1:
@@ -558,12 +576,15 @@ def test_get_pricing_stock_and_bulk_moq_1500(tmp_path: Path) -> None:
             headers={"x-ratelimit-limit": "1000", "x-ratelimit-remaining": "989"},
         )
 
-    with _make_db(tmp_path) as db, DigiKeyAdapter(
-        db,
-        client_id="id",
-        client_secret="sec",
-        transport=httpx.MockTransport(handler),
-    ) as dk:
+    with (
+        _make_db(tmp_path) as db,
+        DigiKeyAdapter(
+            db,
+            client_id="id",
+            client_secret="sec",
+            transport=httpx.MockTransport(handler),
+        ) as dk,
+    ):
         res = dk.get_pricing_stock(["488-NVMFS4C05NWFET1G-ND", "MISSING-SKU"])
         assert res.missing_skus == ["MISSING-SKU"]
         assert len(res.offers) == 1

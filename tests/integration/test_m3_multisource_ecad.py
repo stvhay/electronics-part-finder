@@ -721,16 +721,16 @@ def test_wired_ecad_cli_parity_mismatch_nda_and_ascii_easyeda(
 
     sym_bad = tmp_path / "bad.kicad_sym"
     sym_bad.write_text(
-        '(kicad_symbol_lib (version 20231120)\n'
+        "(kicad_symbol_lib (version 20231120)\n"
         '  (symbol "NDA9000"\n'
         '    (property "Reference" "U")\n'
         '    (symbol "NDA9000_1_1"\n'
         '      (pin power_in line (at 0 0 0) (length 2.54) (name "VDD") (number "1"))\n'
         '      (pin passive line (at 0 -2.54 0) (length 2.54) (name "GND") (number "2"))\n'
         '      (pin output line (at 0 -5.08 0) (length 2.54) (name "EXTRA") (number "3"))\n'
-        '    )\n'
-        '  )\n'
-        ')\n',
+        "    )\n"
+        "  )\n"
+        ")\n",
         encoding="utf-8",
     )
     step_file = tmp_path / "part.step"

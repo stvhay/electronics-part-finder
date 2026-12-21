@@ -251,16 +251,18 @@ def _kicad_sym_text(*, inject_defects: bool) -> str:
     a2_name = "CSI0_RXP0" if inject_defects else "CSI0_RXN0"
     vss_ball = "Z99" if inject_defects else "D4"
     seq_groups = (
-        "SEQ_CORE_0V85,SEQ_IO_1V8"
-        if inject_defects
-        else "SEQ_CORE_0V85,SEQ_IO_1V8,SEQ_ANALOG_1V8"
+        "SEQ_CORE_0V85,SEQ_IO_1V8" if inject_defects else "SEQ_CORE_0V85,SEQ_IO_1V8,SEQ_ANALOG_1V8"
     )
-    pin_meta = orjson.dumps(
-        {
-            "C1": {"strapping_role": "10k pull-down to GND for eMMC primary boot"},
-            "C2": {"strapping_role": "Hold low until all rails valid"},
-        }
-    ).decode("utf-8").replace('"', '\\"')
+    pin_meta = (
+        orjson.dumps(
+            {
+                "C1": {"strapping_role": "10k pull-down to GND for eMMC primary boot"},
+                "C2": {"strapping_role": "Hold low until all rails valid"},
+            }
+        )
+        .decode("utf-8")
+        .replace('"', '\\"')
+    )
 
     return f"""(kicad_symbol_lib (version 20231120) (generator "epf_scenario5_test")
   (symbol "AM6254_FBGA425"
@@ -629,8 +631,7 @@ def test_cli_pinmap_put_trust_cap_quote_verifier_and_verify_promotion(
     unlab_env = orjson.loads(res_unlab.output)
     assert unlab_env["data"]["pinmap"]["primary_source_tier"] == "datasheet_llm_unverified"
     assert all(
-        p["source_tier"] == "datasheet_llm_unverified"
-        for p in unlab_env["data"]["pinmap"]["pins"]
+        p["source_tier"] == "datasheet_llm_unverified" for p in unlab_env["data"]["pinmap"]["pins"]
     )
     pm_id = unlab_env["data"]["pinmap"]["pinmap_id"]
 

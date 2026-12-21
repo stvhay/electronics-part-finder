@@ -417,9 +417,7 @@ def deduplicate_candidates(
             target_part = canonical_by_group.get(group_key)
             if target_part is None:
                 continue
-            part_id = (
-                target_part.part_id if _part_exists_in_db(db, target_part.part_id) else None
-            )
+            part_id = target_part.part_id if _part_exists_in_db(db, target_part.part_id) else None
             upsert_mpn_alias(
                 db,
                 MpnAlias(

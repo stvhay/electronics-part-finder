@@ -306,9 +306,7 @@ def _quote_binds_number(
     # 1. Check unit-qualified SI quantities extracted from the quote.
     for q_val, q_unit in si_quantities:
         unit_compatible = (
-            not target_unit
-            or target_unit not in _KNOWN_SI_CANONICAL_UNITS
-            or q_unit == target_unit
+            not target_unit or target_unit not in _KNOWN_SI_CANONICAL_UNITS or q_unit == target_unit
         )
         if unit_compatible and _numbers_match(target_val, q_val, rel_tol=rel_tol, abs_tol=abs_tol):
             return True
@@ -335,10 +333,7 @@ def _enum_in_quote(value: str, norm_quote: str) -> bool:
     if norm_val in norm_quote:
         return True
     if "_" in norm_val:
-        return (
-            norm_val.replace("_", " ") in norm_quote
-            or norm_val.replace("_", "-") in norm_quote
-        )
+        return norm_val.replace("_", " ") in norm_quote or norm_val.replace("_", "-") in norm_quote
     return False
 
 
@@ -548,11 +543,7 @@ def verify_quote_on_page(quote: str, page_raw_text: str) -> QuoteMatchResult:
     if cmap.has_corrupted_cmap:
         tokens = [tok for tok in norm_quote.split() if len(tok) >= 3]
         present = sum(1 for tok in tokens if tok in norm_page)
-        overlap_note = (
-            f" ({present}/{len(tokens)} tokens matched on page)"
-            if tokens
-            else ""
-        )
+        overlap_note = f" ({present}/{len(tokens)} tokens matched on page)" if tokens else ""
         return QuoteMatchResult(
             matched=False,
             mode=QuoteMatchMode.CORRUPTED_CMAP,

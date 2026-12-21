@@ -202,9 +202,7 @@ def parse_page_spec(
             )
         pages.update(range(start, end + 1))
         if len(pages) > max_pages:
-            raise ValueError(
-                f"Page specification requests more than {max_pages} unique pages."
-            )
+            raise ValueError(f"Page specification requests more than {max_pages} unique pages.")
     return sorted(pages)
 
 
@@ -696,9 +694,7 @@ def extract_page_tables(
                             table_index=int(row["table_index"]),
                             extractor=str(row["extractor"]),
                             headers=[str(h) for h in orjson.loads(row["headers_json"])],
-                            rows=[
-                                [str(c) for c in r] for r in orjson.loads(row["rows_json"])
-                            ],
+                            rows=[[str(c) for c in r] for r in orjson.loads(row["rows_json"])],
                             bbox=(
                                 [float(v) for v in orjson.loads(row["bbox_json"])]
                                 if row["bbox_json"] is not None

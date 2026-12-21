@@ -152,7 +152,7 @@ def _build_kicad_sym(
         for i in range(1, count + 1):
             y = -(i - 1) * 2.54
             block.append(
-                f'      (pin bidirectional line (at -10.16 {y:.2f} 0) (length 2.54) '
+                f"      (pin bidirectional line (at -10.16 {y:.2f} 0) (length 2.54) "
                 f'(name "P{i}") (number "{i}"))'
             )
         block.append("    )")
@@ -334,9 +334,7 @@ def test_scan_kicad_library_dirs_offline(tmp_path: Path) -> None:
 
     fp_dir = tmp_path / "footprints" / "Package_DFN_QFN.pretty"
     fp_dir.mkdir(parents=True)
-    (fp_dir / "QFN-24-1EP_4x4mm_P0.5mm.kicad_mod").write_text(
-        _build_qfn_mod(), encoding="utf-8"
-    )
+    (fp_dir / "QFN-24-1EP_4x4mm_P0.5mm.kicad_mod").write_text(_build_qfn_mod(), encoding="utf-8")
     (fp_dir / "DFN-8_2x2mm_P0.5mm.kicad_mod").write_text(
         _build_qfn_mod(name="DFN-8_2x2mm_P0.5mm", perimeter_pins=8, include_ep=False),
         encoding="utf-8",
@@ -752,9 +750,7 @@ def test_cli_ecad_link_and_check_mismatch_exit_3_and_invalid_inputs_exit_2(
 
     bad_step_file = tmp_path / "not_a_step.step"
     bad_step_file.write_bytes(b"garbage bytes")
-    bad_step = runner.invoke(
-        app, ["ecad", "link", "PART1", "--step", str(bad_step_file), "--json"]
-    )
+    bad_step = runner.invoke(app, ["ecad", "link", "PART1", "--step", str(bad_step_file), "--json"])
     assert bad_step.exit_code == int(ExitCode.USAGE_ERROR)
     assert not epf_home.exists()
 
@@ -805,9 +801,7 @@ def test_cli_ecad_link_and_check_mismatch_exit_3_and_invalid_inputs_exit_2(
     assert link_payload["data"]["ecad_ref"]["kicad_pad_count"] == 24
     assert link_payload["data"]["ecad_ref"]["easyeda_id"] == "C777888"
 
-    check_res = runner.invoke(
-        app, ["ecad", "check", "acme:IC24", "--package", "QFN-24", "--json"]
-    )
+    check_res = runner.invoke(app, ["ecad", "check", "acme:IC24", "--package", "QFN-24", "--json"])
     assert check_res.exit_code == int(ExitCode.GATE_FAIL)
     check_payload = orjson.loads(check_res.stdout)
     assert check_payload["ok"] is False
@@ -941,9 +935,7 @@ def test_cli_ecad_nda_project_isolation_never_touches_epf_home(
     assert check_payload["ok"] is True
     assert check_payload["data"]["ready"] is True
     assert check_payload["data"]["scope"] == "project"
-    assert any(
-        f["code"] == "EXPOSED_PAD_TOLERANCE" for f in check_payload["data"]["findings"]
-    )
+    assert any(f["code"] == "EXPOSED_PAD_TOLERANCE" for f in check_payload["data"]["findings"])
     # 4. Table output renders cleanly without raising.
     table_res = runner.invoke(
         app,

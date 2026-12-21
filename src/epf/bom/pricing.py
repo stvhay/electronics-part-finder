@@ -147,10 +147,7 @@ def solve_offer_allocation(
     )
 
     pcba_feeder_fee = Decimal("0")
-    if (
-        pcba_profile == PcbaProfile.JLCPCB
-        and offer.provider.strip().lower() in _JLCPCB_PROVIDERS
-    ):
+    if pcba_profile == PcbaProfile.JLCPCB and offer.provider.strip().lower() in _JLCPCB_PROVIDERS:
         schedule = fee_schedule if fee_schedule is not None else PcbaFeeSchedule()
         if schedule.currency.strip().upper() == selected_break.currency.strip().upper():
             pcba_feeder_fee = Decimal(schedule.fee_for_tier(offer.pcba_tier))

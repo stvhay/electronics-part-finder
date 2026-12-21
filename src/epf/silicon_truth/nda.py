@@ -468,9 +468,7 @@ def promote_part(
                     c for cid in active_ids if (c := global_db.get_claim(cid)) is not None
                 ]
                 rel_tol, abs_tol = get_attr_tolerances(attr)
-                group_conflict = any_pair_disagrees(
-                    active_claims, rel_tol=rel_tol, abs_tol=abs_tol
-                )
+                group_conflict = any_pair_disagrees(active_claims, rel_tol=rel_tol, abs_tol=abs_tol)
                 placeholders = ",".join("?" for _ in active_ids)
                 gconn.execute(
                     f"UPDATE spec_claims SET has_conflict = ? WHERE claim_id IN ({placeholders})",

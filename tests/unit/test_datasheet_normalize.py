@@ -28,6 +28,7 @@ def _open_pdf(data: bytes) -> Any:
     opener: Any = pymupdf.open
     return opener(stream=data, filetype="pdf")
 
+
 # 42 realistic semiconductor datasheet (quote, page_text) pairs spanning electrical tables,
 # abs-max ratings, thermal tables, pin descriptions, mechanical notes, footnotes, Unicode
 # micro/mu/ohm/omega/PUA/dashes/ligatures/soft-hyphens/wraps, and multi-column blocks.
@@ -403,8 +404,7 @@ def test_pua_symbol_font_omega_comparisons_multiply_and_minus() -> None:
     )
     assert normalize_for_quote_match("18 m\uf057 \u2264 25 m\u03a9") == "18 mohm <= 25 mohm"
     assert (
-        normalize_for_quote_match("VGS \u2265 1.8 V, 2.0 \u00d7 1.25")
-        == "vgs >= 1.8 v, 2.0 x 1.25"
+        normalize_for_quote_match("VGS \u2265 1.8 V, 2.0 \u00d7 1.25") == "vgs >= 1.8 v, 2.0 x 1.25"
     )
 
     res_rds = verify_quote_on_page("RDS(on) <= 18 mohm at VGS >= 1.8 V", page_text)

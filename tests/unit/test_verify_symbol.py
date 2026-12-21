@@ -273,8 +273,7 @@ def test_defect_direction_conflict() -> None:
     rep = verify_symbol(pm, sym)
     assert rep.ok is False
     assert any(
-        d.code == SymbolDefectCode.DIRECTION_CONFLICT and d.pin_number == "C1"
-        for d in rep.defects
+        d.code == SymbolDefectCode.DIRECTION_CONFLICT and d.pin_number == "C1" for d in rep.defects
     )
 
 

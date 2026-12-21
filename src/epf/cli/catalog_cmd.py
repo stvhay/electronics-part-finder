@@ -112,14 +112,10 @@ def catalog_sync(
     """Sync and build the local SI-indexed JLCPCB/LCSC SQLite catalog mirror."""
     started = time.perf_counter()
     title = "epf catalog sync"
-    json_out = _resolve_json_output(
-        json_flag=json_flag, fmt=fmt, started=started, title=title
-    )
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
     _validate_provider(provider, started=started, json_out=json_out, title=title)
 
-    target_path = (
-        catalog_path if catalog_path is not None else resolve_jlcpcb_catalog_path()
-    )
+    target_path = catalog_path if catalog_path is not None else resolve_jlcpcb_catalog_path()
     syncer = JlcpcbCatalogSyncer(catalog_path=target_path, source_url=url)
     try:
         result = syncer.sync_catalog(source_file=source_file, source_url=url)
@@ -180,14 +176,10 @@ def catalog_status(
     """Inspect offline catalog metadata, row counts, and staleness (strictly read-only)."""
     started = time.perf_counter()
     title = "epf catalog status"
-    json_out = _resolve_json_output(
-        json_flag=json_flag, fmt=fmt, started=started, title=title
-    )
+    json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
     _validate_provider(provider, started=started, json_out=json_out, title=title)
 
-    target_path = (
-        catalog_path if catalog_path is not None else resolve_jlcpcb_catalog_path()
-    )
+    target_path = catalog_path if catalog_path is not None else resolve_jlcpcb_catalog_path()
     try:
         with JlcpcbCatalog(target_path) as catalog:
             status = catalog.status()

@@ -26,9 +26,7 @@ class MissingCredentialsError(SourcingError):
 
     def __init__(self, provider: str, message: str | None = None) -> None:
         self.provider = provider
-        super().__init__(
-            message or f"Missing credentials for provider '{provider}'."
-        )
+        super().__init__(message or f"Missing credentials for provider '{provider}'.")
 
 
 class QuotaExhaustedError(SourcingError):
@@ -47,9 +45,7 @@ class QuotaExhaustedError(SourcingError):
         self.quota = quota
         self.retry_after_seconds = retry_after_seconds
         self.reason = reason
-        super().__init__(
-            message or f"Quota exhausted for provider '{provider}' ({reason})."
-        )
+        super().__init__(message or f"Quota exhausted for provider '{provider}' ({reason}).")
 
 
 class UpstreamError(SourcingError):

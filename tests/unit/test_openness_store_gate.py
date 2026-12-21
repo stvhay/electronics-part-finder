@@ -739,8 +739,7 @@ def test_false_pass_rejected_for_prefix_vendor_and_generic_tokens_f2(tmp_path: P
 
         # Genuine parts still match accurately
         assert (
-            check_openness("imx219", store=store, policy="strict").verdict
-            == ConstraintVerdict.PASS
+            check_openness("imx219", store=store, policy="strict").verdict == ConstraintVerdict.PASS
         )
         assert (
             check_openness("sony,imx219", store=store, policy="strict").verdict
@@ -771,9 +770,7 @@ def test_cli_openness_check_missing_db_does_not_create_file_f5(tmp_path: Path) -
     cli = _make_cli_app()
     missing_db = tmp_path / "never_created" / "upstream.sqlite"
 
-    res = runner.invoke(
-        cli, ["openness", "check", "imx219", "--db", str(missing_db), "--json"]
-    )
+    res = runner.invoke(cli, ["openness", "check", "imx219", "--db", str(missing_db), "--json"])
     assert res.exit_code == int(ExitCode.OK)
     payload = orjson.loads(res.output)
     assert payload["ok"] is True

@@ -176,9 +176,7 @@ def parse_ibis_text(
         matches = [c for c in components if str(c.name).strip().upper() == component_name.upper()]
         if not matches:
             avail = [str(c.name) for c in components]
-            raise IbisParseError(
-                f"IBIS component {component_name!r} not found; available: {avail}"
-            )
+            raise IbisParseError(f"IBIS component {component_name!r} not found; available: {avail}")
         selected = matches[0]
 
     raw_pins = list(selected.pins or [])
@@ -205,9 +203,7 @@ def parse_ibis_text(
                 }
             )
             continue
-        group_name = _derive_diff_group(
-            p_id, pin_signal_by_id[p_id], n_id, pin_signal_by_id[n_id]
-        )
+        group_name = _derive_diff_group(p_id, pin_signal_by_id[p_id], n_id, pin_signal_by_id[n_id])
         # Ensure unique group name if multiple pairs share a stem.
         existing_groups = {g for g, _ in diff_assignments.values()}
         if group_name in existing_groups:

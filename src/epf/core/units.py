@@ -397,9 +397,7 @@ def parse_range(text: str) -> ParsedRange:
     min_value = _decimal_to_canonical_float(left_dec, text)
     max_value = _decimal_to_canonical_float(right_dec, text)
     if min_value >= max_value:
-        raise UnitParseError(
-            f"Range bounds collapse or invert after float conversion: {text!r}"
-        )
+        raise UnitParseError(f"Range bounds collapse or invert after float conversion: {text!r}")
     return ParsedRange(
         min_value=min_value,
         max_value=max_value,

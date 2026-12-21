@@ -313,9 +313,7 @@ def parse_mouser_price(
 
     # Reject explicit negative prices (including intervening currency symbols like "-$1.00").
     if text.lstrip().startswith("-") or (
-        "-" in text
-        and not text.strip().endswith("-")
-        and re.search(r"-\s*[$€£¥]?\s*\d", text)
+        "-" in text and not text.strip().endswith("-") and re.search(r"-\s*[$€£¥]?\s*\d", text)
     ):
         return None, currency
 
@@ -795,9 +793,7 @@ class MouserAdapter:
             headers_lower, "x-burstlimit-remaining", "x-ratelimit-remaining-minute"
         )
 
-        retry_after_s, retry_after_dt = parse_retry_after(
-            headers_lower.get("retry-after"), now
-        )
+        retry_after_s, retry_after_dt = parse_retry_after(headers_lower.get("retry-after"), now)
         reset_dt = parse_reset_header(headers_lower.get("x-ratelimit-reset"), now)
 
         eff_limit_day = (
@@ -808,19 +804,11 @@ class MouserAdapter:
         eff_limit_min = (
             hdr_limit_min
             if hdr_limit_min is not None
-            else (
-                prev.limit_minute
-                if prev.limit_minute is not None
-                else MOUSER_RATE_LIMIT_MINUTE
-            )
+            else (prev.limit_minute if prev.limit_minute is not None else MOUSER_RATE_LIMIT_MINUTE)
         )
 
-        base_rem_day = (
-            prev.remaining_day if prev.remaining_day is not None else eff_limit_day
-        )
-        base_rem_min = (
-            prev.remaining_minute if prev.remaining_minute is not None else eff_limit_min
-        )
+        base_rem_day = prev.remaining_day if prev.remaining_day is not None else eff_limit_day
+        base_rem_min = prev.remaining_minute if prev.remaining_minute is not None else eff_limit_min
 
         if self._minute_window_started_at is None:
             self._minute_window_started_at = now
@@ -1106,9 +1094,7 @@ class MouserAdapter:
                 )
                 if unit_dec is None:
                     continue
-                price_breaks.append(
-                    PriceBreak(qty=qty, unit_price=unit_dec, currency=currency)
-                )
+                price_breaks.append(PriceBreak(qty=qty, unit_price=unit_dec, currency=currency))
         price_breaks.sort(key=lambda b: b.qty)
 
         return [
@@ -1334,15 +1320,11 @@ class MouserAdapter:
                 elif low in ("current rating", "maximum dc current"):
                     qty = parse_quantity(attr_val)
                     if qty.dimension == "current":
-                        _add_claim(
-                            "i_rated_a", ValueType.SCALAR, {"value": qty.value, "unit": "A"}
-                        )
+                        _add_claim("i_rated_a", ValueType.SCALAR, {"value": qty.value, "unit": "A"})
                 elif low in ("maximum dc resistance", "dc resistance - max"):
                     qty = parse_quantity(_parse_mouser_ohm_text(attr_val))
                     if qty.dimension == "resistance":
-                        _add_claim(
-                            "dcr_ohm", ValueType.SCALAR, {"value": qty.value, "unit": "ohm"}
-                        )
+                        _add_claim("dcr_ohm", ValueType.SCALAR, {"value": qty.value, "unit": "ohm"})
                 elif low == "transistor polarity":
                     val_low = attr_val.lower()
                     pol = (
@@ -1381,9 +1363,7 @@ class MouserAdapter:
                 ):
                     qty = parse_quantity(attr_val)
                     if qty.dimension == "voltage":
-                        _add_claim(
-                            "v_gs_th_v", ValueType.SCALAR, {"value": qty.value, "unit": "V"}
-                        )
+                        _add_claim("v_gs_th_v", ValueType.SCALAR, {"value": qty.value, "unit": "V"})
                 elif low in ("vgs - gate-source voltage", "gate-source voltage"):
                     cleaned = attr_val.lstrip("±+- ").strip()
                     qty = parse_quantity(cleaned)
@@ -1404,9 +1384,7 @@ class MouserAdapter:
                 elif low == "switching frequency":
                     qty = parse_quantity(attr_val)
                     if qty.dimension == "frequency":
-                        _add_claim(
-                            "f_sw_hz", ValueType.SCALAR, {"value": qty.value, "unit": "Hz"}
-                        )
+                        _add_claim("f_sw_hz", ValueType.SCALAR, {"value": qty.value, "unit": "Hz"})
                 elif low == "topology":
                     _add_claim("topology", ValueType.ENUM, {"value": attr_val.lower()})
                 elif low == "input voltage":
@@ -1500,9 +1478,7 @@ class MouserAdapter:
             return [], 0
         raw_parts = sr.get("Parts")
         parts = (
-            [p for p in raw_parts if isinstance(p, Mapping)]
-            if isinstance(raw_parts, list)
-            else []
+            [p for p in raw_parts if isinstance(p, Mapping)] if isinstance(raw_parts, list) else []
         )
         num_raw = sr.get("NumberOfResult")
         total = int(num_raw) if isinstance(num_raw, int) and num_raw >= 0 else len(parts)
@@ -1525,9 +1501,7 @@ class MouserAdapter:
         keyword = request.query.strip() or (request.category.strip() if request.category else "")
         records = min(request.limit, MOUSER_MAX_RESULTS_PER_CALL)
         starting_record = (
-            int(request.cursor)
-            if (request.cursor and request.cursor.isdigit())
-            else request.offset
+            int(request.cursor) if (request.cursor and request.cursor.isdigit()) else request.offset
         )
         search_options = "InStock" if request.in_stock_only else "None"
 
@@ -1782,9 +1756,7 @@ class MouserAdapter:
                 )
                 sub_mfr_norm = canonicalize_manufacturer(sub_mfr_display)
                 sub_mpn_display = str(
-                    item.get("ManufacturerPartNumber")
-                    or item.get("MouserPartNumber")
-                    or ""
+                    item.get("ManufacturerPartNumber") or item.get("MouserPartNumber") or ""
                 ).strip()
                 if not sub_mpn_display:
                     continue

@@ -294,9 +294,7 @@ def parse_kicad_sym_text(
         try:
             loaded = orjson.loads(raw_pin_meta)
             if isinstance(loaded, dict):
-                pin_meta = {
-                    str(k): v for k, v in loaded.items() if isinstance(v, dict)
-                }
+                pin_meta = {str(k): v for k, v in loaded.items() if isinstance(v, dict)}
         except orjson.JSONDecodeError as exc:
             raise KicadSymParseError(f"Invalid epf_pin_metadata JSON property: {exc}") from exc
 
@@ -307,9 +305,7 @@ def parse_kicad_sym_text(
         or properties.get("power_sequencing_groups")
         or ""
     )
-    power_seq_groups = [
-        g.strip() for g in re.split(r"[;|,]+", seq_prop) if g.strip()
-    ]
+    power_seq_groups = [g.strip() for g in re.split(r"[;|,]+", seq_prop) if g.strip()]
 
     # Collect pins from direct children and multi-unit sub-symbols.
     # Ignore alternate DeMorgan body styles (style > 1) when style 1 exists for that unit.

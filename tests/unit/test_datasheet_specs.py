@@ -282,9 +282,7 @@ def test_conflict_retention_overlay_and_resolution(tmp_path: Path, tmp_blobs: Bl
             extractor_id="vendor-lab",
         )
         project_db.insert_claim(c_proj)
-        merged = SpecService.get_specs(
-            "ti:TPD4E05U06", global_db=global_db, project_db=project_db
-        )
+        merged = SpecService.get_specs("ti:TPD4E05U06", global_db=global_db, project_db=project_db)
         assert len(merged) == 1
         assert merged[0].scope == Scope.PROJECT
         assert merged[0].effective_claim is not None
@@ -592,9 +590,7 @@ def test_put_specs_rejects_short_and_value_mismatched_quotes(
         test_app, ["datasheet", "slice", sha, "--pages", "1-2000000000", "--json"]
     )
     assert r_huge.exit_code == 2
-    r_cap = runner.invoke(
-        test_app, ["datasheet", "slice", sha, "--pages", "1-25", "--json"]
-    )
+    r_cap = runner.invoke(test_app, ["datasheet", "slice", sha, "--pages", "1-25", "--json"])
     assert r_cap.exit_code == 2
 
 

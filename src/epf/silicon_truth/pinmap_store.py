@@ -232,9 +232,7 @@ def upsert_pinmap(db: Database, pinmap: PinMap) -> PinMap:
                 ],
             )
 
-    return updated.model_copy(
-        update={"pinmap_id": persisted_id, "created_at": persisted_created}
-    )
+    return updated.model_copy(update={"pinmap_id": persisted_id, "created_at": persisted_created})
 
 
 def _fetch_pinmap_single_db(
@@ -501,9 +499,7 @@ def sanitize_pinmap_put(
     all_seq_verified = True
     if quote_verifier is not None:
         for rule in pinmap.power_sequencing:
-            if _has_complete_citation(
-                rule.source_doc_sha256, rule.pdf_page, rule.verbatim_quote
-            ):
+            if _has_complete_citation(rule.source_doc_sha256, rule.pdf_page, rule.verbatim_quote):
                 assert rule.source_doc_sha256 is not None
                 assert rule.pdf_page is not None
                 assert rule.verbatim_quote is not None
