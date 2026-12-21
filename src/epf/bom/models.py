@@ -61,7 +61,7 @@ def contains_private_path(value: str) -> bool:
     """Return True if ``value`` looks like or embeds a private local filesystem path."""
     if not value:
         return False
-    if Path(value).is_absolute():
+    if Path(value.strip()).is_absolute():
         return True
     cleaned = _HTTP_URL_RE.sub(" ", value)
     return bool(_PRIVATE_PATH_RE.search(cleaned))

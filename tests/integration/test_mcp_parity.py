@@ -2962,3 +2962,90 @@ def test_r7_pinmap_import_adjacent_url_csv_cell_isolation(
     assert ok_res["ok"] is True
     assert ok_res["data"]["blob_sha256"] == ok_sha
     assert global_blobs.exists(ok_sha)
+
+    # Round 8: semicolon, tab, and comma delimiters all reject adjacent /NDA Files/private.pdf
+    # (including leading space) while clean public semicolon/tab CSVs import cleanly.
+    with Database(ctx["global_db_path"], read_only=True) as gdb:
+        mid_blobs = int(gdb.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+        mid_pinmaps = int(gdb.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0])
+        mid_pins = int(gdb.connection.execute("SELECT COUNT(*) FROM pin_records").fetchone()[0])
+
+    for delim, tag in ((",", "comma"), (";", "semi"), ("\t", "tab")):
+        for cell_val, vtag in (
+            ("/NDA Files/private.pdf", "plain"),
+            (" /NDA Files/private.pdf", "leadspace"),
+        ):
+            bad_delim_csv = tmp_path / f"r8_bad_{tag}_{vtag}.csv"
+            bad_delim_csv.write_text(
+                f"pin_number{delim}pin_name{delim}url{delim}vendor_link\n"
+                f"1{delim}VDD{delim}https://example.org/pinout.pdf{delim}{cell_val}\n",
+                encoding="utf-8",
+            )
+            bad_sha = hashlib.sha256(bad_delim_csv.read_bytes()).hexdigest()
+            res = orjson.loads(
+                runner.invoke(
+                    epf_app,
+                    [
+                        "pinmap",
+                        "import",
+                        "BSS138W",
+                        "--scope",
+                        "global",
+                        "--package",
+                        f"QFN-{tag}",
+                        "--format",
+                        "pinmux_csv",
+                        "--file",
+                        str(bad_delim_csv),
+                        "--project-root",
+                        str(proj_root),
+                        "--json",
+                    ],
+                ).output
+            )
+            assert res["ok"] is False, (tag, vtag)
+            assert not global_blobs.exists(bad_sha), (tag, vtag)
+
+    with Database(ctx["global_db_path"], read_only=True) as gdb:
+        assert int(gdb.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == (
+            mid_blobs
+        )
+        assert int(gdb.connection.execute("SELECT COUNT(*) FROM pinmaps").fetchone()[0]) == (
+            mid_pinmaps
+        )
+        assert int(gdb.connection.execute("SELECT COUNT(*) FROM pin_records").fetchone()[0]) == (
+            mid_pins
+        )
+
+    for delim, tag in ((";", "semi"), ("\t", "tab")):
+        good_delim_csv = tmp_path / f"r8_good_{tag}.csv"
+        good_delim_csv.write_text(
+            f"pin_number{delim}pin_name{delim}url{delim}vendor_link\n"
+            f"1{delim}VDD{delim}https://example.org/pinout.pdf{delim}https://example.org/vendor\n",
+            encoding="utf-8",
+        )
+        good_sha = hashlib.sha256(good_delim_csv.read_bytes()).hexdigest()
+        res = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "pinmap",
+                    "import",
+                    "BSS138W",
+                    "--scope",
+                    "global",
+                    "--package",
+                    f"QFN-OK-{tag}",
+                    "--format",
+                    "pinmux_csv",
+                    "--file",
+                    str(good_delim_csv),
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            ).output
+        )
+        assert res["ok"] is True, tag
+        assert res["data"]["blob_sha256"] == good_sha
+        assert global_blobs.exists(good_sha)

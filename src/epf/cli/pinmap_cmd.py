@@ -8,6 +8,7 @@ import io
 import sqlite3
 import sys
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
@@ -32,6 +33,7 @@ from epf.silicon_truth.parsers.pinmux import (
     PinmuxParseError,
     parse_pinmux_csv_text,
     parse_pinmux_xml_text,
+    prepare_pinmux_csv,
 )
 from epf.silicon_truth.pinmap_models import (
     DefectSeverity,
@@ -379,18 +381,43 @@ def pinmap_import(
                 global_blobs_dir=global_blobs_dir,
             )
             if fmt_norm == "pinmux_csv":
+                comment_lines, data_lines, delimiter = prepare_pinmux_csv(raw_text)
                 try:
-                    csv_rows = list(csv.reader(io.StringIO(raw_text)))
+                    csv_rows = list(
+                        csv.reader(io.StringIO("\n".join(data_lines)), delimiter=delimiter)
+                    )
                 except csv.Error as exc:
                     raise ValueError(f"Malformed CSV input: {exc}") from exc
                 assert_global_object_non_nda(
-                    csv_rows,
+                    [comment_lines, csv_rows],
                     label="PinMap CSV cell",
                     project_db_path=project_db_path,
                     project_blobs_dir=project_blobs_dir,
                     global_blobs_dir=global_blobs_dir,
                 )
-    except (ValueError, sqlite3.DatabaseError, OSError) as exc:
+            elif fmt_norm == "pinmux_xml":
+                try:
+                    xml_root = ET.fromstring(raw_text)
+                except ET.ParseError:
+                    xml_root = None
+                if xml_root is not None:
+                    xml_tokens: list[str] = []
+                    for elem in xml_root.iter():
+                        if elem.text:
+                            xml_tokens.append(elem.text)
+                        if elem.tail:
+                            xml_tokens.append(elem.tail)
+                        for attr_k, attr_v in elem.attrib.items():
+                            xml_tokens.append(attr_k)
+                            xml_tokens.append(attr_v)
+                    assert_global_object_non_nda(
+                        xml_tokens,
+                        label="PinMap XML node",
+                        project_db_path=project_db_path,
+                        project_blobs_dir=project_blobs_dir,
+                        global_blobs_dir=global_blobs_dir,
+                    )
+    except (PinmuxParseError, ValueError, sqlite3.DatabaseError, OSError) as exc:
         code = (
             ExitCode.CONFIG_ERROR
             if isinstance(exc, (sqlite3.DatabaseError, OSError))
