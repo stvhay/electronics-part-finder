@@ -6,7 +6,7 @@ import hashlib
 import io
 import logging
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -39,8 +39,29 @@ from epf.sourcing.jlcpcb import (
 _logger = logging.getLogger(__name__)
 _PDF_MAGIC = b"%PDF-"
 _PAGE_RANGE_RE = re.compile(r"^(\d+)(?:\s*-\s*(\d+))?$")
+_SANITIZE_FILE_URI_RE = re.compile(r"file://[^\s'\"<>)\]]+", re.IGNORECASE)
+_SANITIZE_WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s'\"<>)\]]+")
+_SANITIZE_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])~/[^\s'\"<>)\]]*")
+_SANITIZE_UNIX_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._@+-]+/)*[A-Za-z0-9._@+-]+"
+)
 DEFAULT_MAX_PAGE_SPEC_PAGES = 50
 DEFAULT_MAX_SLICE_PAGES = 20
+
+
+def _sanitize_docling_error(exc: Exception, *, max_len: int = 160) -> str:
+    """Return exception class + short path-stripped message so temp/abs paths never leak."""
+    exc_name = type(exc).__name__
+    raw = " ".join(str(exc).split())
+    if not raw:
+        return exc_name
+    cleaned = _SANITIZE_FILE_URI_RE.sub("<path>", raw)
+    cleaned = _SANITIZE_WIN_PATH_RE.sub("<path>", cleaned)
+    cleaned = _SANITIZE_TILDE_PATH_RE.sub("<path>", cleaned)
+    cleaned = _SANITIZE_UNIX_ABS_PATH_RE.sub("<path>", cleaned)
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    return f"{exc_name}: {cleaned}"
 
 
 class DatasheetError(RuntimeError):
@@ -750,7 +771,13 @@ def extract_page_tables(
 
         if backend == "docling":
             # Explicit Docling backend: convert once and propagate any errors directly.
-            docling_by_page = extract_tables_with_docling_pages(pdf_bytes, digest, uncached_pages)
+            docling_by_page = extract_tables_with_docling_pages(
+                pdf_bytes,
+                digest,
+                uncached_pages,
+                total_pages=page_count,
+                warnings_out=warnings_out,
+            )
             for pnum in uncached_pages:
                 extracted_by_page[pnum] = docling_by_page.get(pnum, [])
         else:
@@ -783,12 +810,18 @@ def extract_page_tables(
             if docling_candidate_pages and is_docling_available():
                 try:
                     docling_by_page = extract_tables_with_docling_pages(
-                        pdf_bytes, digest, docling_candidate_pages
+                        pdf_bytes,
+                        digest,
+                        docling_candidate_pages,
+                        total_pages=page_count,
+                        warnings_out=warnings_out,
                     )
                 except Exception as exc:
+                    safe_detail = _sanitize_docling_error(exc)
                     warn_msg = (
                         f"Docling auto table extraction failed on page(s) "
-                        f"{docling_candidate_pages}; retaining fallback tables: {exc}"
+                        f"{docling_candidate_pages}; retaining fallback tables "
+                        f"({safe_detail})."
                     )
                     _logger.warning(warn_msg)
                     if warnings_out is not None:
@@ -853,6 +886,35 @@ def extract_page_tables(
     for pnum in unique_pages:
         results.extend(cached_by_page.get(pnum) or extracted_by_page.get(pnum) or [])
     return results
+
+
+def render_pages_png_bytes(
+    blobs: BlobStore,
+    sha256: str,
+    page_nums: Sequence[int],
+    *,
+    dpi: int = 200,
+) -> dict[int, bytes]:
+    """Render selected 1-indexed datasheet pages to PNG bytes without DB or BlobStore writes."""
+    if dpi < 72 or dpi > 600:
+        raise ValueError(f"dpi must be between 72 and 600, got {dpi}")
+    unique_pages = sorted(set(page_nums))
+    if not unique_pages:
+        return {}
+    digest = validate_sha256(sha256)
+    pdf_bytes = blobs.read_bytes(digest)
+    doc = _open_pdf(pdf_bytes)
+    try:
+        page_count = len(doc)
+        rendered: dict[int, bytes] = {}
+        for pnum in unique_pages:
+            if pnum < 1 or pnum > page_count:
+                raise ValueError(f"Page {pnum} out of range (1..{page_count}) for {digest}.")
+            pix = doc[pnum - 1].get_pixmap(dpi=dpi)
+            rendered[pnum] = bytes(pix.tobytes("png"))
+        return rendered
+    finally:
+        doc.close()
 
 
 def slice_datasheet(

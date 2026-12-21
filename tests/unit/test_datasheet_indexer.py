@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+import sys
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +26,7 @@ from epf.silicon_truth.pdf_indexer import (
     index_datasheet,
     locate_in_datasheet,
     parse_page_spec,
+    render_pages_png_bytes,
     slice_datasheet,
 )
 from epf.silicon_truth.pdf_normalize import CORRUPTED_PDF_CMAP_FLAG
@@ -323,3 +327,81 @@ def test_slice_invalid_dpi_page_cap_and_page_out_of_range(
     too_many = list(range(1, DEFAULT_MAX_SLICE_PAGES + 2))
     with pytest.raises(ValueError, match=f"maximum allowed is {DEFAULT_MAX_SLICE_PAGES}"):
         slice_datasheet(tmp_db, tmp_blobs, sha, too_many)
+
+
+def test_fu023_docling_auto_warning_sanitizes_paths_and_internals(
+    tmp_path: Path,
+    tmp_blobs: BlobStore,
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """FU-023: Auto Docling fallback warning includes exception class & strips abs/temp paths."""
+    pdf_path = _make_clean_datasheet_pdf(tmp_path / "sanitize.pdf")
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha)
+
+    monkeypatch.setattr(pdf_indexer, "_extract_tables_pdfplumber", lambda _b, _p: [])
+    monkeypatch.setattr(pdf_indexer, "_extract_tables_pymupdf", lambda _b, _p: [])
+    monkeypatch.setattr(pdf_indexer, "is_docling_available", lambda: True)
+
+    leaked_unix = "/var/folders/ab/cd/T/epf-docling-secret99/datasheet.pdf"
+    leaked_home = "/Users/alice/private-nda/.epf/blobs/aa/secret.pdf"
+    leaked_win = r"C:\Users\alice\AppData\Local\Temp\epf-docling-win\datasheet.pdf"
+    leaked_uri = "file:///tmp/epf-docling-uri/datasheet.pdf"
+    long_tail = "X" * 300
+
+    class _LeakyConverter:
+        def convert(self, path: str) -> Any:
+            raise OSError(
+                f"Parser crash on {path}\n"
+                f"also saw {leaked_unix} and {leaked_home} and {leaked_win} and {leaked_uri} "
+                f"{long_tail}"
+            )
+
+    fake_pkg = types.ModuleType("docling")
+    fake_mod = types.ModuleType("docling.document_converter")
+    fake_mod.DocumentConverter = _LeakyConverter  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "docling", fake_pkg)
+    monkeypatch.setitem(sys.modules, "docling.document_converter", fake_mod)
+
+    with caplog.at_level(logging.WARNING, logger="epf.silicon_truth.pdf_indexer"):
+        sliced = slice_datasheet(
+            tmp_db, tmp_blobs, sha, [1], render_png=False, table_backend="auto"
+        )
+
+    assert sliced.warnings
+    warn = sliced.warnings[0]
+    assert "OSError:" in warn
+    assert "<path>" in warn
+    for leaked in (
+        leaked_unix,
+        leaked_home,
+        leaked_win,
+        leaked_uri,
+        "epf-docling-",
+        "/Users/alice",
+        "datasheet.pdf",
+        "\n",
+    ):
+        assert leaked not in warn
+    assert len(warn) < 280
+    # Logger output must also be sanitized.
+    assert any(
+        "OSError:" in rec.message and "epf-docling-" not in rec.message for rec in caplog.records
+    )
+
+
+def test_render_pages_png_bytes_read_only(
+    tmp_path: Path, tmp_blobs: BlobStore, tmp_db: Database
+) -> None:
+    pdf_path = _make_clean_datasheet_pdf(tmp_path / "render_ro.pdf")
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    before_blobs = tmp_db.connection.execute("SELECT COUNT(*) AS n FROM blobs").fetchone()
+    rendered = render_pages_png_bytes(tmp_blobs, sha, [1, 2], dpi=120)
+    after_blobs = tmp_db.connection.execute("SELECT COUNT(*) AS n FROM blobs").fetchone()
+
+    assert sorted(rendered.keys()) == [1, 2]
+    assert all(raw.startswith(b"\x89PNG\r\n\x1a\n") for raw in rendered.values())
+    assert before_blobs is not None and after_blobs is not None
+    assert int(before_blobs["n"]) == int(after_blobs["n"])

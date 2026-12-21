@@ -285,7 +285,7 @@ def _check_claim_batch_physics(db: Database, claims: Sequence[SpecClaim]) -> Non
         )
 
 
-def _infer_db_scope(db: Database) -> Scope | None:
+def infer_db_scope(db: Database) -> Scope | None:
     """Infer target scope from standard KB database paths when not explicitly supplied."""
     name = db.path.name.lower()
     parent_name = db.path.parent.name.lower()
@@ -294,6 +294,10 @@ def _infer_db_scope(db: Database) -> Scope | None:
     if name in {"kb.sqlite", "global.sqlite"}:
         return Scope.GLOBAL
     return None
+
+
+# Backwards-compatibility alias for internal callers.
+_infer_db_scope = infer_db_scope
 
 
 def _sanitize_caller_claim(claim: SpecClaim, *, expected_scope: Scope | None) -> SpecClaim:
@@ -631,6 +635,16 @@ class SpecService:
     """Service layer for quote-verified SpecClaim ingestion, retrieval, and conflict resolution."""
 
     @staticmethod
+    def prevalidate_claim(
+        claim: SpecClaim,
+        *,
+        expected_scope: Scope | None = None,
+    ) -> SpecClaim:
+        """Run pre-physics tier/scope sanitization and SI payload normalization with zero DB I/O."""
+        sanitized = _sanitize_caller_claim(claim, expected_scope=expected_scope)
+        return _normalize_claim_payload(sanitized)
+
+    @staticmethod
     def put_specs(
         claims: Sequence[SpecClaim],
         *,
@@ -644,13 +658,11 @@ class SpecService:
         if not claims:
             return SpecPutResult()
 
-        expected_scope = target_scope if target_scope is not None else _infer_db_scope(db)
-        sanitized_claims = [
-            _sanitize_caller_claim(c, expected_scope=expected_scope) for c in claims
+        expected_scope = target_scope if target_scope is not None else infer_db_scope(db)
+        # Part 1: Caller tier/scope sanitization + strict SI / Pydantic payload normalization.
+        normalized_claims = [
+            SpecService.prevalidate_claim(c, expected_scope=expected_scope) for c in claims
         ]
-
-        # Part 1: Strict SI / Pydantic payload normalization & validation.
-        normalized_claims = [_normalize_claim_payload(c) for c in sanitized_claims]
 
         # Part 2: Deterministic EE physics / sanity invariants.
         _check_claim_batch_physics(db, normalized_claims)
