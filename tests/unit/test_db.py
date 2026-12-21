@@ -23,8 +23,10 @@ from epf.core.models import (
     PcbaTier,
     PriceBreak,
     Scope,
+    SourceRef,
     SourceTier,
     SpecClaim,
+    ValueType,
     VerificationStatus,
 )
 
@@ -361,3 +363,165 @@ def test_insert_claim_rejects_model_copy_nan_bypass(
     bad = base.model_copy(update={"value_json": {"value": float("nan"), "unit": "ohm"}})
     with pytest.raises(ValueError, match="Non-finite"):
         tmp_db.insert_claim(bad)
+
+
+@pytest.mark.parametrize(
+    ("rel_tol", "abs_tol"),
+    [
+        (-1.0, 1e-18),
+        (float("nan"), 1e-18),
+        (float("inf"), 1e-18),
+        (float("-inf"), 1e-18),
+        (True, 1e-18),
+        (0.01, -1.0),
+        (0.01, float("nan")),
+        (0.01, False),
+    ],
+)
+def test_claim_tolerance_validation_happens_before_db_writes(
+    tmp_db: Database,
+    make_claim: Callable[..., SpecClaim],
+    rel_tol: object,
+    abs_tol: object,
+) -> None:
+    a = make_claim(
+        value_json={"value": 10.0, "unit": "ohm"},
+        source_tier=SourceTier.DATASHEET_VERIFIED,
+    )
+    b = make_claim(
+        value_json={"value": 20.0, "unit": "ohm"},
+        source_tier=SourceTier.DISTRIBUTOR_API,
+    )
+    tmp_db.insert_claim(a)
+    tmp_db.insert_claim(b)
+
+    # resolve_claim must reject bad tolerances before touching SQLite rows.
+    with pytest.raises(ValueError):
+        tmp_db.resolve_claim(
+            a.claim_id,
+            rel_tol=rel_tol,  # type: ignore[arg-type]
+            abs_tol=abs_tol,  # type: ignore[arg-type]
+        )
+
+    a_after = tmp_db.get_claim(a.claim_id)
+    b_after = tmp_db.get_claim(b.claim_id)
+    assert a_after is not None
+    assert b_after is not None
+    assert a_after.verification_status == VerificationStatus.UNVERIFIED
+    assert a_after.superseded_by is None
+    assert b_after.superseded_by is None
+    assert a_after.has_conflict is True
+    assert b_after.has_conflict is True
+
+    # insert_claim and get_claim_group must also reject bad tolerances before touching SQLite.
+    c = make_claim(value_json={"value": 30.0, "unit": "ohm"})
+    with pytest.raises(ValueError):
+        tmp_db.insert_claim(
+            c,
+            rel_tol=rel_tol,  # type: ignore[arg-type]
+            abs_tol=abs_tol,  # type: ignore[arg-type]
+        )
+    assert tmp_db.get_claim(c.claim_id) is None
+
+    with pytest.raises(ValueError):
+        tmp_db.get_claim_group(
+            a.subject_key,
+            a.attr_key,
+            conditions_json=a.conditions_json,
+            rel_tol=rel_tol,  # type: ignore[arg-type]
+            abs_tol=abs_tol,  # type: ignore[arg-type]
+        )
+
+
+def test_insert_claim_rejects_large_int_reversed_range_via_copy_and_construct(
+    tmp_db: Database,
+    make_claim: Callable[..., SpecClaim],
+) -> None:
+    reversed_range = {"min": 2**53 + 1, "max": 2**53, "unit": "ohm"}
+    valid = make_claim(
+        value_type=ValueType.RANGE,
+        value_json={"min": 1, "max": 2, "unit": "ohm"},
+    )
+    copied = valid.model_copy(update={"value_json": reversed_range})
+    with pytest.raises(ValueError, match="min"):
+        tmp_db.insert_claim(copied)
+    assert tmp_db.get_claim(copied.claim_id) is None
+
+    constructed = SpecClaim.model_construct(
+        claim_id="constructed-bad-range",
+        scope=Scope.GLOBAL,
+        subject_key=valid.subject_key,
+        package_code=None,
+        attr_key=valid.attr_key,
+        value_type=ValueType.RANGE,
+        value_json=reversed_range,
+        conditions_json={},
+        source_tier=SourceTier.DISTRIBUTOR_API,
+        source_ref=SourceRef(provider="test"),
+        verbatim_quote=None,
+        extractor_id="test",
+        verification_status=VerificationStatus.UNVERIFIED,
+        confidence=0.8,
+        has_conflict=False,
+        created_at=valid.created_at,
+        superseded_by=None,
+        resolution_note=None,
+    )
+    with pytest.raises(ValueError, match="min"):
+        tmp_db.insert_claim(constructed)
+    assert tmp_db.get_claim(constructed.claim_id) is None
+
+
+def test_insert_claim_persists_uniform_group_has_conflict_flags(
+    tmp_db: Database,
+    make_claim: Callable[..., SpecClaim],
+) -> None:
+    # 100 and 101.8 disagree at rel_tol=0.01; 100.9 agrees with both individually,
+    # so all 3 active rows in the group must persist uniform has_conflict = 1.
+    c1 = make_claim(value_json={"value": 100.0, "unit": "ohm"})
+    c2 = make_claim(value_json={"value": 101.8, "unit": "ohm"})
+    c3 = make_claim(value_json={"value": 100.9, "unit": "ohm"})
+
+    tmp_db.insert_claim(c1)
+    tmp_db.insert_claim(c2)
+    stored_c3 = tmp_db.insert_claim(c3)
+    assert stored_c3.has_conflict is True
+
+    rows = tmp_db.connection.execute(
+        "SELECT claim_id, has_conflict FROM spec_claims WHERE claim_id IN (?, ?, ?)",
+        (c1.claim_id, c2.claim_id, c3.claim_id),
+    ).fetchall()
+    flags_by_id = {str(r["claim_id"]): int(r["has_conflict"]) for r in rows}
+    assert [flags_by_id[c1.claim_id], flags_by_id[c2.claim_id], flags_by_id[c3.claim_id]] == [
+        1,
+        1,
+        1,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("column_type", "raw_sql_value"),
+    [
+        ("TEXT", "'bad'"),
+        ("INTEGER", "-1"),
+        ("REAL", "1.5"),
+        ("INTEGER", "NULL"),
+    ],
+)
+def test_schema_version_rejects_corrupt_values(
+    tmp_path: Path,
+    column_type: str,
+    raw_sql_value: str,
+) -> None:
+    db_path = tmp_path / "corrupt_version.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(f"CREATE TABLE schema_migrations (version {column_type})")
+    conn.execute(f"INSERT INTO schema_migrations VALUES ({raw_sql_value})")
+    conn.commit()
+    conn.close()
+
+    with (
+        Database(db_path, read_only=True) as db,
+        pytest.raises(sqlite3.DatabaseError, match="Corrupt schema_migrations version"),
+    ):
+        db.schema_version()

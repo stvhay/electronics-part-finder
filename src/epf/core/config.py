@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from pydantic import ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field, ValidationError, field_validator
 
 from epf.core.models import EpfModel
 
@@ -47,6 +47,14 @@ class EpfConfig(EpfModel):
     taxonomy_cache_ttl_seconds: int = Field(default=604800, ge=0)
     secrets: dict[str, SecretHookConfig] = Field(default_factory=dict)
     providers: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    @field_validator("epf_home", mode="after")
+    @classmethod
+    def _expand_epf_home(cls, value: Path | None) -> Path | None:
+        return value.expanduser() if value is not None else None
+
+
+_SECRET_HOOK_FIELDS: frozenset[str] = frozenset(SecretHookConfig.model_fields)
 
 
 DEFAULT_CONFIG_TOML = (
@@ -90,11 +98,28 @@ def _parse_int_env(name: str, raw: str) -> int:
         raise ConfigError(f"Invalid integer for {name}") from None
 
 
+def _sanitize_error_loc(loc: tuple[Any, ...]) -> str:
+    if not loc:
+        return "<root>"
+    segments = [str(segment) for segment in loc]
+    if segments[0] == "secrets":
+        sanitized = ["secrets"]
+        for idx, segment in enumerate(segments[1:], start=1):
+            if idx == 1:
+                sanitized.append("<redacted>")
+            elif idx == 2 and segment in _SECRET_HOOK_FIELDS:
+                sanitized.append(segment)
+            else:
+                sanitized.append("<redacted>")
+        return ".".join(sanitized)
+    return ".".join(segments)
+
+
 def _sanitize_validation_error(exc: ValidationError) -> str:
-    """Format Pydantic validation errors without echoing raw input values."""
+    """Format Pydantic validation errors without echoing raw input values or secret keys."""
     parts: list[str] = []
     for err in exc.errors(include_input=False, include_url=False):
-        loc = ".".join(str(segment) for segment in err.get("loc", ())) or "<root>"
+        loc = _sanitize_error_loc(tuple(err.get("loc", ())))
         err_type = str(err.get("type", "validation_error"))
         msg = str(err.get("msg", err_type))
         parts.append(f"{loc}: {msg}")
@@ -108,7 +133,7 @@ def load_config(
 ) -> EpfConfig:
     """Load TOML config (if present) and apply ``EPF_*`` environment variable overrides."""
     env = os.environ if environ is None else environ
-    cfg_path = resolve_config_path(env) if path is None else path
+    cfg_path = (resolve_config_path(env) if path is None else path).expanduser()
 
     raw: dict[str, Any] = {}
     if cfg_path.is_file():
@@ -120,6 +145,12 @@ def load_config(
             colno = getattr(exc, "colno", None)
             loc = f" (line {lineno}, column {colno})" if lineno is not None else ""
             raise ConfigError(f"Malformed TOML in {cfg_path}{loc}") from None
+        except UnicodeDecodeError:
+            raise ConfigError(f"Invalid UTF-8 encoding in {cfg_path}") from None
+        except ValueError:
+            raise ConfigError(f"Invalid TOML value in {cfg_path}") from None
+        except OSError:
+            raise ConfigError(f"Failed to read configuration file {cfg_path}") from None
 
     # Apply EPF_* environment variable overrides.
     if env.get("EPF_HOME"):
@@ -147,7 +178,7 @@ def load_config(
 
 def write_default_config(path: Path | None = None, *, force: bool = False) -> Path:
     """Write the default commented config TOML without overwriting unless ``force=True``."""
-    cfg_path = resolve_config_path() if path is None else path
+    cfg_path = (resolve_config_path() if path is None else path).expanduser()
     if cfg_path.exists() and not force:
         return cfg_path
     cfg_path.parent.mkdir(parents=True, exist_ok=True)

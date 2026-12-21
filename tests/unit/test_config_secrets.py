@@ -170,3 +170,60 @@ def test_resolve_secret_timeout_has_no_chained_traceback(monkeypatch: pytest.Mon
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__suppress_context__ is True
     assert marker not in str(exc_info.value)
+
+
+def test_config_redacts_unexpected_secret_keys_and_hook_names(tmp_path: Path) -> None:
+    key_marker = "SYNTHETIC_R2_0327"
+    hook_marker = "SYNTHETIC_HOOK_0327"
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f"""
+[secrets.demo]
+command = "ok"
+"{key_marker}" = true
+
+[secrets.{hook_marker}]
+command = 123
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(cfg_path, environ={})
+    msg = str(exc_info.value)
+    assert key_marker not in msg
+    assert hook_marker not in msg
+    assert "demo" not in msg
+    assert "secrets.<redacted>" in msg
+
+
+def test_config_catches_invalid_utf8_and_oversized_int(tmp_path: Path) -> None:
+    bad_utf8 = tmp_path / "bad_utf8.toml"
+    bad_utf8.write_bytes(b'[secrets.demo]\ncommand="\xff"\n')
+    with pytest.raises(ConfigError, match="UTF-8") as utf8_exc:
+        load_config(bad_utf8, environ={})
+    assert utf8_exc.value.__cause__ is None
+    assert "demo" not in str(utf8_exc.value)
+
+    huge_digits = "9" * 5000
+    bad_int = tmp_path / "bad_int.toml"
+    bad_int.write_text(f"default_limit = {huge_digits}\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="Invalid TOML value") as int_exc:
+        load_config(bad_int, environ={})
+    assert int_exc.value.__cause__ is None
+    assert "999999" not in str(int_exc.value)
+
+
+def test_config_expands_tilde_in_epf_home_and_config_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    cfg_file = cfg_dir / "config.toml"
+    cfg_file.write_text('epf_home = "~/epf-test"\n', encoding="utf-8")
+
+    cfg = load_config(Path("~/cfg/config.toml"), environ={})
+    assert cfg.epf_home == tmp_path / "epf-test"
+
+    cfg_env = load_config(cfg_file, environ={"EPF_HOME": "~/epf-env-test"})
+    assert cfg_env.epf_home == tmp_path / "epf-env-test"

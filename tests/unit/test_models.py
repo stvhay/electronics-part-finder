@@ -241,3 +241,63 @@ def test_spec_claim_rejects_non_finite_and_malformed_payloads(
             value_json=value_json,
             conditions_json=conditions_json,
         )
+
+
+def test_spec_claim_rejects_large_int_reversed_range_bounds(
+    make_claim: Callable[..., SpecClaim],
+) -> None:
+    with pytest.raises(ValidationError, match="min"):
+        make_claim(
+            value_type=ValueType.RANGE,
+            value_json={"min": 2**53 + 1, "max": 2**53, "unit": "ohm"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("rel_tol", "abs_tol"),
+    [
+        (-1.0, 1e-18),
+        (float("nan"), 1e-18),
+        (float("inf"), 1e-18),
+        (float("-inf"), 1e-18),
+        (True, 1e-18),
+        (False, 1e-18),
+        (0.01, -1e-18),
+        (0.01, float("nan")),
+        (0.01, float("inf")),
+        (0.01, True),
+    ],
+)
+def test_claim_group_rejects_invalid_tolerances(rel_tol: object, abs_tol: object) -> None:
+    with pytest.raises(ValidationError):
+        ClaimGroup(
+            subject_key="x",
+            attr_key="resistance_ohm",
+            rel_tol=rel_tol,  # type: ignore[arg-type]
+            abs_tol=abs_tol,  # type: ignore[arg-type]
+        )
+
+
+def test_claim_group_detects_non_head_pairwise_conflict(
+    make_claim: Callable[..., SpecClaim],
+) -> None:
+    # Highest-trust claim (100.9) agrees with both 100 and 101.8 at 1%,
+    # but 100 and 101.8 disagree with each other -> group must report conflict.
+    c_mid = make_claim(
+        value_json={"value": 100.9, "unit": "ohm"},
+        source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+    )
+    c_lo = make_claim(
+        value_json={"value": 100.0, "unit": "ohm"},
+        source_tier=SourceTier.DATASHEET_VERIFIED,
+    )
+    c_hi = make_claim(
+        value_json={"value": 101.8, "unit": "ohm"},
+        source_tier=SourceTier.DISTRIBUTOR_API,
+    )
+    group = ClaimGroup(
+        subject_key="x",
+        attr_key="resistance_ohm",
+        claims=[c_mid, c_lo, c_hi],
+    )
+    assert group.has_conflict is True

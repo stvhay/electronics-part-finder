@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import IntEnum, StrEnum
@@ -34,9 +35,28 @@ def _assert_finite_json(obj: Any, path: str) -> None:
 
 
 def _is_finite_number(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool):
         return False
-    return math.isfinite(float(value))
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
+
+def validate_tolerances(rel_tol: float, abs_tol: float) -> None:
+    """Validate that numeric tolerances are non-bool, finite, and non-negative."""
+    for name, val in (("rel_tol", rel_tol), ("abs_tol", abs_tol)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"{name} must be a finite non-negative number, got {val!r}")
+        try:
+            fval = float(val)
+        except OverflowError:
+            raise ValueError(
+                f"{name} must be a finite non-negative number, got {val!r}"
+            ) from None
+        if not math.isfinite(fval) or fval < 0.0:
+            raise ValueError(f"{name} must be a finite non-negative number, got {val!r}")
 
 
 def validate_spec_claim_payload(
@@ -62,7 +82,7 @@ def validate_spec_claim_payload(
             raise ValueError("range claim 'min' must be a finite number")
         if hi is not None and not _is_finite_number(hi):
             raise ValueError("range claim 'max' must be a finite number")
-        if lo is not None and hi is not None and float(lo) > float(hi):
+        if lo is not None and hi is not None and lo > hi:
             raise ValueError(f"range claim 'min' ({lo}) must be <= 'max' ({hi})")
         if "unit" in value_json and not isinstance(value_json["unit"], str):
             raise ValueError("range claim 'unit' must be a string")
@@ -402,6 +422,24 @@ class SpecClaim(EpfModel):
         )
 
 
+def _numbers_disagree(
+    a: int | float,
+    b: int | float,
+    *,
+    rel_tol: float,
+    abs_tol: float,
+) -> bool:
+    if a == b:
+        return False
+    if rel_tol == 0.0 and abs_tol == 0.0:
+        return True
+    fa = float(a)
+    fb = float(b)
+    diff = abs(fa - fb)
+    limit = max(abs_tol, rel_tol * max(abs(fa), abs(fb)))
+    return diff > limit
+
+
 def claims_disagree(
     a: SpecClaim,
     b: SpecClaim,
@@ -410,6 +448,7 @@ def claims_disagree(
     abs_tol: float = 1e-18,
 ) -> bool:
     """Return True if two claims for the same key/conditions disagree past tolerance."""
+    validate_tolerances(rel_tol, abs_tol)
     if a.value_type != b.value_type:
         return True
     va = a.value_json
@@ -419,14 +458,13 @@ def claims_disagree(
         nb = vb.get("value")
         if va.get("unit") != vb.get("unit"):
             return True
-        if isinstance(na, (int, float)) and not isinstance(na, bool) and isinstance(
-            nb, (int, float)
-        ) and not isinstance(nb, bool):
-            fa = float(na)
-            fb = float(nb)
-            diff = abs(fa - fb)
-            limit = max(abs_tol, rel_tol * max(abs(fa), abs(fb)))
-            return diff > limit
+        if (
+            isinstance(na, (int, float))
+            and not isinstance(na, bool)
+            and isinstance(nb, (int, float))
+            and not isinstance(nb, bool)
+        ):
+            return _numbers_disagree(na, nb, rel_tol=rel_tol, abs_tol=abs_tol)
         return na != nb
     if a.value_type == ValueType.RANGE:
         if va.get("unit") != vb.get("unit"):
@@ -436,15 +474,28 @@ def claims_disagree(
             bb = vb.get(bound)
             if (ba is None) != (bb is None):
                 return True
-            if ba is not None and bb is not None:
-                fa = float(ba)
-                fb = float(bb)
-                diff = abs(fa - fb)
-                limit = max(abs_tol, rel_tol * max(abs(fa), abs(fb)))
-                if diff > limit:
-                    return True
+            if ba is not None and bb is not None and _numbers_disagree(
+                ba, bb, rel_tol=rel_tol, abs_tol=abs_tol
+            ):
+                return True
         return False
     return va != vb
+
+
+def any_pair_disagrees(
+    claims: Sequence[SpecClaim],
+    rel_tol: float = 0.01,
+    abs_tol: float = 1e-18,
+) -> bool:
+    """Return True if any pair of claims disagrees past the given tolerances."""
+    validate_tolerances(rel_tol, abs_tol)
+    for idx, head in enumerate(claims):
+        if any(
+            claims_disagree(head, other, rel_tol=rel_tol, abs_tol=abs_tol)
+            for other in claims[idx + 1 :]
+        ):
+            return True
+    return False
 
 
 class ClaimGroup(EpfModel):
@@ -456,8 +507,20 @@ class ClaimGroup(EpfModel):
     attr_key: str
     conditions_json: dict[str, Any] = Field(default_factory=dict)
     claims: list[SpecClaim] = Field(default_factory=list)
-    rel_tol: float = Field(default=0.01, ge=0.0)
-    abs_tol: float = Field(default=1e-18, ge=0.0)
+    rel_tol: float = Field(default=0.01, ge=0.0, allow_inf_nan=False)
+    abs_tol: float = Field(default=1e-18, ge=0.0, allow_inf_nan=False)
+
+    @field_validator("rel_tol", "abs_tol", mode="before")
+    @classmethod
+    def _reject_bool_tolerances(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Tolerance must be a finite non-negative number, not bool")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_group_tolerances(self) -> ClaimGroup:
+        validate_tolerances(self.rel_tol, self.abs_tol)
+        return self
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -469,17 +532,11 @@ class ClaimGroup(EpfModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def has_conflict(self) -> bool:
-        """Return True if any active claim is flagged or two active claims disagree."""
+        """Return True if any active claim is flagged or any pair of active claims disagrees."""
         active = self.active_claims
         if any(c.has_conflict for c in active):
             return True
-        if len(active) < 2:
-            return False
-        head = active[0]
-        return any(
-            claims_disagree(head, other, rel_tol=self.rel_tol, abs_tol=self.abs_tol)
-            for other in active[1:]
-        )
+        return any_pair_disagrees(active, rel_tol=self.rel_tol, abs_tol=self.abs_tol)
 
     @computed_field  # type: ignore[prop-decorator]
     @property

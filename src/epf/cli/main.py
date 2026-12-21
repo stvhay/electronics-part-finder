@@ -94,7 +94,7 @@ def config_init(
     json_out = _resolve_json_output(
         json_flag=json_flag, fmt=fmt, started=started, title="epf config init"
     )
-    cfg_path = resolve_config_path()
+    cfg_path = resolve_config_path().expanduser()
     existed = cfg_path.exists()
 
     if existed and not force:
@@ -138,7 +138,7 @@ def config_init(
             )
             return
 
-    epf_home = cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()
+    epf_home = (cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()).expanduser()
     db_path = epf_home / "kb.sqlite"
     try:
         with Database(db_path) as db:
@@ -200,7 +200,7 @@ def config_doctor(
     json_out = _resolve_json_output(
         json_flag=json_flag, fmt=fmt, started=started, title="epf config doctor"
     )
-    cfg_path = resolve_config_path()
+    cfg_path = resolve_config_path().expanduser()
     warnings: list[str] = []
 
     try:
@@ -222,7 +222,7 @@ def config_doctor(
         )
         return
 
-    epf_home = cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()
+    epf_home = (cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()).expanduser()
     global_db_path = epf_home / "kb.sqlite"
     global_db_exists = global_db_path.is_file()
     global_schema_version = 0

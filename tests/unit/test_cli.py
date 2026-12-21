@@ -199,3 +199,105 @@ def test_config_doctor_corrupt_db_returns_exit_4(
     payload = orjson.loads(res.output)
     assert payload["ok"] is False
     assert payload["data"]["global_db_valid"] is False
+
+
+def test_config_doctor_redacts_unexpected_secret_key_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "SYNTHETIC_R2_0327"
+    bad_cfg = tmp_path / "config.toml"
+    bad_cfg.write_text(
+        f'[secrets.demo]\ncommand="ok"\n"{marker}"=true\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("EPF_CONFIG", str(bad_cfg))
+
+    res = runner.invoke(app, ["config", "doctor", "--json"])
+    assert res.exit_code == int(ExitCode.CONFIG_ERROR)
+    assert marker not in res.output
+    assert marker not in (res.stderr if hasattr(res, "stderr") and res.stderr else "")
+    payload = orjson.loads(res.output)
+    assert payload["ok"] is False
+    assert payload["data"]["config_valid"] is False
+    assert marker not in payload["data"]["error"]
+    assert all(marker not in w for w in payload["warnings"])
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'[secrets.demo]\ncommand="\xff"\n',
+        f"default_limit = {'9' * 5000}\n".encode(),
+    ],
+)
+def test_config_init_and_doctor_handle_invalid_utf8_and_oversized_int(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: bytes,
+) -> None:
+    bad_cfg = tmp_path / "config.toml"
+    bad_cfg.write_bytes(content)
+    monkeypatch.setenv("EPF_CONFIG", str(bad_cfg))
+
+    for subcmd in ("init", "doctor"):
+        res = runner.invoke(app, ["config", subcmd, "--json"])
+        assert res.exit_code == int(ExitCode.CONFIG_ERROR)
+        payload = orjson.loads(res.output)
+        assert payload["ok"] is False
+        assert payload["data"]["config_valid"] is False
+        assert "999999" not in payload["data"]["error"]
+
+
+def test_config_doctor_bad_schema_migrations_version_exits_4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home_path = tmp_path / "home"
+    home_path.mkdir()
+    db_path = home_path / "kb.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE schema_migrations (version TEXT)")
+    conn.execute("INSERT INTO schema_migrations VALUES ('bad')")
+    conn.commit()
+    conn.close()
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(f'epf_home = "{home_path}"\n', encoding="utf-8")
+    monkeypatch.setenv("EPF_CONFIG", str(cfg_path))
+    monkeypatch.delenv("EPF_HOME", raising=False)
+
+    res = runner.invoke(app, ["config", "doctor", "--json"])
+    assert res.exit_code == int(ExitCode.CONFIG_ERROR)
+    payload = orjson.loads(res.output)
+    assert payload["ok"] is False
+    assert payload["data"]["global_db_valid"] is False
+    assert "Corrupt schema_migrations version" in payload["data"]["error"]
+
+
+def test_config_init_and_doctor_expand_tilde_epf_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('epf_home = "~/epf-test"\n', encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("EPF_CONFIG", str(cfg_path))
+    monkeypatch.delenv("EPF_HOME", raising=False)
+    monkeypatch.chdir(workdir)
+
+    init_res = runner.invoke(app, ["config", "init", "--json"])
+    assert init_res.exit_code == 0
+    init_payload = orjson.loads(init_res.output)
+    expected_home = fake_home / "epf-test"
+    assert init_payload["data"]["epf_home"] == str(expected_home)
+    assert (expected_home / "kb.sqlite").is_file()
+    assert not (workdir / "~").exists()
+
+    doc_res = runner.invoke(app, ["config", "doctor", "--json"])
+    assert doc_res.exit_code == 0
+    doc_payload = orjson.loads(doc_res.output)
+    assert doc_payload["data"]["epf_home"] == str(expected_home)
+    assert doc_payload["data"]["global_db_exists"] is True

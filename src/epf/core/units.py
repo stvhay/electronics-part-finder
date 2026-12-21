@@ -255,12 +255,14 @@ def _decimal_to_canonical_float(value: Decimal, raw_text: str) -> float:
     if value == 0:
         return 0.0
     try:
-        fval = float(value.normalize())
+        fval = float(value)
     except (InvalidOperation, Overflow, ValueError) as exc:
         raise UnitParseError(f"Non-finite converted quantity: {raw_text!r}") from exc
     if not math.isfinite(fval):
-        raise UnitParseError(f"Non-finite converted quantity: {raw_text!r}")
-    return 0.0 if fval == 0.0 else fval
+        raise UnitParseError(f"Quantity overflows float precision: {raw_text!r}")
+    if fval == 0.0:
+        raise UnitParseError(f"Quantity underflows float precision: {raw_text!r}")
+    return fval
 
 
 def _parse_quantity_decimal(
@@ -310,7 +312,13 @@ def _parse_quantity_decimal(
 
     canonical_unit, dimension, scale, offset = _lookup_unit(raw_unit)
     try:
-        si_val = raw_val * scale + offset
+        scaled = raw_val * scale
+    except (InvalidOperation, Overflow) as exc:
+        raise UnitParseError(f"Non-finite converted quantity: {text!r}") from exc
+    if raw_val != 0 and scaled == 0:
+        raise UnitParseError(f"Quantity underflows precision: {text!r}")
+    try:
+        si_val = scaled + offset
     except (InvalidOperation, Overflow) as exc:
         raise UnitParseError(f"Non-finite converted quantity: {text!r}") from exc
     if not si_val.is_finite():
@@ -376,9 +384,15 @@ def parse_range(text: str) -> ParsedRange:
         raise UnitParseError(
             f"Range minimum ({left_dec}) must be less than maximum ({right_dec}) in {text!r}"
         )
+    min_value = _decimal_to_canonical_float(left_dec, text)
+    max_value = _decimal_to_canonical_float(right_dec, text)
+    if min_value >= max_value:
+        raise UnitParseError(
+            f"Range bounds collapse or invert after float conversion: {text!r}"
+        )
     return ParsedRange(
-        min_value=_decimal_to_canonical_float(left_dec, text),
-        max_value=_decimal_to_canonical_float(right_dec, text),
+        min_value=min_value,
+        max_value=max_value,
         unit=right_unit,
         dimension=right_dim,
     )

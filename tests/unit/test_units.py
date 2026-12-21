@@ -163,6 +163,34 @@ def test_parse_range_rejects_inverted_or_mismatched() -> None:
         parse_range("1.8 V to 500 mA")
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "1e-400 V",
+        "-1e-400 V",
+        "1e400 V",
+        "-1e400 V",
+        "1e-10000000 V",
+    ],
+)
+def test_parse_quantity_rejects_float_underflow_and_overflow(raw: str) -> None:
+    with pytest.raises(UnitParseError):
+        parse_quantity(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "1e-400 V to 2e-400 V",
+        "1e400 V to 2e400 V",
+        "1.0000000000000000001 V to 1.0000000000000000002 V",
+    ],
+)
+def test_parse_range_rejects_float_underflow_overflow_and_collapse(raw: str) -> None:
+    with pytest.raises(UnitParseError):
+        parse_range(raw)
+
+
 def test_canonical_conditions_json_sorted_and_normalized() -> None:
     c1 = canonical_conditions_json({"vgs_v": "1800 mV", "id_a": 1, "tj_c": "25 °C"})
     c2 = canonical_conditions_json({"tj_c": 25.0, "vgs_v": 1.8, "id_a": "1000 mA"})

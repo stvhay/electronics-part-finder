@@ -30,11 +30,17 @@ from epf.core.models import (
     SpecClaim,
     ValueType,
     VerificationStatus,
-    claims_disagree,
+    any_pair_disagrees,
     utc_now,
     validate_spec_claim_payload,
+    validate_tolerances,
 )
 from epf.core.units import canonical_conditions_json
+
+
+def _validate_tolerances(rel_tol: float, abs_tol: float) -> None:
+    """Validate that numeric tolerances are non-bool, finite, and non-negative."""
+    validate_tolerances(rel_tol, abs_tol)
 
 
 def resolve_epf_home(environ: Mapping[str, str] | None = None) -> Path:
@@ -326,6 +332,12 @@ class Database:
     def close(self) -> None:
         self._conn.close()
 
+    @staticmethod
+    def _validate_schema_version_value(raw: object) -> int:
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise sqlite3.DatabaseError("Corrupt schema_migrations version")
+        return raw
+
     def migrate(self) -> list[int]:
         """Apply pending schema migrations idempotently; return applied version numbers."""
         self._conn.execute(
@@ -338,7 +350,7 @@ class Database:
             """
         )
         existing = {
-            int(row["version"])
+            self._validate_schema_version_value(row["version"])
             for row in self._conn.execute("SELECT version FROM schema_migrations").fetchall()
         }
         applied: list[int] = []
@@ -361,10 +373,11 @@ class Database:
         ).fetchone()
         if row is None:
             return 0
-        vrow = self._conn.execute(
-            "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
-        ).fetchone()
-        return int(vrow["v"]) if vrow is not None else 0
+        rows = self._conn.execute("SELECT version FROM schema_migrations").fetchall()
+        if not rows:
+            return 0
+        versions = [self._validate_schema_version_value(r["version"]) for r in rows]
+        return max(versions)
 
     def upsert_family(self, family: DeviceFamily) -> DeviceFamily:
         with self._write_tx():
@@ -646,6 +659,7 @@ class Database:
         abs_tol: float = 1e-18,
     ) -> SpecClaim:
         """Insert a SpecClaim, retaining disagreements and flagging ``has_conflict``."""
+        _validate_tolerances(rel_tol, abs_tol)
         validate_spec_claim_payload(claim.value_type, claim.value_json, claim.conditions_json)
         cond_str = canonical_conditions_json(claim.conditions_json)
         norm_cond = orjson.loads(cond_str)
@@ -667,13 +681,12 @@ class Database:
             existing = [self._row_to_claim(r) for r in existing_rows]
 
             candidate = claim.model_copy(update={"conditions_json": norm_cond})
-            conflict_ids: list[str] = []
-            for other in existing:
-                if claims_disagree(candidate, other, rel_tol=rel_tol, abs_tol=abs_tol):
-                    conflict_ids.append(other.claim_id)
-
-            has_conflict = bool(conflict_ids) or claim.has_conflict
-            stored = candidate.model_copy(update={"has_conflict": has_conflict})
+            active_claims = [*existing, candidate] if candidate.is_active else list(existing)
+            group_has_conflict = any_pair_disagrees(active_claims, rel_tol, abs_tol) or bool(
+                candidate.is_active and candidate.has_conflict
+            )
+            stored_conflict = group_has_conflict if candidate.is_active else candidate.has_conflict
+            stored = candidate.model_copy(update={"has_conflict": stored_conflict})
 
             self._conn.execute(
                 """
@@ -707,12 +720,12 @@ class Database:
                 ),
             )
 
-            if conflict_ids:
-                all_ids = [*(c.claim_id for c in existing), stored.claim_id]
-                placeholders = ",".join("?" for _ in all_ids)
+            if active_claims:
+                active_ids = [c.claim_id for c in active_claims]
+                placeholders = ",".join("?" for _ in active_ids)
                 self._conn.execute(
-                    f"UPDATE spec_claims SET has_conflict = 1 WHERE claim_id IN ({placeholders})",
-                    all_ids,
+                    f"UPDATE spec_claims SET has_conflict = ? WHERE claim_id IN ({placeholders})",
+                    [int(group_has_conflict), *active_ids],
                 )
 
         return stored
@@ -734,6 +747,7 @@ class Database:
         rel_tol: float = 0.01,
         abs_tol: float = 1e-18,
     ) -> ClaimGroup:
+        _validate_tolerances(rel_tol, abs_tol)
         cond_str = canonical_conditions_json(conditions_json)
         norm_cond = orjson.loads(cond_str)
         pkg_key = package_code or ""
@@ -771,6 +785,7 @@ class Database:
         abs_tol: float = 1e-18,
     ) -> ClaimGroup:
         """Accept one claim and supersede conflicting siblings while retaining full history."""
+        _validate_tolerances(rel_tol, abs_tol)
         with self._write_tx():
             accepted_row = self._conn.execute(
                 "SELECT * FROM spec_claims WHERE claim_id = ?",
@@ -871,14 +886,7 @@ class Database:
                 group_key,
             ).fetchall()
             active_claims = [self._row_to_claim(r) for r in active_rows]
-            group_has_conflict = False
-            for idx, head in enumerate(active_claims):
-                if any(
-                    claims_disagree(head, other, rel_tol=rel_tol, abs_tol=abs_tol)
-                    for other in active_claims[idx + 1 :]
-                ):
-                    group_has_conflict = True
-                    break
+            group_has_conflict = any_pair_disagrees(active_claims, rel_tol, abs_tol)
 
             if active_claims:
                 active_ids = [c.claim_id for c in active_claims]
