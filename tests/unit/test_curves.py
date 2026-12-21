@@ -1714,3 +1714,175 @@ def test_r2_p1_5_all_four_shipped_vendor_fixtures_detect_as_manufacturer_structu
         )
         assert curve.source_vendor == expected_vendor, filename
         assert curve.source_tier == SourceTier.MANUFACTURER_STRUCTURED, filename
+
+
+# ---------------------------------------------------------------------------
+# R3 Closure Tests: P1-2 (Incomplete Separate Unit Rows) & P1-5 (Export Banner Grammar)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "bad_csv", "target_key", "expected_row"),
+    [
+        (
+            "tdk_post_header_missing_x_unit",
+            (
+                "TDK Corporation CCV Synthetic Export\n"
+                "Part Name,C1005X5R1A106M050BC\n"
+                "Temperature,25 C\n"
+                "DC Bias,Capacitance\n"
+                ",uF\n"
+                "0,10\n"
+                "3800,3.41\n"
+                "5000,3\n"
+            ),
+            "tdk:C1005X5R1A106M050BC",
+            5,
+        ),
+        (
+            "post_header_missing_y_unit",
+            "DC Bias,Capacitance\nV,\n0,10\n3.8,3.41\n5,3\n",
+            "murata:TEST",
+            2,
+        ),
+        (
+            "post_header_3col_interior_missing_selected_y_unit",
+            "DC Bias,Capacitance,Change\nV,,%\n0,10,0\n3.8,3.41,-65.9\n5,3,-70\n",
+            "murata:TEST",
+            2,
+        ),
+        (
+            "post_header_3col_leading_missing_selected_x_unit",
+            "DC Bias,Capacitance,Change\n,uF,%\n0,10,0\n3.8,3.41,-65.9\n5,3,-70\n",
+            "murata:TEST",
+            2,
+        ),
+        (
+            "standalone_3col_interior_missing_unit",
+            "V,,%\n0,10,0\n3.8,3.41,-65.9\n5,3,-70\n",
+            "murata:TEST",
+            1,
+        ),
+        (
+            "standalone_3col_leading_missing_unit",
+            ",V,uF\n0,0,10\n1,3.8,3.41\n",
+            "murata:TEST",
+            1,
+        ),
+    ],
+)
+def test_r3_p1_2_incomplete_unit_rows_rejected_with_zero_writes(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    name: str,
+    bad_csv: str,
+    target_key: str,
+    expected_row: int,
+) -> None:
+    """R3 P1-2: post-header and standalone unit rows omitting axis units raise CurveError."""
+    csv_file = tmp_path / f"{name}.csv"
+    csv_file.write_text(bad_csv, encoding="utf-8")
+
+    with pytest.raises(CurveError, match=rf"row {expected_row}\b"):
+        import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            target_key,
+            csv_file,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        )
+
+    assert list_curves(tmp_db, target_key) == []
+    assert int(tmp_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == 0
+    assert list(tmp_blobs.root.rglob("*")) == [] or all(
+        p.is_dir() for p in tmp_blobs.root.rglob("*")
+    )
+
+
+def test_r3_p1_2_pick_columns_requires_non_empty_units_when_unit_row_present() -> None:
+    """Defense-in-depth: _pick_columns never defaults to SI if unit_info omits x or y unit."""
+    from epf.silicon_truth.curves import _pick_columns
+
+    with pytest.raises(CurveError, match=r"row 5\b"):
+        _pick_columns(
+            (4, ["DC Bias", "Capacitance"]),
+            (5, ["", "uF"]),
+            fmt=CurveCsvFormat.TDK,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        )
+
+    with pytest.raises(CurveError, match=r"row 2\b"):
+        _pick_columns(
+            (1, ["DC Bias", "Capacitance", "Change"]),
+            (2, ["V", "", "%"]),
+            fmt=CurveCsvFormat.GENERIC,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        )
+
+
+def test_r3_p1_2_fully_specified_mv_uf_unit_row_evaluates_accurately(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+) -> None:
+    """Positive control: complete mV,uF unit row evaluates 3.41 uF at 3.8 V."""
+    csv_file = tmp_path / "tdk_mv_uf.csv"
+    csv_file.write_text(
+        (
+            "TDK Corporation CCV Synthetic Export\n"
+            "Part Name,C1005X5R1A106M050BC\n"
+            "Temperature,25 C\n"
+            "DC Bias,Capacitance\n"
+            "mV,uF\n"
+            "0,10\n"
+            "3800,3.41\n"
+            "5000,3\n"
+        ),
+        encoding="utf-8",
+    )
+    curve = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "tdk:C1005X5R1A106M050BC",
+        csv_file,
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+    )
+    assert curve.x_unit == "V"
+    assert curve.y_unit == "F"
+    assert evaluate_curve(curve, 3.8).value == pytest.approx(3.41e-6)
+
+
+@pytest.mark.parametrize(
+    ("name", "banner_line"),
+    [
+        ("tdk_corp_datasheet_compare", "# TDK Corporation datasheet to compare later"),
+        ("tdk_comparison_ccv_pending", "# TDK comparison with CCV pending"),
+        ("commented_tdk_ccv_export", "# TDK Corporation CCV Synthetic Export"),
+        ("murata_simsurfing_compare_later", "# Murata SimSurfing data to compare later"),
+        ("kemet_ksim_compare_later", "# KEMET K-Sim export to compare later"),
+    ],
+)
+def test_r3_p1_5_vendor_prefixed_incidental_comments_never_manufacture_trust(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    name: str,
+    banner_line: str,
+) -> None:
+    """R3 P1-5: vendor-prefixed incidental comments stay unverified with source_vendor=None."""
+    csv_file = tmp_path / f"{name}.csv"
+    csv_file.write_text(
+        f"{banner_line}\nVoltage (V),Capacitance (uF)\n0,10\n3.8,6\n",
+        encoding="utf-8",
+    )
+    curve = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        "acme:GENERIC_MLCC",
+        csv_file,
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        csv_format=CurveCsvFormat.AUTO,
+    )
+    assert curve.source_vendor is None
+    assert curve.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED

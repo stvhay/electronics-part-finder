@@ -39,9 +39,11 @@ from epf.core.models import (
 from epf.silicon_truth.curves import (
     BehavioralCurve,
     CurveCsvFormat,
+    CurveError,
     CurvePoint,
     CurveType,
     import_curve_csv,
+    list_curves,
     parse_curve_csv_text,
     upsert_curve,
 )
@@ -849,3 +851,170 @@ def test_r2_p1_5_incidental_vendor_comments_fail_strict_datasheet_verified_searc
             source="local",
         )
         assert res_strict.candidates == [], f"{mpn} should fail strict min_trust=datasheet_verified"
+
+
+def test_r3_p1_2_incomplete_unit_row_repro_and_mv_uf_control(
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    tmp_path: Path,
+) -> None:
+    """R3 P1-2 integration: ,uF post-header rejects cleanly; mV,uF evaluates 3.41 uF & FAILS."""
+    part = _seed_mlcc(
+        tmp_db,
+        manufacturer_norm="tdk",
+        manufacturer_display="TDK",
+        mpn="C1005X5R1A106M050BC",
+        base_key="tdk:C1005X5R1A106M050BC",
+        package_code="0402",
+        max_height_m=0.00055,
+        nominal_cap_f=10e-6,
+        voltage_rated_v=10.0,
+        dielectric="X5R",
+    )
+
+    bad_csv = tmp_path / "tdk_missing_x_unit.csv"
+    bad_csv.write_text(
+        (
+            "TDK Corporation CCV Synthetic Export\n"
+            "Part Name,C1005X5R1A106M050BC\n"
+            "Temperature,25 C\n"
+            "DC Bias,Capacitance\n"
+            ",uF\n"
+            "0,10\n"
+            "3800,3.41\n"
+            "5000,3\n"
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CurveError, match=r"row 5\b"):
+        import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            part.base_electrical_key,
+            bad_csv,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            csv_format=CurveCsvFormat.AUTO,
+            package_code="0402",
+        )
+
+    assert list_curves(tmp_db, part.base_electrical_key) == []
+    assert int(tmp_db.connection.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]) == 0
+    assert list(tmp_blobs.root.rglob("*")) == [] or all(
+        p.is_dir() for p in tmp_blobs.root.rglob("*")
+    )
+
+    res_strict_after_reject = search_parts(
+        tmp_db,
+        query=part.mpn_norm,
+        where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF", "max_height_m <= 0.65mm"],
+        strict=True,
+        min_trust=SourceTier.DATASHEET_VERIFIED,
+        source="local",
+    )
+    assert res_strict_after_reject.candidates == []
+
+    # Positive mV,uF control imports cleanly, evaluates 3.41 uF at 3.8 V, and FAILS >= 4.7 uF
+    good_mv_csv = tmp_path / "tdk_mv_uf.csv"
+    good_mv_csv.write_text(
+        (
+            "TDK Corporation CCV Synthetic Export\n"
+            "Part Name,C1005X5R1A106M050BC\n"
+            "Temperature,25 C\n"
+            "DC Bias,Capacitance\n"
+            "mV,uF\n"
+            "0,10\n"
+            "3800,3.41\n"
+            "5000,3\n"
+        ),
+        encoding="utf-8",
+    )
+    curve = import_curve_csv(
+        tmp_db,
+        tmp_blobs,
+        part.base_electrical_key,
+        good_mv_csv,
+        curve_type=CurveType.DC_BIAS_CAP_VS_V,
+        csv_format=CurveCsvFormat.AUTO,
+        package_code="0402",
+    )
+    assert curve.source_vendor == "tdk"
+    assert curve.source_tier == SourceTier.MANUFACTURER_STRUCTURED
+
+    res_all = search_parts(
+        tmp_db,
+        query=part.mpn_norm,
+        where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF", "max_height_m <= 0.65mm"],
+        include_failed=True,
+        min_trust=SourceTier.DATASHEET_VERIFIED,
+        source="local",
+    )
+    assert len(res_all.candidates) == 1
+    assert res_all.candidates[0].verdict == ConstraintVerdict.FAIL
+    assert res_all.candidates[0].constraint_results[0].actual_value == pytest.approx(3.41e-6)
+
+    res_strict = search_parts(
+        tmp_db,
+        query=part.mpn_norm,
+        where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF", "max_height_m <= 0.65mm"],
+        strict=True,
+        min_trust=SourceTier.DATASHEET_VERIFIED,
+        source="local",
+    )
+    assert res_strict.candidates == []
+
+
+def test_r3_p1_5_vendor_prefixed_incidental_comments_fail_strict_trust_gate(
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    tmp_path: Path,
+) -> None:
+    """R3 P1-5 integration: TDK/Murata/KEMET prefixed incidental comments yield 0 strict hits."""
+    cases = [
+        ("INC_TDK_CORP_DS", "# TDK Corporation datasheet to compare later"),
+        ("INC_TDK_CCV_PENDING", "# TDK comparison with CCV pending"),
+        ("INC_TDK_COMMENTED_EXPORT", "# TDK Corporation CCV Synthetic Export"),
+        ("INC_MURATA_COMPARE", "# Murata SimSurfing data to compare later"),
+        ("INC_KEMET_COMPARE", "# KEMET K-Sim export to compare later"),
+    ]
+
+    for mpn, banner_line in cases:
+        part = _seed_mlcc(
+            tmp_db,
+            manufacturer_norm="acme",
+            manufacturer_display="Acme",
+            mpn=mpn,
+            base_key=f"acme:{mpn}",
+            package_code="0402",
+            max_height_m=0.00055,
+            nominal_cap_f=10e-6,
+            voltage_rated_v=10.0,
+            dielectric="X5R",
+        )
+        csv_file = tmp_path / f"{mpn}.csv"
+        csv_file.write_text(
+            f"{banner_line}\nVoltage (V),Capacitance (uF)\n0,10\n3.8,6\n",
+            encoding="utf-8",
+        )
+
+        curve = import_curve_csv(
+            tmp_db,
+            tmp_blobs,
+            part.base_electrical_key,
+            csv_file,
+            curve_type=CurveType.DC_BIAS_CAP_VS_V,
+            csv_format=CurveCsvFormat.AUTO,
+            package_code="0402",
+        )
+        assert curve.source_vendor is None, mpn
+        assert curve.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED, mpn
+
+        res_strict = search_parts(
+            tmp_db,
+            query=mpn,
+            where=["capacitance_eff_f@vdc_v=3.8 >= 4.7uF", "max_height_m <= 0.65mm"],
+            strict=True,
+            min_trust=SourceTier.DATASHEET_VERIFIED,
+            source="local",
+        )
+        assert res_strict.candidates == [], f"{mpn} must yield zero strict verified candidates"

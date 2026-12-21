@@ -1150,15 +1150,18 @@ _SINGLE_LETTER_AXIS_HEADER_HINTS: frozenset[str] = frozenset({"x", "y"})
 _WORD_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 _MURATA_EXPORT_BANNER_RE = re.compile(
-    r"^(?:murata(?:\s+manufacturing(?:\s+co\.?,?\s*ltd\.?)?)?\s+)?simsurfing\b",
+    r"^(?:murata(?:\s+manufacturing(?:\s+co\.?,?\s*ltd\.?)?)?\s+)?simsurfing"
+    r"(?:\s+[\w/-]+){0,6}\s+(?:export|data|characteristic(?:s)?|curve)(?:\s+\([^()]+\))?$",
     re.IGNORECASE,
 )
 _TDK_EXPORT_BANNER_RE = re.compile(
-    r"^tdk(?:\s+corporation\b|\s+(?:.*\s)?ccv\b)",
+    r"^tdk(?:\s+corporation)?\s+(?:ccv|seat)"
+    r"(?:\s+[\w/-]+){0,6}\s+(?:export|data|characteristic(?:s)?|curve)(?:\s+\([^()]+\))?$",
     re.IGNORECASE,
 )
 _KEMET_EXPORT_BANNER_RE = re.compile(
-    r"^kemet(?:\s+electronics)?\s+k-?sim\b",
+    r"^kemet(?:\s+electronics)?\s+k-?sim"
+    r"(?:\s+[\w/-]+){0,6}\s+(?:export|data|characteristic(?:s)?|curve)(?:\s+\([^()]+\))?$",
     re.IGNORECASE,
 )
 
@@ -1293,22 +1296,29 @@ def _looks_like_partial_unit_row(cells: list[str]) -> bool:
 def _match_vendor_export_banner(row: list[str]) -> CurveCsvFormat | None:
     """Recognize an anchored vendor export banner line in preamble rows.
 
-    Only explicit export tool signatures anchored at the start of a preamble line (after
-    optional ``#`` comment prefix) match; incidental notes/comments mentioning vendor names
-    such as ``# compare against TDK later`` or ``# note: see Murata datasheet`` return None.
+    Only explicit export tool signatures matching the full-line export grammar qualify:
+    - Murata SimSurfing banners may appear as a ``#`` comment line or non-comment preamble title.
+    - TDK CCV/SEAT and KEMET K-Sim banners must appear as non-comment preamble title lines.
+    Incidental notes/comments mentioning vendor names (e.g. ``# TDK Corporation datasheet to
+    compare later`` or ``# TDK comparison with CCV pending``) return None.
     """
     non_empty = [c.strip() for c in row if c.strip()]
     if not non_empty:
         return None
     if _is_preamble_metadata_row(row):
         return None
-    if len(non_empty) == 1:
-        line = non_empty[0].lstrip("#").strip()
-    elif non_empty[0].startswith("#"):
+    is_comment = non_empty[0].startswith("#")
+    if is_comment:
         line = " ".join(non_empty).lstrip("#").strip()
+    elif len(non_empty) == 1:
+        line = non_empty[0]
     else:
         return None
     if not line:
+        return None
+    if is_comment:
+        if _MURATA_EXPORT_BANNER_RE.match(line):
+            return CurveCsvFormat.MURATA
         return None
     if _MURATA_EXPORT_BANNER_RE.match(line):
         return CurveCsvFormat.MURATA
@@ -1537,6 +1547,10 @@ def _parse_csv_table_structure(
                 unit_row = (row_num, trimmed_cells)
                 state = "AFTER_UNIT_ROW"
                 continue
+            if any(not c for c in trimmed_cells) and all(_is_pure_unit_token(c) for c in non_empty):
+                raise CurveError(
+                    f"Incomplete CSV unit row {row_num}: missing unit cell in {trimmed_cells!r}."
+                )
             if _looks_like_partial_unit_row(trimmed_cells):
                 raise CurveError(
                     f"Unknown unit token in CSV unit row {row_num}: {trimmed_cells!r}."
@@ -1558,8 +1572,12 @@ def _parse_csv_table_structure(
                     f"header width ({len(header_row[1])})."
                 )
             for cell in trimmed_cells:
-                if cell:
-                    _validate_unit_token(cell, context=f"CSV unit row {row_num}")
+                if not cell:
+                    raise CurveError(
+                        f"Incomplete CSV unit row {row_num}: missing unit cell in "
+                        f"{trimmed_cells!r}."
+                    )
+                _validate_unit_token(cell, context=f"CSV unit row {row_num}")
             unit_row = (row_num, trimmed_cells)
             state = "AFTER_UNIT_ROW"
             continue
@@ -1699,26 +1717,32 @@ def _pick_columns(
             )
         raw_ux = unit_row[x_col].strip()
         raw_uy = unit_row[y_col].strip()
-        if raw_ux:
-            ux = _validate_unit_token(raw_ux, context=f"CSV unit row {unit_row_num}")
-            if x_unit is not None and _parse_quantity_compat(
-                f"1 {x_unit}"
-            ) != _parse_quantity_compat(f"1 {ux}"):
-                raise CurveError(
-                    f"Conflicting x-axis units in header ({x_unit!r}) and unit row "
-                    f"{unit_row_num} ({ux!r})."
-                )
-            x_unit = ux
-        if raw_uy:
-            uy = _validate_unit_token(raw_uy, context=f"CSV unit row {unit_row_num}")
-            if y_unit is not None and _parse_quantity_compat(
-                f"1 {y_unit}"
-            ) != _parse_quantity_compat(f"1 {uy}"):
-                raise CurveError(
-                    f"Conflicting y-axis units in header ({y_unit!r}) and unit row "
-                    f"{unit_row_num} ({uy!r})."
-                )
-            y_unit = uy
+        if not raw_ux:
+            raise CurveError(
+                f"Incomplete CSV unit row {unit_row_num}: missing x-axis unit for column {x_col}."
+            )
+        if not raw_uy:
+            raise CurveError(
+                f"Incomplete CSV unit row {unit_row_num}: missing y-axis unit for column {y_col}."
+            )
+        ux = _validate_unit_token(raw_ux, context=f"CSV unit row {unit_row_num}")
+        if x_unit is not None and _parse_quantity_compat(f"1 {x_unit}") != _parse_quantity_compat(
+            f"1 {ux}"
+        ):
+            raise CurveError(
+                f"Conflicting x-axis units in header ({x_unit!r}) and unit row "
+                f"{unit_row_num} ({ux!r})."
+            )
+        x_unit = ux
+        uy = _validate_unit_token(raw_uy, context=f"CSV unit row {unit_row_num}")
+        if y_unit is not None and _parse_quantity_compat(f"1 {y_unit}") != _parse_quantity_compat(
+            f"1 {uy}"
+        ):
+            raise CurveError(
+                f"Conflicting y-axis units in header ({y_unit!r}) and unit row "
+                f"{unit_row_num} ({uy!r})."
+            )
+        y_unit = uy
 
     # Validate explicit resolved units against built-in axis dimensions once before sampling.
     if x_unit is not None and exp_x_dim:
