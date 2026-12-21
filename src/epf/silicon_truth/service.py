@@ -15,6 +15,7 @@ from epf.core.config import expand_user_path, load_config
 from epf.core.db import Database, resolve_epf_home, resolve_project_db_path
 from epf.core.models import CanonicalPart, Scope, SpecClaim, VerificationStatus
 from epf.silicon_truth.nda import load_merged_part
+from epf.silicon_truth.pinmap_models import PinMap
 from epf.silicon_truth.pinmap_store import get_pinmap, resolve_base_electrical_key
 from epf.silicon_truth.specs import ALLOWED_SPEC_PUT_TIERS, SpecVerificationError
 
@@ -264,13 +265,39 @@ def resolve_pinmap_put_scope(
         eff_scope = requested_scope if requested_scope is not None else Scope.GLOBAL
         if eff_scope == Scope.GLOBAL:
             _assert_no_nda_leak_in_object(
-                raw_payload,
+                {"mpn": mpn, "package": package, "payload": raw_payload},
                 label="PinMap",
                 project_db=project_db,
                 project_blobs=proj_blobs,
                 global_blobs=glob_blobs,
             )
         return eff_scope
+    finally:
+        if project_db is not None:
+            project_db.close()
+
+
+def assert_global_pinmap_non_nda(
+    pinmap: PinMap,
+    *,
+    project_db_path: Path,
+    project_blobs_dir: Path,
+    global_blobs_dir: Path,
+) -> None:
+    """Validate the complete resolved PinMap carries no private paths or project-only digests."""
+    project_db: Database | None = None
+    try:
+        if project_db_path.is_file():
+            project_db = Database(project_db_path, read_only=True)
+        proj_blobs = BlobStore(project_blobs_dir) if project_blobs_dir.is_dir() else None
+        glob_blobs = BlobStore(global_blobs_dir) if global_blobs_dir.is_dir() else None
+        _assert_no_nda_leak_in_object(
+            pinmap.model_dump(mode="json"),
+            label="PinMap",
+            project_db=project_db,
+            project_blobs=proj_blobs,
+            global_blobs=glob_blobs,
+        )
     finally:
         if project_db is not None:
             project_db.close()

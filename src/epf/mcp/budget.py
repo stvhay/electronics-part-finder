@@ -78,9 +78,10 @@ def _sanitize_value(
     obj: Any,
     *,
     max_depth: int | None,
+    max_nodes: int | None = MAX_SANITIZE_NODES,
     truncated_fields: set[str] | None,
 ) -> Any:
-    """Iteratively clone containers, strip forbidden keys, scrub data URIs, and cap depth."""
+    """Iteratively clone containers, strip forbidden keys, scrub data URIs, and cap depth/nodes."""
 
     def _scrub_str(val: str) -> str:
         if "data:image/" in val.lower():
@@ -106,12 +107,21 @@ def _sanitize_value(
     while stack:
         src, dst, depth, prefix, ancestors = stack.pop()
         if isinstance(src, dict):
+            orig_str_keys = {k for k in src if isinstance(k, str)}
             for k, v in src.items():
                 if isinstance(k, str) and k in FORBIDDEN_RAW_KEYS:
                     continue
                 if isinstance(k, str):
                     safe_k: Any = _scrub_str(k)
-                    if safe_k != k and safe_k in dst:
+                    if safe_k != k:
+                        if safe_k in dst or safe_k in orig_str_keys:
+                            suffix = 2
+                            while f"{safe_k}_{suffix}" in dst or f"{safe_k}_{suffix}" in (
+                                orig_str_keys - {k}
+                            ):
+                                suffix += 1
+                            safe_k = f"{safe_k}_{suffix}"
+                    elif safe_k in dst:
                         suffix = 2
                         while f"{safe_k}_{suffix}" in dst:
                             suffix += 1
@@ -130,7 +140,7 @@ def _sanitize_value(
                         dst[safe_k] = "[truncated: max depth exceeded]"
                         if truncated_fields is not None:
                             truncated_fields.add(kp)
-                    elif max_depth is not None and visited_containers >= MAX_SANITIZE_NODES:
+                    elif max_nodes is not None and visited_containers >= max_nodes:
                         dst[safe_k] = "[truncated: node budget exceeded]"
                         if truncated_fields is not None:
                             truncated_fields.add(kp)
@@ -155,7 +165,7 @@ def _sanitize_value(
                         dst.append("[truncated: max depth exceeded]")
                         if truncated_fields is not None:
                             truncated_fields.add(kp)
-                    elif max_depth is not None and visited_containers >= MAX_SANITIZE_NODES:
+                    elif max_nodes is not None and visited_containers >= max_nodes:
                         dst.append("[truncated: node budget exceeded]")
                         if truncated_fields is not None:
                             truncated_fields.add(kp)
@@ -171,7 +181,12 @@ def _sanitize_value(
 
 def strip_raw_keys(obj: Any) -> Any:
     """Recursively (iteratively) remove forbidden raw distributor keys and inline image URIs."""
-    return _sanitize_value(obj, max_depth=None, truncated_fields=None)
+    return _sanitize_value(
+        obj,
+        max_depth=None,
+        max_nodes=MAX_SANITIZE_NODES,
+        truncated_fields=None,
+    )
 
 
 def _try_serialized_size(payload: dict[str, Any]) -> int | None:

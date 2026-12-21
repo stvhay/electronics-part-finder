@@ -44,15 +44,15 @@ _HTTP_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Pattern matching private local paths (POSIX/Windows absolute, ~/, ../, UNC, file:/, .epf).
+# Pattern matching private local paths (POSIX/Windows absolute, ~/, ../, UNC, file:/, .epf/).
 _PRIVATE_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])file:/+[^\s'\"<>]+|"
-    r"(?:^|[\s'\"(,=|;\[<:])~[/\\][^\s'\"<>]+|"
-    r"(?:^|[\s'\"(,=|;\[<:])\.\.[/\\][^\s'\"<>]+|"
-    r"\\\\[^\s'\"<>\\]+\\[^\s'\"<>]+|"
-    r"(?:^|[\s'\"(,=|;\[<])(?:/[A-Za-z0-9._-]+){2,}|"
-    r"(?<![A-Za-z0-9_])[A-Za-z]:[/\\][^\s'\"<>]+|"
-    r"(?:^|[\s'\"(,=|;\[<:/\\])\.epf[/\\][^\s'\"<>]+)",
+    r"(?:(?<![A-Za-z0-9_])file:/+[^\s'\"`<>]+|"
+    r"(?<![A-Za-z0-9_])~[/\\][^\s'\"`<>]+|"
+    r"(?<![A-Za-z0-9._-])\.\.[/\\][^\s'\"`<>]+|"
+    r"\\\\[^\s'\"`<>\\]+\\[^\s'\"`<>]+|"
+    r"(?<![A-Za-z0-9._:/\\-])(?:/[A-Za-z0-9._-]+){2,}|"
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[/\\][^\s'\"`<>]+|"
+    r"(?<![A-Za-z0-9_])\.epf[/\\][^\s'\"`<>]+)",
     re.IGNORECASE,
 )
 

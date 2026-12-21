@@ -75,6 +75,7 @@ from epf.silicon_truth.pinmap_store import (
 )
 from epf.silicon_truth.service import (
     assert_global_claims_non_nda,
+    assert_global_pinmap_non_nda,
     is_digest_project_only,
     is_target_project_owned,
     resolve_doc_target,
@@ -1164,6 +1165,13 @@ def handle_pinmap_put(
                     to_store = merge_pinmap_overlay(existing, sanitized)
                     merged_flag = True
 
+            if resolved_scope == Scope.GLOBAL:
+                assert_global_pinmap_non_nda(
+                    to_store,
+                    project_db_path=project_db_path,
+                    project_blobs_dir=project_blobs_dir,
+                    global_blobs_dir=global_blobs_dir,
+                )
             stored = upsert_pinmap(db, to_store)
     except (ValidationError, ValueError, sqlite3.DatabaseError) as exc:
         return _error_envelope(str(exc), started=started, max_payload_bytes=max_payload_bytes)

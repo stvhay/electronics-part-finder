@@ -399,3 +399,35 @@ def test_enforce_payload_budget_branching_cycle_and_data_uri_keys() -> None:
     }
     key_bounded = enforce_payload_budget(key_env, max_bytes=4096)
     assert "data:image/" not in orjson.dumps(key_bounded).decode("utf-8").lower()
+
+
+def test_enforce_payload_budget_literal_placeholder_collision_and_strip_raw_keys_dag() -> None:
+    from epf.mcp.budget import strip_raw_keys
+
+    # Both key orders preserve both "preview" and "literal" without overwriting.
+    for data_map in (
+        {
+            "DaTa:iMaGe/png;base64,AA==": "preview",
+            "[omitted: inline image data URI]": "literal",
+        },
+        {
+            "[omitted: inline image data URI]": "literal",
+            "DaTa:iMaGe/png;base64,AA==": "preview",
+        },
+    ):
+        bounded = enforce_payload_budget(
+            {"ok": True, "data": {"metadata": data_map}, "warnings": [], "meta": {}},
+            max_bytes=4096,
+        )
+        encoded = orjson.dumps(bounded).decode("utf-8")
+        assert "data:image/" not in encoded.lower()
+        meta = bounded["data"]["metadata"]
+        assert meta["[omitted: inline image data URI]"] == "literal"
+        assert set(meta.values()) == {"literal", "preview"}
+
+    # Depth-15 shared binary DAG (2^16-1 = 65,535 paths) bounded by standalone strip_raw_keys.
+    dag: Any = {"leaf": 1}
+    for _ in range(15):
+        dag = {"l": dag, "r": dag}
+    scrubbed = strip_raw_keys(dag)
+    assert "[truncated: node budget exceeded]" in orjson.dumps(scrubbed).decode("utf-8")

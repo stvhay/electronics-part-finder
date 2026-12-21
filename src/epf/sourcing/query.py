@@ -808,6 +808,47 @@ WARN_NDA_OUTBOUND_SUPPRESSED = (
 )
 
 
+def _identifier_in_query(
+    ident: str,
+    *,
+    q_raw: str,
+    q_lower: str,
+    q_norm: str,
+    q_compact: str,
+) -> bool:
+    """Return True if ``ident`` matches ``q_raw`` as an exact or boundary-delimited identifier."""
+    raw_id = ident.strip()
+    if not raw_id:
+        return False
+    id_lower = raw_id.lower()
+    id_norm = normalize_mpn(raw_id)
+    if id_norm and q_norm and id_norm == q_norm:
+        return True
+    if id_lower == q_raw.strip(" \"'`()[]{}<>,;").lower():
+        return True
+    if len(raw_id) >= 2 and re.search(
+        rf"(?<![A-Za-z0-9]){re.escape(raw_id)}(?![A-Za-z0-9])",
+        q_raw,
+        re.IGNORECASE,
+    ):
+        return True
+    if (
+        len(id_norm) >= 2
+        and id_norm != raw_id.upper()
+        and re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(id_norm)}(?![A-Za-z0-9])",
+            q_raw,
+            re.IGNORECASE,
+        )
+    ):
+        return True
+    return (
+        (len(id_lower) >= 4 and id_lower in q_lower)
+        or (len(id_norm) >= 4 and id_norm in q_compact)
+        or (len(q_norm) >= 5 and bool(id_norm) and q_norm in id_norm)
+    )
+
+
 def query_matches_project_part(project_db: Database | None, query: str) -> bool:
     """Return True if ``query`` matches any project-scoped/NDA part or offer SKU."""
     if project_db is None or not query.strip():
@@ -824,24 +865,8 @@ def query_matches_project_part(project_db: Database | None, query: str) -> bool:
     q_raw = query.strip()
     q_unquoted = q_raw.strip(" \"'`()[]{}<>,;")
     q_lower = q_raw.lower()
-    q_unquoted_lower = q_unquoted.lower()
     q_norm = normalize_mpn(q_unquoted)
     q_compact = re.sub(r"[^A-Za-z0-9._-]+", "", q_raw).upper()
-
-    token_lowers: set[str] = set()
-    token_norms: set[str] = set()
-    for group in (
-        re.split(r"[^A-Za-z0-9._-]+", q_raw),
-        re.split(r"[^A-Za-z0-9]+", q_raw),
-        (tok.strip(" \"'`()[]{}<>,;") for tok in q_raw.split()),
-    ):
-        for tok in group:
-            if not tok:
-                continue
-            token_lowers.add(tok.lower())
-            tok_norm = normalize_mpn(tok)
-            if tok_norm:
-                token_norms.add(tok_norm)
 
     rows = project_db.connection.execute(
         """
@@ -857,26 +882,20 @@ def query_matches_project_part(project_db: Database | None, query: str) -> bool:
     for row in rows:
         r_id = str(row["part_id"]).strip()
         proj_part_ids.add(r_id)
-        r_id_lower = r_id.lower()
-        r_id_norm = normalize_mpn(r_id)
-        r_norm = str(row["mpn_norm"])
-        r_disp = str(row["mpn_display"]).strip().lower()
-        r_key = str(row["base_electrical_key"]).strip().lower()
-        if (
-            (q_norm and q_norm in (r_norm, r_id_norm))
-            or q_unquoted_lower in (r_disp, r_key, r_id_lower)
-            or (r_norm and r_norm in token_norms)
-            or (r_id_norm and r_id_norm in token_norms)
-            or (r_disp and r_disp in token_lowers)
-            or (r_key and r_key in token_lowers)
-            or (r_id_lower and r_id_lower in token_lowers)
-            or (len(r_norm) >= 4 and r_norm in q_compact)
-            or (len(r_disp) >= 4 and r_disp in q_lower)
-            or (len(r_key) >= 4 and r_key in q_lower)
-            or (len(r_id_lower) >= 4 and r_id_lower in q_lower)
-            or (len(q_norm) >= 5 and r_norm and q_norm in r_norm)
+        for ident in (
+            r_id,
+            str(row["mpn_norm"]),
+            str(row["mpn_display"]),
+            str(row["base_electrical_key"]),
         ):
-            return True
+            if _identifier_in_query(
+                ident,
+                q_raw=q_raw,
+                q_lower=q_lower,
+                q_norm=q_norm,
+                q_compact=q_compact,
+            ):
+                return True
 
     has_offers = (
         project_db.connection.execute(
@@ -892,17 +911,12 @@ def query_matches_project_part(project_db: Database | None, query: str) -> bool:
             if str(sr["part_id"]) not in proj_part_ids:
                 continue
             sku_raw = str(sr["distributor_sku"] or "").strip()
-            if not sku_raw:
-                continue
-            sku_lower = sku_raw.lower()
-            sku_norm = normalize_mpn(sku_raw)
-            if (
-                sku_lower == q_unquoted_lower
-                or sku_lower in token_lowers
-                or (sku_norm and (sku_norm == q_norm or sku_norm in token_norms))
-                or (len(sku_lower) >= 4 and sku_lower in q_lower)
-                or (len(sku_norm) >= 4 and sku_norm in q_compact)
-                or (len(q_norm) >= 5 and sku_norm and q_norm in sku_norm)
+            if sku_raw and _identifier_in_query(
+                sku_raw,
+                q_raw=q_raw,
+                q_lower=q_lower,
+                q_norm=q_norm,
+                q_compact=q_compact,
             ):
                 return True
 

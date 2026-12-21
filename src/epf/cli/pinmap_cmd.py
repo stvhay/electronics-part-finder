@@ -45,7 +45,10 @@ from epf.silicon_truth.pinmap_store import (
     upsert_pinmap,
     verify_pinmap,
 )
-from epf.silicon_truth.service import resolve_pinmap_put_scope
+from epf.silicon_truth.service import (
+    assert_global_pinmap_non_nda,
+    resolve_pinmap_put_scope,
+)
 from epf.silicon_truth.verify_symbol import (
     SymbolLoadError,
     diff_pinmaps,
@@ -368,6 +371,13 @@ def pinmap_import(
                     to_store = merge_pinmap_overlay(existing, parsed)
                     merged_flag = True
 
+            if resolved_scope == Scope.GLOBAL:
+                assert_global_pinmap_non_nda(
+                    to_store,
+                    project_db_path=project_db_path,
+                    project_blobs_dir=project_blobs_dir,
+                    global_blobs_dir=global_blobs_dir,
+                )
             stored = upsert_pinmap(db, to_store)
     except (BsdlParseError, IbisParseError, PinmuxParseError, ValidationError, ValueError) as exc:
         emit_envelope(
@@ -643,6 +653,13 @@ def pinmap_put(
                     to_store = merge_pinmap_overlay(existing, sanitized)
                     merged_flag = True
 
+            if resolved_scope == Scope.GLOBAL:
+                assert_global_pinmap_non_nda(
+                    to_store,
+                    project_db_path=project_db_path,
+                    project_blobs_dir=project_blobs_dir,
+                    global_blobs_dir=global_blobs_dir,
+                )
             stored = upsert_pinmap(db, to_store)
     except (ValidationError, ValueError) as exc:
         emit_envelope(
