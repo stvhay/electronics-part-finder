@@ -150,13 +150,10 @@ def _is_closing_single_quote(text: str, q: int, line_end: int) -> bool:
 
 
 def _is_inline_prose_slash_pair(
-    text: str, seg_start: int, slash_idx: int, after_slash: int
+    text: str, seg_start: int, slash_idx: int, after_slash: int, *, has_space: bool
 ) -> bool:
     """Detect benign EE slash notations (I/O, I/O-enabled, SCL/SDA, TX/RX) in prose."""
-    if after_slash != slash_idx + 1:
-        return False
-    seg1 = text[seg_start:slash_idx]
-    if " " not in seg1 and "\t" not in seg1:
+    if after_slash != slash_idx + 1 or not has_space:
         return False
     p = slash_idx - 1
     while p >= seg_start and text[p].isalnum():
@@ -247,6 +244,7 @@ def _has_embedded_posix_path(text: str) -> bool:
         )
 
         j = i + 1
+        seen_space = False
         paren_depth = 0
         next_i = n
         while j < n:
@@ -317,6 +315,8 @@ def _has_embedded_posix_path(text: str) -> bool:
                 if ch in _POSIX_UNQUOTED_STOP:
                     next_i = j + 1
                     break
+                if ch == " " or ch == "\t":
+                    seen_space = True
                 if ch == "(":
                     paren_depth += 1
                 elif ch == ")":
@@ -343,7 +343,7 @@ def _has_embedded_posix_path(text: str) -> bool:
                         and not text[k + 1].isspace()
                         and text[k + 1] not in _POSIX_BAD_NEXT
                     ):
-                        if _is_inline_prose_slash_pair(text, i + 1, j, k + 1):
+                        if _is_inline_prose_slash_pair(text, i + 1, j, k + 1, has_space=seen_space):
                             j = k + 1
                             continue
                         return True

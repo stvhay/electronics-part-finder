@@ -307,6 +307,8 @@ def test_contains_private_path_linear_time_no_backtracking() -> None:
         "'/s' " * 10_000,
         "'/s' / " + "a'b " * 10_000,
         "Active low /" + "(" * 5_000 + "a/b" + ")" * 5_000,
+        "Active low /CS" + " SCL/SDA" * 80_000,
+        "Active low /CS" + " I/O" * 80_000,
     ):
         t0 = time.monotonic()
         assert contains_private_path(sample) is False
