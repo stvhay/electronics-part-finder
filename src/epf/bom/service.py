@@ -23,9 +23,9 @@ from epf.core.config import ConfigError, EpfConfig, expand_user_path, load_confi
 from epf.core.db import Database, resolve_epf_home, resolve_project_db_path
 from epf.core.models import EnvelopeMeta, ExitCode, SourceTier
 from epf.openness.models import get_policy
-from epf.sourcing.base import MissingCredentialsError, ProviderAdapter
+from epf.sourcing.base import MissingCredentialsError
 from epf.sourcing.jlcpcb import JlcpcbCatalog
-from epf.sourcing.service import build_live_providers, close_providers
+from epf.sourcing.service import build_live_providers
 
 
 @dataclass
@@ -249,7 +249,6 @@ def run_part_alternates_service(
                 global_db.migrate()
                 project_db: Database | None = None
                 jlcpcb_cat: JlcpcbCatalog | None = None
-                providers: list[ProviderAdapter] = []
                 try:
                     if project_db_path.is_file():
                         project_db = Database(project_db_path, read_only=True)
@@ -266,13 +265,15 @@ def run_part_alternates_service(
                             eff_jlcpcb_cat=jlcpcb_cat,
                         )
                     )
-                    providers = build_live_providers(global_db, cfg, epf_home, source=src_norm)
                     report = find_alternates(
                         mpn,
                         global_db=global_db,
                         project_db=project_db,
                         jlcpcb_catalog=jlcpcb_cat,
-                        providers=providers,
+                        providers=None,
+                        provider_factory=lambda: build_live_providers(
+                            global_db, cfg, epf_home, source=src_norm
+                        ),
                         bom_line=matched_line,
                         where=eff_where,
                         openness_policy=eff_openness,
@@ -281,7 +282,6 @@ def run_part_alternates_service(
                         limit=limit,
                     )
                 finally:
-                    close_providers(providers)
                     if jlcpcb_cat is not None:
                         jlcpcb_cat.close()
                     if project_db is not None:

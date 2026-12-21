@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -370,6 +370,7 @@ def find_alternates(
     project_db: Database | None = None,
     jlcpcb_catalog: JlcpcbCatalog | None = None,
     providers: Sequence[ProviderAdapter] | None = None,
+    provider_factory: Callable[[], Sequence[ProviderAdapter]] | None = None,
     bom_line: BomLine | None = None,
     where: Sequence[str] = (),
     openness_policy: str | None = None,
@@ -499,47 +500,62 @@ def find_alternates(
     # ------------------------------------------------------------------------
     # Source 2: Live provider get_substitutions(mpn) (never leaks NDA parts)
     # ------------------------------------------------------------------------
-    if providers:
+    if providers or provider_factory is not None:
         if primary_is_project_nda:
             warnings.append(
                 f"NDA_ISOLATION: Skipped live provider substitution calls for "
                 f"project-scoped/NDA part {queried_mpn!r}."
             )
         else:
-            for prov in providers:
-                try:
-                    sub_res = prov.get_substitutions(queried_mpn)
-                except MissingCredentialsError as exc:
-                    degraded = True
-                    warnings.append(f"MISSING_CREDENTIALS ({prov.provider_name}): {exc}")
-                    continue
-                except QuotaExhaustedError as exc:
-                    degraded = True
-                    warnings.append(f"RATE_LIMIT_EXHAUSTED ({prov.provider_name}): {exc}")
-                    continue
-                except PartNotFoundError as exc:
-                    degraded = True
-                    warnings.append(f"PART_NOT_FOUND ({prov.provider_name}): {exc}")
-                    continue
-                except (UpstreamError, SourcingError, httpx.HTTPError) as exc:
-                    degraded = True
-                    warnings.append(f"UPSTREAM_ERROR ({prov.provider_name}): {exc}")
-                    continue
+            factory_created: list[ProviderAdapter] = []
+            try:
+                if providers:
+                    active_providers: Sequence[ProviderAdapter] = providers
+                elif provider_factory is not None:
+                    factory_created = list(provider_factory())
+                    active_providers = factory_created
+                else:
+                    active_providers = ()
 
-                warnings.extend(sub_res.warnings)
-                for sub in sub_res.substitutes:
-                    cand = _candidate_from_substitute(
-                        prov.provider_name,
-                        sub,
-                        fallback_category=primary_category,
-                        global_db=global_db,
-                        project_db=project_db,
-                        jlcpcb_catalog=jlcpcb_catalog,
-                    )
-                    _record_source(
-                        cand.part.mpn_norm, cand.part.manufacturer_norm, prov.provider_name
-                    )
-                    raw_candidates.append(cand)
+                for prov in active_providers:
+                    try:
+                        sub_res = prov.get_substitutions(queried_mpn)
+                    except MissingCredentialsError as exc:
+                        degraded = True
+                        warnings.append(f"MISSING_CREDENTIALS ({prov.provider_name}): {exc}")
+                        continue
+                    except QuotaExhaustedError as exc:
+                        degraded = True
+                        warnings.append(f"RATE_LIMIT_EXHAUSTED ({prov.provider_name}): {exc}")
+                        continue
+                    except PartNotFoundError as exc:
+                        degraded = True
+                        warnings.append(f"PART_NOT_FOUND ({prov.provider_name}): {exc}")
+                        continue
+                    except (UpstreamError, SourcingError, httpx.HTTPError) as exc:
+                        degraded = True
+                        warnings.append(f"UPSTREAM_ERROR ({prov.provider_name}): {exc}")
+                        continue
+
+                    warnings.extend(sub_res.warnings)
+                    for sub in sub_res.substitutes:
+                        cand = _candidate_from_substitute(
+                            prov.provider_name,
+                            sub,
+                            fallback_category=primary_category,
+                            global_db=global_db,
+                            project_db=project_db,
+                            jlcpcb_catalog=jlcpcb_catalog,
+                        )
+                        _record_source(
+                            cand.part.mpn_norm, cand.part.manufacturer_norm, prov.provider_name
+                        )
+                        raw_candidates.append(cand)
+            finally:
+                for prov in factory_created:
+                    close_fn = getattr(prov, "close", None)
+                    if callable(close_fn):
+                        close_fn()
 
     # ------------------------------------------------------------------------
     # Source 3: Local KB (global_db + project_db overlay) parametric neighbors

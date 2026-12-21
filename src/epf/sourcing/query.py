@@ -822,13 +822,31 @@ def query_matches_project_part(project_db: Database | None, query: str) -> bool:
         return False
 
     q_raw = query.strip()
+    q_unquoted = q_raw.strip(" \"'`()[]{}<>,;")
     q_lower = q_raw.lower()
-    q_norm = normalize_mpn(q_raw)
-    token_norms = {
-        tok_norm
-        for tok in re.split(r"[\s,;]+", q_raw)
-        if len(tok) >= 3 and (tok_norm := normalize_mpn(tok))
-    }
+    q_unquoted_lower = q_unquoted.lower()
+    q_norm = normalize_mpn(q_unquoted)
+    q_compact = re.sub(r"[\s,;\"'`()\[\]{}<>]+", "", q_raw).upper()
+
+    token_lowers: set[str] = set()
+    token_norms: set[str] = set()
+    for tok in re.split(r"[\s,;\"'`()\[\]{}<>]+", q_raw):
+        if not tok:
+            continue
+        token_lowers.add(tok.lower())
+        if len(tok) >= 3:
+            tok_norm = normalize_mpn(tok)
+            if tok_norm:
+                token_norms.add(tok_norm)
+        if ":" in tok:
+            for sub in tok.split(":"):
+                if not sub:
+                    continue
+                token_lowers.add(sub.lower())
+                if len(sub) >= 3:
+                    sub_norm = normalize_mpn(sub)
+                    if sub_norm:
+                        token_norms.add(sub_norm)
 
     rows = project_db.connection.execute(
         """
@@ -848,8 +866,13 @@ def query_matches_project_part(project_db: Database | None, query: str) -> bool:
         r_key = str(row["base_electrical_key"]).strip().lower()
         if (
             (q_norm and q_norm == r_norm)
-            or q_lower in (r_disp, r_key)
-            or (len(r_norm) >= 4 and r_norm in token_norms)
+            or q_unquoted_lower in (r_disp, r_key)
+            or (r_norm and r_norm in token_norms)
+            or (r_disp and r_disp in token_lowers)
+            or (r_key and r_key in token_lowers)
+            or (len(r_norm) >= 4 and r_norm in q_compact)
+            or (len(r_disp) >= 4 and r_disp in q_lower)
+            or (len(r_key) >= 4 and r_key in q_lower)
             or (len(q_norm) >= 5 and q_norm in r_norm)
         ):
             return True
@@ -862,11 +885,25 @@ def query_matches_project_part(project_db: Database | None, query: str) -> bool:
     )
     if has_offers and proj_part_ids:
         sku_rows = project_db.connection.execute(
-            "SELECT part_id FROM distributor_offers WHERE UPPER(distributor_sku) = UPPER(?)",
-            (q_raw,),
+            "SELECT part_id, distributor_sku FROM distributor_offers"
         ).fetchall()
-        if any(str(r["part_id"]) in proj_part_ids for r in sku_rows):
-            return True
+        for sr in sku_rows:
+            if str(sr["part_id"]) not in proj_part_ids:
+                continue
+            sku_raw = str(sr["distributor_sku"] or "").strip()
+            if not sku_raw:
+                continue
+            sku_lower = sku_raw.lower()
+            sku_norm = normalize_mpn(sku_raw)
+            if (
+                sku_lower == q_unquoted_lower
+                or sku_lower in token_lowers
+                or (sku_norm and (sku_norm == q_norm or sku_norm in token_norms))
+                or (len(sku_lower) >= 4 and sku_lower in q_lower)
+                or (len(sku_norm) >= 4 and sku_norm in q_compact)
+                or (len(q_norm) >= 5 and sku_norm and q_norm in sku_norm)
+            ):
+                return True
 
     return False
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import sys
 import time
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import unquote, urlparse
 
 import typer
 
@@ -40,6 +42,7 @@ from epf.silicon_truth.pdf_indexer import (
 )
 from epf.silicon_truth.service import (
     assert_global_claims_non_nda,
+    is_digest_project_only,
     is_target_project_owned,
     parse_claims_json_bytes,
     resolve_doc_target,
@@ -297,11 +300,86 @@ def datasheet_fetch_cmd(
                 fetch_target = part.primary_datasheet_url
                 linked_part = part
 
+        pre_store_validator = None
+        if target_scope == Scope.GLOBAL:
+            g_db_path, g_blobs_dir = _resolve_global_paths()
+            p_db_path = resolve_project_db_path(project_root)
+            p_blobs_dir = resolve_project_blobs_dir(project_root)
+            proj_blobs_probe = BlobStore(p_blobs_dir) if p_blobs_dir.is_dir() else None
+            glob_blobs_probe = BlobStore(g_blobs_dir) if g_blobs_dir.is_dir() else None
+            _ = g_db_path
+
+            src_text = str(fetch_target).strip()
+            lower_src = src_text.lower()
+            if not lower_src.startswith(("http://", "https://")):
+                local_candidate = (
+                    Path(unquote(urlparse(src_text).path))
+                    if lower_src.startswith("file://")
+                    else Path(src_text)
+                )
+                resolved_local = local_candidate.expanduser().resolve()
+                proj_dir_resolved = p_db_path.parent.resolve()
+                proj_blobs_resolved = p_blobs_dir.resolve()
+                if (
+                    ".epf" in resolved_local.parts
+                    or resolved_local.is_relative_to(proj_dir_resolved)
+                    or resolved_local.is_relative_to(proj_blobs_resolved)
+                ):
+                    raise ValueError(
+                        "Refusing to copy project-local NDA PDF into global storage; "
+                        "use --scope project or 'epf part promote --confirm-public'."
+                    )
+                if resolved_local.is_file():
+                    ro_proj: Database | None = None
+                    try:
+                        if p_db_path.is_file():
+                            ro_proj = Database(p_db_path, read_only=True)
+                        hasher = hashlib.sha256()
+                        with resolved_local.open("rb") as fh:
+                            for chunk in iter(lambda: fh.read(65536), b""):
+                                hasher.update(chunk)
+                        if is_digest_project_only(
+                            hasher.hexdigest(),
+                            project_db=ro_proj,
+                            project_blobs=proj_blobs_probe,
+                            global_blobs=glob_blobs_probe,
+                        ):
+                            raise ValueError(
+                                "Refusing to copy project-local NDA PDF into global storage; "
+                                "use --scope project or 'epf part promote --confirm-public'."
+                            )
+                    finally:
+                        if ro_proj is not None:
+                            ro_proj.close()
+                fetch_target = resolved_local
+
+            def _cli_pre_store_global_check(digest_hex: str) -> None:
+                ro_check: Database | None = None
+                try:
+                    if p_db_path.is_file():
+                        ro_check = Database(p_db_path, read_only=True)
+                    if is_digest_project_only(
+                        digest_hex,
+                        project_db=ro_check,
+                        project_blobs=proj_blobs_probe,
+                        global_blobs=glob_blobs_probe,
+                    ):
+                        raise ValueError(
+                            "Refusing to copy project-local NDA PDF into global storage; "
+                            "use --scope project or 'epf part promote --confirm-public'."
+                        )
+                finally:
+                    if ro_check is not None:
+                        ro_check.close()
+
+            pre_store_validator = _cli_pre_store_global_check
+
         sha256, size_bytes, rel_path = fetch_datasheet(
             fetch_target,
             target_blobs,
             db=target_db,
             scope=target_scope,
+            pre_store_validator=pre_store_validator,
         )
 
         if mpn is not None:
@@ -338,8 +416,8 @@ def datasheet_fetch_cmd(
             title=title,
             exit_code=ExitCode.CONFIG_ERROR,
         )
-    except DatasheetFetchError as exc:
-        is_net = "Failed to download" in str(exc)
+    except (ValueError, DatasheetFetchError) as exc:
+        is_net = isinstance(exc, DatasheetFetchError) and "Failed to download" in str(exc)
         code = ExitCode.UPSTREAM_ERROR if is_net else ExitCode.USAGE_ERROR
         _fail(str(exc), started=started, json_out=json_out, title=title, exit_code=code)
     finally:
@@ -837,6 +915,12 @@ def spec_put_cmd(
             default_scope=eff_scope,
         )
         if eff_scope == Scope.GLOBAL:
+            p_blobs_dir = resolve_project_blobs_dir(project_root)
+            eff_proj_blobs = (
+                project_blobs
+                if project_blobs is not None
+                else (BlobStore(p_blobs_dir) if p_blobs_dir.is_dir() else None)
+            )
             assert_global_claims_non_nda(
                 parsed_claims,
                 target_is_project_owned=(
@@ -844,7 +928,7 @@ def spec_put_cmd(
                     or is_target_project_owned(target, project_db=project_db)
                 ),
                 project_db=project_db,
-                project_blobs=project_blobs,
+                project_blobs=eff_proj_blobs,
                 global_blobs=target_blobs,
             )
         eff_category = category or (part.category if part is not None else None)

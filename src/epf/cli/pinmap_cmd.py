@@ -503,9 +503,12 @@ def pinmap_put(
         ),
     ],
     scope: Annotated[
-        str,
-        typer.Option("--scope", help="Storage scope: global or project (NDA overlay)."),
-    ] = "global",
+        str | None,
+        typer.Option(
+            "--scope",
+            help="Optional storage scope: global or project (auto-detected if omitted).",
+        ),
+    ] = None,
     project_root: Annotated[
         Path | None,
         typer.Option(
@@ -531,7 +534,6 @@ def pinmap_put(
     title = "epf pinmap put"
     json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
     resolved_scope = _parse_scope(scope, started=started, json_out=json_out, title=title)
-    assert resolved_scope is not None
 
     if not file_path.is_file():
         msg = f"JSON payload file does not exist: {file_path}"

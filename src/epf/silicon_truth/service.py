@@ -200,14 +200,24 @@ def resolve_pinmap_put_scope(
 
         eff_scope = requested_scope if requested_scope is not None else Scope.GLOBAL
         if eff_scope == Scope.GLOBAL:
-            pins = raw_payload.get("pins")
-            if isinstance(pins, list):
-                for pin in pins:
-                    if not isinstance(pin, dict):
-                        continue
-                    doc_sha = pin.get("source_doc_sha256")
-                    if isinstance(doc_sha, str) and is_digest_project_only(
-                        doc_sha,
+            stack: list[tuple[str | None, Any]] = [(None, raw_payload)]
+            while stack:
+                key_name, node = stack.pop()
+                if isinstance(node, dict):
+                    for k, v in node.items():
+                        stack.append((str(k), v))
+                elif isinstance(node, list):
+                    for item in node:
+                        stack.append((key_name, item))
+                elif isinstance(node, str):
+                    if contains_private_path(node):
+                        raise ValueError(
+                            "Cannot write global PinMap containing a private/NDA path."
+                        )
+                    if (
+                        key_name == "source_doc_sha256" or is_sha256_hex(node)
+                    ) and is_digest_project_only(
+                        node,
                         project_db=project_db,
                         project_blobs=proj_blobs,
                         global_blobs=glob_blobs,

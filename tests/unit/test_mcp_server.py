@@ -333,3 +333,39 @@ def test_symbol_verify_blank_min_trust_over_mcp_returns_structured_error(
     assert payload is not None
     assert payload["ok"] is False
     assert "min_trust" in payload["data"]["error"]
+
+
+def test_enforce_payload_budget_deep_nesting_returns_bounded_envelope() -> None:
+    for depth in (253, 600):
+        nested: dict[str, Any] = {"leaf": "ok"}
+        for idx in range(depth):
+            nested = {f"l{idx}": nested}
+        envelope = {
+            "ok": True,
+            "data": nested,
+            "warnings": [],
+            "meta": {"schema_version": "1", "timing_ms": 1},
+        }
+        bounded = enforce_payload_budget(envelope, max_bytes=4096)
+        raw = orjson.dumps(bounded, option=orjson.OPT_SORT_KEYS)
+        assert len(raw) <= 4096
+        assert bounded["ok"] is True
+        assert bounded["data"]["truncated"] is True
+
+
+def test_enforce_payload_budget_scrubs_inline_image_data_uris() -> None:
+    envelope = {
+        "ok": True,
+        "data": {
+            "pinmap": {
+                "metadata": {"preview": "data:image/png;base64,AA=="},
+                "note": "prefix data:image/svg+xml;base64,PHN2Zz4= suffix",
+            }
+        },
+        "warnings": [],
+        "meta": {"schema_version": "1"},
+    }
+    bounded = enforce_payload_budget(envelope, max_bytes=4096)
+    encoded = orjson.dumps(bounded).decode("utf-8")
+    assert "data:image/" not in encoded.lower()
+    assert bounded["data"]["pinmap"]["metadata"]["preview"] == "[omitted: inline image data URI]"

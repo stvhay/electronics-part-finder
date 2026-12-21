@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from pydantic import ValidationError
 
@@ -481,39 +482,71 @@ def handle_datasheet_locate(
                 else:
                     eff_scope = explicit_scope if explicit_scope is not None else Scope.GLOBAL
 
-                # Guard against copying local project/NDA PDFs into global storage.
-                resolved_local_url: Path | None = None
-                if url is not None and url.strip():
-                    raw_url = url.strip()
-                    if not raw_url.lower().startswith(("http://", "https://")):
-                        resolved_local_url = _resolve_project_file(raw_url, eff_root).resolve()
-                        if eff_scope == Scope.GLOBAL:
-                            proj_dir_resolved = p_path.parent.resolve()
-                            proj_blobs_resolved = p_blobs_dir.resolve()
-                            if (
-                                ".epf" in resolved_local_url.parts
-                                or resolved_local_url.is_relative_to(proj_dir_resolved)
-                                or resolved_local_url.is_relative_to(proj_blobs_resolved)
+                # Guard against copying local project/NDA PDFs or project-only HTTP blobs
+                # into global storage.
+                def _validate_global_fetch_src(raw_source: str | Path) -> Path | None:
+                    src_text = str(raw_source).strip()
+                    lower_src = src_text.lower()
+                    if lower_src.startswith(("http://", "https://")):
+                        return None
+                    if lower_src.startswith("file://"):
+                        local_candidate = Path(unquote(urlparse(src_text).path))
+                    else:
+                        local_candidate = Path(src_text)
+                    resolved = _resolve_project_file(str(local_candidate), eff_root).resolve()
+                    if eff_scope == Scope.GLOBAL:
+                        proj_dir_resolved = p_path.parent.resolve()
+                        proj_blobs_resolved = p_blobs_dir.resolve()
+                        if (
+                            ".epf" in resolved.parts
+                            or resolved.is_relative_to(proj_dir_resolved)
+                            or resolved.is_relative_to(proj_blobs_resolved)
+                        ):
+                            raise ValueError(
+                                "Refusing to copy project-local NDA PDF into global storage; "
+                                "use scope='project' or 'epf part promote --confirm-public'."
+                            )
+                        if resolved.is_file():
+                            hasher = hashlib.sha256()
+                            with resolved.open("rb") as fh:
+                                for chunk in iter(lambda: fh.read(65536), b""):
+                                    hasher.update(chunk)
+                            if is_digest_project_only(
+                                hasher.hexdigest(),
+                                project_db=ro_proj_db,
+                                project_blobs=proj_blobs_probe,
+                                global_blobs=glob_blobs_probe,
                             ):
                                 raise ValueError(
-                                    "Refusing to copy project-local NDA PDF into global storage; "
-                                    "use scope='project' or 'epf part promote --confirm-public'."
+                                    "Refusing to copy project-local NDA PDF into global "
+                                    "storage; use scope='project' or "
+                                    "'epf part promote --confirm-public'."
                                 )
-                            if resolved_local_url.is_file():
-                                digest_hex = hashlib.sha256(
-                                    resolved_local_url.read_bytes()
-                                ).hexdigest()
-                                if is_digest_project_only(
-                                    digest_hex,
-                                    project_db=ro_proj_db,
-                                    project_blobs=proj_blobs_probe,
-                                    global_blobs=glob_blobs_probe,
-                                ):
-                                    raise ValueError(
-                                        "Refusing to copy project-local NDA PDF into global "
-                                        "storage; use scope='project' or "
-                                        "'epf part promote --confirm-public'."
-                                    )
+                    return resolved
+
+                def _pre_store_global_check(digest_hex: str) -> None:
+                    ro_check: Database | None = None
+                    try:
+                        if p_path.is_file():
+                            ro_check = Database(p_path, read_only=True)
+                        if is_digest_project_only(
+                            digest_hex,
+                            project_db=ro_check,
+                            project_blobs=BlobStore(p_blobs_dir) if p_blobs_dir.is_dir() else None,
+                            global_blobs=BlobStore(g_blobs_dir) if g_blobs_dir.is_dir() else None,
+                        ):
+                            raise ValueError(
+                                "Refusing to copy project-local NDA PDF into global "
+                                "storage; use scope='project' or "
+                                "'epf part promote --confirm-public'."
+                            )
+                    finally:
+                        if ro_check is not None:
+                            ro_check.close()
+
+                resolved_local_url: Path | None = None
+                if url is not None and url.strip():
+                    resolved_local_url = _validate_global_fetch_src(url.strip())
             finally:
                 if ro_proj_db is not None:
                     ro_proj_db.close()
@@ -550,7 +583,30 @@ def handle_datasheet_locate(
                     )
                 linked_part = load_merged_part(target, global_db=target_db, project_db=project_db)
                 if fetch_src is None and linked_part is not None:
-                    fetch_src = linked_part.primary_datasheet_url
+                    fallback_url = linked_part.primary_datasheet_url
+                    if fallback_url is not None and fallback_url.strip():
+                        if eff_scope == Scope.GLOBAL:
+                            ro_proj_fb: Database | None = None
+                            try:
+                                if p_path.is_file():
+                                    ro_proj_fb = Database(p_path, read_only=True)
+                                ro_proj_db = ro_proj_fb
+                                proj_blobs_probe = (
+                                    BlobStore(p_blobs_dir) if p_blobs_dir.is_dir() else None
+                                )
+                                glob_blobs_probe = (
+                                    BlobStore(g_blobs_dir) if g_blobs_dir.is_dir() else None
+                                )
+                                fb_local = _validate_global_fetch_src(fallback_url.strip())
+                                fetch_src = (
+                                    fb_local if fb_local is not None else fallback_url.strip()
+                                )
+                            finally:
+                                ro_proj_db = None
+                                if ro_proj_fb is not None:
+                                    ro_proj_fb.close()
+                        else:
+                            fetch_src = fallback_url.strip()
                 if fetch_src is None:
                     raise ValueError(
                         f"Cannot locate or fetch datasheet for {target!r}; "
@@ -561,6 +617,9 @@ def handle_datasheet_locate(
                     target_blobs,
                     db=target_db,
                     scope=eff_scope,
+                    pre_store_validator=(
+                        _pre_store_global_check if eff_scope == Scope.GLOBAL else None
+                    ),
                 )
                 if linked_part is not None:
                     target_db.upsert_part(
@@ -812,6 +871,12 @@ def handle_spec_put(
             default_scope=eff_scope,
         )
         if eff_scope == Scope.GLOBAL:
+            _, p_blobs_dir = resolve_project_store_paths(eff_root)
+            eff_proj_blobs = (
+                proj_blobs_for_check
+                if proj_blobs_for_check is not None
+                else (BlobStore(p_blobs_dir) if p_blobs_dir.is_dir() else None)
+            )
             assert_global_claims_non_nda(
                 parsed_claims,
                 target_is_project_owned=(
@@ -819,7 +884,7 @@ def handle_spec_put(
                     or is_target_project_owned(target, project_db=project_db)
                 ),
                 project_db=project_db,
-                project_blobs=proj_blobs_for_check,
+                project_blobs=eff_proj_blobs,
                 global_blobs=target_blobs,
             )
         eff_category = category or (part.category if part is not None else None)

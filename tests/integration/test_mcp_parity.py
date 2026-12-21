@@ -1421,3 +1421,401 @@ def test_finding14_write_cli_mcp_parity(tmp_path: Path, monkeypatch: pytest.Monk
     )
     assert cli_pm["data"]["pinmap"]["content_hash"] == mcp_pm["data"]["pinmap"]["content_hash"]
     assert cli_pm["warnings"] == mcp_pm["warnings"]
+
+
+def test_r2_findings_1_2_nda_queries_and_explicit_alternates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from epf.sourcing.query import WARN_NDA_OUTBOUND_SUPPRESSED, search_parts
+
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    proj_root: Path = ctx["proj_root"]
+    marker_file: Path = ctx["marker_file"]
+
+    # Append a Mouser secret hook to verify both DigiKey and Mouser stay untouched.
+    cfg_path = tmp_path / "cfg" / "config.toml"
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    cfg_path.write_text(
+        cfg_text
+        + "[secrets.mouser_api_key]\n"
+        + f"command = \"sh -c 'echo hit >> {marker_file}; echo SYNTH'\"\n",
+        encoding="utf-8",
+    )
+
+    # Seed a project-local SKU on the NDA part.
+    with Database(ctx["proj_db_path"]) as pdb:
+        nda_part = pdb.find_part_by_mpn("qualcommnda", "NDA-MODEM-9000")
+        assert nda_part is not None
+        nda_key = nda_part.base_electrical_key
+        pdb.upsert_offer(
+            DistributorOffer(
+                provider="digikey",
+                distributor_sku="PRIVATE-4711",
+                part_id=nda_part.part_id,
+                packaging_type=PackagingType.CT,
+                stock_qty=10,
+                price_breaks=[PriceBreak(qty=1, unit_price=Decimal("99.00"))],
+                fetched_at=FIXED_NOW,
+            )
+        )
+
+    factory_calls: list[str] = []
+    search_calls: list[str] = []
+
+    class _Recorder:
+        provider_name = "digikey"
+
+        def search(self, req: Any) -> Any:
+            search_calls.append(req.query)
+            raise AssertionError("Must not call live search for project identifier")
+
+        def close(self) -> None:
+            pass
+
+    def _factory() -> list[_Recorder]:
+        factory_calls.append("hit")
+        return [_Recorder()]
+
+    # Finding #1: quoted MPN, contextual key, and contextual SKU in filtered auto search.
+    with (
+        Database(ctx["global_db_path"]) as gdb,
+        Database(ctx["proj_db_path"], read_only=True) as pdb,
+    ):
+        for q in (
+            '"NDA-MODEM-9000"',
+            f"{nda_key} modem",
+            "PRIVATE-4711 modem",
+        ):
+            res = search_parts(
+                gdb,
+                project_db=pdb,
+                query=q,
+                category="capacitors",
+                source="auto",
+                provider_factory=cast(Any, _factory),
+            )
+            assert WARN_NDA_OUTBOUND_SUPPRESSED in res.warnings
+
+    assert factory_calls == []
+    assert search_calls == []
+
+    # Finding #2: explicit alternates for project MPN/key/SKU never invoke credential resolvers.
+    for src in ("digikey", "mouser"):
+        for ident in ("NDA-MODEM-9000", nda_key, "PRIVATE-4711"):
+            alt = handle_part_alternates(
+                mpn=ident,
+                source=src,
+                default_project_root=proj_root,
+            )
+            assert alt["ok"] is True
+            assert any("NDA_ISOLATION" in w for w in alt["warnings"])
+    assert not marker_file.exists()
+
+
+def test_r2_findings_3_4_5_pinmap_datasheet_and_spec_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    proj_root: Path = ctx["proj_root"]
+    with Database(ctx["proj_db_path"], read_only=True) as pdb:
+        nda_part = pdb.find_part_by_mpn("qualcommnda", "NDA-MODEM-9000")
+        assert nda_part is not None
+        nda_sha = nda_part.primary_datasheet_sha256
+        assert nda_sha is not None
+    nda_blob_path = BlobStore(proj_root / ".epf" / "blobs").get_path(nda_sha)
+    nda_pdf_bytes = nda_blob_path.read_bytes()
+
+    # Finding #3: root-level and power_sequencing[] project-only citations rejected globally.
+    base_pin = [
+        {
+            "pin_number": "1",
+            "pin_name": "VDD",
+            "direction": "power_in",
+            "source_tier": "datasheet_llm_unverified",
+        }
+    ]
+    pm_root_cite = {
+        "pin_count": 1,
+        "primary_source_tier": "datasheet_llm_unverified",
+        "source_doc_sha256": nda_sha,
+        "pins": base_pin,
+    }
+    pm_seq_cite = {
+        "pin_count": 1,
+        "primary_source_tier": "datasheet_llm_unverified",
+        "pins": base_pin,
+        "power_sequencing": [
+            {
+                "rail_name": "VDD_NDA",
+                "order_index": 0,
+                "source_doc_sha256": nda_sha,
+                "verbatim_quote": "CONFIDENTIAL SEQ",
+            }
+        ],
+    }
+    for idx, payload in enumerate((pm_root_cite, pm_seq_cite)):
+        mcp_res = handle_pinmap_put(
+            mpn="BSS138W",
+            package="SOT-323",
+            scope="global",
+            pinmap=payload,
+            default_project_root=proj_root,
+        )
+        assert mcp_res["ok"] is False
+        pm_file = tmp_path / f"pm_leak_{idx}.json"
+        pm_file.write_text(json.dumps(payload), encoding="utf-8")
+        cli_res = orjson.loads(
+            runner.invoke(
+                epf_app,
+                [
+                    "pinmap",
+                    "put",
+                    "BSS138W",
+                    "--package",
+                    "SOT-323",
+                    "--scope",
+                    "global",
+                    "--file",
+                    str(pm_file),
+                    "--project-root",
+                    str(proj_root),
+                    "--json",
+                ],
+            ).output
+        )
+        assert cli_res["ok"] is False
+    assert (
+        handle_pinmap_get(
+            mpn="BSS138W",
+            package="SOT-323",
+            scope="global",
+            default_project_root=proj_root,
+        )["ok"]
+        is False
+    )
+
+    # Finding #4a: global part whose primary_datasheet_url points to a project blob path.
+    with Database(ctx["global_db_path"]) as gdb:
+        pub = gdb.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="ti",
+                manufacturer_display="TI",
+                mpn_norm="PUB-FALLBACK-1",
+                mpn_display="PUB-FALLBACK-1",
+                base_electrical_key="ti:PUB-FALLBACK-1",
+                category="ic",
+                package_code="SOIC-8",
+                primary_datasheet_url=str(nda_blob_path),
+            )
+        )
+        assert pub.part_id
+    loc_fb = handle_datasheet_locate(
+        target="PUB-FALLBACK-1",
+        query="CONFIDENTIAL",
+        fetch_if_missing=True,
+        scope="global",
+        default_project_root=proj_root,
+    )
+    assert loc_fb["ok"] is False
+    assert not BlobStore(ctx["home"] / "blobs").exists(nda_sha)
+
+    # Finding #4b: mocked HTTP response returning confidential project-only PDF bytes.
+    class _FakeResponse:
+        content = nda_pdf_bytes
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _FakeHttpClient:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        def get(self, url: str, headers: Any = None) -> _FakeResponse:
+            _ = (url, headers)
+            return _FakeResponse()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("epf.silicon_truth.pdf_indexer.httpx.Client", _FakeHttpClient)
+    loc_http = handle_datasheet_locate(
+        target="PUB-FALLBACK-1",
+        query="CONFIDENTIAL",
+        url="https://example.invalid/mirror.pdf",
+        fetch_if_missing=True,
+        scope="global",
+        default_project_root=proj_root,
+    )
+    assert loc_http["ok"] is False
+    assert not BlobStore(ctx["home"] / "blobs").exists(nda_sha)
+
+    # Finding #5: .epf/blobs/ contains private PDF WITHOUT .epf/local.sqlite.
+    blobs_only_proj = tmp_path / "blobs_only_proj"
+    blobs_only_proj.mkdir()
+    BlobStore(blobs_only_proj / ".epf" / "blobs").put_bytes(nda_pdf_bytes)
+    assert not (blobs_only_proj / ".epf" / "local.sqlite").exists()
+
+    claim_payload = [
+        {
+            "attr_key": "vbat_max_v",
+            "value_type": "scalar",
+            "value_json": {"value": 4.5, "unit": "V"},
+            "source_tier": "datasheet_verified",
+            "source_ref": {"source_doc_sha256": nda_sha, "page_num": 1},
+            "verbatim_quote": "Vbat max = 4.5 V",
+            "extractor_id": "r2-test",
+        }
+    ]
+    mcp_spec = handle_spec_put(
+        target="BSS138W",
+        scope="global",
+        claims=claim_payload,
+        default_project_root=blobs_only_proj,
+    )
+    cli_spec = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "spec",
+                "put",
+                "BSS138W",
+                "--scope",
+                "global",
+                "--claims",
+                json.dumps(claim_payload),
+                "--project-root",
+                str(blobs_only_proj),
+                "--json",
+            ],
+        ).output
+    )
+    assert mcp_spec["ok"] is False
+    assert cli_spec["ok"] is False
+    with Database(ctx["global_db_path"], read_only=True) as gdb_check:
+        row = gdb_check.connection.execute(
+            "SELECT 1 FROM spec_claims WHERE attr_key = 'vbat_max_v'"
+        ).fetchone()
+        assert row is None
+
+
+def test_r2_findings_7_8_9_10_pin_identity_data_uri_cli_defaults_and_openness_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _seed_workspace(tmp_path, monkeypatch)
+    proj_root: Path = ctx["proj_root"]
+
+    # Findings #7 & #8: oversized errata preserves pin_number/pin_name; data:image URI scrubbed.
+    with Database(ctx["global_db_path"]) as gdb:
+        gdb.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="acme",
+                manufacturer_display="Acme",
+                mpn_norm="HUGE-ERRATA-1",
+                mpn_display="HUGE-ERRATA-1",
+                base_electrical_key="acme:HUGE-ERRATA-1",
+                category="ic",
+                package_code="QFN-1",
+            )
+        )
+        upsert_pinmap(
+            gdb,
+            PinMap(
+                scope=Scope.GLOBAL,
+                base_electrical_key="acme:HUGE-ERRATA-1",
+                package_code="QFN-1",
+                pin_count=1,
+                primary_source_tier=SourceTier.DATASHEET_VERIFIED,
+                metadata={"preview": "data:image/png;base64,AA=="},
+                pins=[
+                    PinRecord(
+                        pin_number="A1",
+                        pin_name="SENS_OUT",
+                        direction=PinDirection.OUT,
+                        source_tier=SourceTier.DATASHEET_VERIFIED,
+                        errata_notes=["E" * 90_000],
+                    )
+                ],
+            ),
+        )
+    pm_env = handle_pinmap_get(
+        mpn="HUGE-ERRATA-1",
+        package="QFN-1",
+        default_project_root=proj_root,
+    )
+    assert pm_env["ok"] is True
+    assert pm_env["data"]["pin_returned"] == 1
+    assert pm_env["data"]["next_pin_offset"] is None
+    assert pm_env["data"]["pins"][0]["pin_number"] == "A1"
+    assert pm_env["data"]["pins"][0]["pin_name"] == "SENS_OUT"
+    assert "data:image/" not in orjson.dumps(pm_env).decode("utf-8").lower()
+
+    # Finding #9: omitted scope on project-owned target succeeds for both CLI and MCP.
+    pm_proj_payload = {
+        "pin_count": 1,
+        "primary_source_tier": "datasheet_llm_unverified",
+        "pins": [
+            {
+                "pin_number": "1",
+                "pin_name": "NDA_IO",
+                "direction": "bidir",
+                "source_tier": "datasheet_llm_unverified",
+            }
+        ],
+    }
+    pm_proj_file = tmp_path / "pm_proj_omit_scope.json"
+    pm_proj_file.write_text(json.dumps(pm_proj_payload), encoding="utf-8")
+    cli_pm_omit = orjson.loads(
+        runner.invoke(
+            epf_app,
+            [
+                "pinmap",
+                "put",
+                "NDA-MODEM-9000",
+                "--package",
+                "LGA-40",
+                "--file",
+                str(pm_proj_file),
+                "--project-root",
+                str(proj_root),
+                "--json",
+            ],
+        ).output
+    )
+    mcp_pm_omit = handle_pinmap_put(
+        mpn="NDA-MODEM-9000",
+        package="LGA-40",
+        pinmap=pm_proj_payload,
+        default_project_root=proj_root,
+    )
+    assert cli_pm_omit["ok"] is True
+    assert mcp_pm_omit["ok"] is True
+    assert cli_pm_omit["data"]["pinmap"]["scope"] == "project"
+    assert mcp_pm_omit["data"]["pinmap"]["scope"] == "project"
+    assert (
+        cli_pm_omit["data"]["pinmap"]["content_hash"]
+        == mcp_pm_omit["data"]["pinmap"]["content_hash"]
+    )
+
+    # Finding #10: openness sync cache_dir honors TOML epf_home over distinct XDG_DATA_HOME.
+    toml_home = tmp_path / "toml_sync_home"
+    xdg_home = tmp_path / "xdg_sync_home"
+    xdg_home.mkdir()
+    sync_cfg = tmp_path / "sync_config.toml"
+    sync_cfg.write_text(f'epf_home = "{toml_home}"\n', encoding="utf-8")
+    monkeypatch.setenv("EPF_CONFIG", str(sync_cfg))
+    monkeypatch.delenv("EPF_HOME", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_home))
+
+    captured: dict[str, Path] = {}
+
+    def _fake_sync(selected: Any, cache_dir: Path, store: Any) -> dict[str, Any]:
+        _ = (selected, store)
+        captured["cache_dir"] = cache_dir
+        return {}
+
+    monkeypatch.setattr("epf.cli.openness_cmd.sync_upstream_repos", _fake_sync)
+    sync_res = orjson.loads(runner.invoke(epf_app, ["openness", "sync", "--json"]).output)
+    assert sync_res["ok"] is True
+    assert Path(sync_res["data"]["db_path"]) == toml_home / "openness" / "upstream.sqlite"
+    assert Path(sync_res["data"]["cache_dir"]) == toml_home / "openness" / "repos"
+    assert captured["cache_dir"] == toml_home / "openness" / "repos"

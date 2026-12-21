@@ -14,8 +14,7 @@ import typer
 from pydantic import ValidationError
 
 from epf.cli.output import emit_envelope, should_emit_json
-from epf.core.config import ConfigError
-from epf.core.db import resolve_epf_home
+from epf.core.config import ConfigError, resolve_effective_epf_home
 from epf.core.models import ConstraintVerdict, EnvelopeMeta, ExitCode, OpennessClass
 from epf.openness.gate import check_openness
 from epf.openness.indexers import sync_upstream_repos
@@ -123,8 +122,26 @@ def openness_sync(
         )
         return
 
-    target_cache = cache_dir if cache_dir is not None else resolve_epf_home() / "openness" / "repos"
-    target_db = db_path if db_path is not None else resolve_openness_db_path()
+    try:
+        target_cache = (
+            cache_dir
+            if cache_dir is not None
+            else resolve_effective_epf_home() / "openness" / "repos"
+        )
+        target_db = db_path if db_path is not None else resolve_openness_db_path()
+    except (ConfigError, RuntimeError) as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        msg = str(exc) if isinstance(exc, ConfigError) else "Unable to resolve EPF home path"
+        emit_envelope(
+            {"error": msg},
+            ok=False,
+            warnings=[msg],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_out,
+            title="epf openness sync",
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+        return
     try:
         with OpennessStore(target_db) as store:
             synced = sync_upstream_repos(selected, target_cache, store)

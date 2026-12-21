@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import copy
+import re
 from typing import Any
 
 import orjson
@@ -10,6 +10,31 @@ import orjson
 DEFAULT_MAX_PAYLOAD_BYTES = 65_536
 MIN_MAX_PAYLOAD_BYTES = 4_096
 MAX_MAX_PAYLOAD_BYTES = 524_288
+MAX_JSON_DEPTH = 32
+
+_DATA_IMAGE_URI_RE = re.compile(r"data:image/[^\s\"'<>]*", re.IGNORECASE)
+_DATA_IMAGE_PLACEHOLDER = "[omitted: inline image data URI]"
+
+_PROTECTED_IDENTITY_KEYS: frozenset[str] = frozenset(
+    {
+        "pin_number",
+        "pin_name",
+        "ball_coord",
+        "mpn",
+        "mpn_norm",
+        "base_electrical_key",
+        "package_code",
+        "scope",
+        "pin_total",
+        "pin_offset",
+        "pin_returned",
+        "pin_limit",
+        "pins_truncated",
+        "next_pin_offset",
+        "truncated",
+        "truncated_fields",
+    }
+)
 
 FORBIDDEN_RAW_KEYS: frozenset[str] = frozenset(
     {
@@ -48,19 +73,80 @@ _SHRINKABLE_TEXT_KEYS: tuple[str, ...] = (
 )
 
 
-def strip_raw_keys(obj: Any) -> Any:
-    """Recursively remove forbidden raw distributor payload keys from dicts/lists."""
+def _sanitize_value(
+    obj: Any,
+    *,
+    max_depth: int | None,
+    truncated_fields: set[str] | None,
+) -> Any:
+    """Iteratively clone containers, strip forbidden keys, scrub data URIs, and cap depth."""
+
+    def _scrub_str(val: str) -> str:
+        if "data:image/" in val.lower():
+            return _DATA_IMAGE_URI_RE.sub(_DATA_IMAGE_PLACEHOLDER, val)
+        return val
+
+    if isinstance(obj, str):
+        return _scrub_str(obj)
+    if not isinstance(obj, (dict, list, tuple)):
+        return obj
+
     if isinstance(obj, dict):
-        return {
-            k: strip_raw_keys(v)
-            for k, v in obj.items()
-            if not (isinstance(k, str) and k in FORBIDDEN_RAW_KEYS)
-        }
-    if isinstance(obj, list):
-        return [strip_raw_keys(item) for item in obj]
-    if isinstance(obj, tuple):
-        return [strip_raw_keys(item) for item in obj]
-    return obj
+        root: Any = {}
+        stack: list[tuple[Any, Any, int, str]] = [(obj, root, 0, "")]
+    else:
+        root = []
+        stack = [(obj, root, 0, "")]
+
+    while stack:
+        src, dst, depth, prefix = stack.pop()
+        if isinstance(src, dict):
+            for k, v in src.items():
+                if isinstance(k, str) and k in FORBIDDEN_RAW_KEYS:
+                    continue
+                kp = f"{prefix}.{k}" if prefix else str(k)
+                if isinstance(v, str):
+                    dst[k] = _scrub_str(v)
+                elif isinstance(v, (dict, list, tuple)):
+                    if max_depth is not None and depth + 1 > max_depth:
+                        dst[k] = "[truncated: max depth exceeded]"
+                        if truncated_fields is not None:
+                            truncated_fields.add(kp)
+                    else:
+                        child: Any = {} if isinstance(v, dict) else []
+                        dst[k] = child
+                        stack.append((v, child, depth + 1, kp))
+                else:
+                    dst[k] = v
+        else:
+            for idx, item in enumerate(src):
+                kp = f"{prefix}[{idx}]"
+                if isinstance(item, str):
+                    dst.append(_scrub_str(item))
+                elif isinstance(item, (dict, list, tuple)):
+                    if max_depth is not None and depth + 1 > max_depth:
+                        dst.append("[truncated: max depth exceeded]")
+                        if truncated_fields is not None:
+                            truncated_fields.add(kp)
+                    else:
+                        child = {} if isinstance(item, dict) else []
+                        dst.append(child)
+                        stack.append((item, child, depth + 1, kp))
+                else:
+                    dst.append(item)
+    return root
+
+
+def strip_raw_keys(obj: Any) -> Any:
+    """Recursively (iteratively) remove forbidden raw distributor keys and inline image URIs."""
+    return _sanitize_value(obj, max_depth=None, truncated_fields=None)
+
+
+def _try_serialized_size(payload: dict[str, Any]) -> int | None:
+    try:
+        return len(orjson.dumps(payload, option=orjson.OPT_SORT_KEYS))
+    except (TypeError, ValueError, RecursionError):
+        return None
 
 
 def _serialized_size(payload: dict[str, Any]) -> int:
@@ -130,6 +216,12 @@ def _truncate_any_longest_string(obj: Any, *, max_len: int, truncated_fields: se
 
     def _walk(node: Any, prefix: str) -> Any:
         nonlocal changed
+        if isinstance(node, str):
+            if len(node) > max_len:
+                truncated_fields.add(prefix or "text")
+                changed = True
+                return node[:max_len] + "...[truncated]"
+            return node
         if isinstance(node, dict):
             out: dict[str, Any] = {}
             for k, v in node.items():
@@ -204,11 +296,13 @@ def _trim_large_dicts(obj: Any, *, max_keys: int, truncated_fields: set[str]) ->
     def _walk(node: Any, prefix: str) -> Any:
         nonlocal changed
         if isinstance(node, dict):
-            if prefix and len(node) > max_keys:
+            protected = [k for k in sorted(node.keys()) if k in _PROTECTED_IDENTITY_KEYS]
+            other = [k for k in sorted(node.keys()) if k not in _PROTECTED_IDENTITY_KEYS]
+            if prefix and len(other) > max_keys:
                 changed = True
                 truncated_fields.add(prefix)
-                keys = sorted(node.keys())[:max_keys]
-                return {k: _walk(node[k], f"{prefix}.{k}") for k in keys}
+                keep_keys = protected + other[:max_keys]
+                return {k: _walk(node[k], f"{prefix}.{k}") for k in keep_keys}
             out: dict[str, Any] = {}
             for k, v in node.items():
                 if k in ("truncated", "truncated_fields"):
@@ -264,11 +358,15 @@ def enforce_payload_budget(
             f"got {max_bytes}"
         )
 
-    cleaned: dict[str, Any] = strip_raw_keys(copy.deepcopy(envelope))
-    if _serialized_size(cleaned) <= max_bytes:
-        return cleaned
-
     truncated_fields: set[str] = set()
+    cleaned: dict[str, Any] = _sanitize_value(
+        envelope, max_depth=MAX_JSON_DEPTH, truncated_fields=truncated_fields
+    )
+    if truncated_fields:
+        _mark_truncated(cleaned, truncated_fields, max_bytes)
+    size = _try_serialized_size(cleaned)
+    if size is not None and size <= max_bytes:
+        return cleaned
 
     # Phase 1: shrink known verbose text fields progressively.
     for max_len in (2000, 1000, 400, 160):
@@ -279,7 +377,8 @@ def enforce_payload_budget(
             )
         if truncated_fields:
             _mark_truncated(cleaned, truncated_fields, max_bytes)
-        if _serialized_size(cleaned) <= max_bytes:
+        size = _try_serialized_size(cleaned)
+        if size is not None and size <= max_bytes:
             return cleaned
 
     # Phase 2: halve the largest shrinkable lists until within budget.
@@ -290,27 +389,30 @@ def enforce_payload_budget(
         if not _truncate_largest_list(data, truncated_fields=truncated_fields):
             break
         _mark_truncated(cleaned, truncated_fields, max_bytes)
-        if _serialized_size(cleaned) <= max_bytes:
+        size = _try_serialized_size(cleaned)
+        if size is not None and size <= max_bytes:
             return cleaned
 
-    # Phase 3: shrink any remaining long strings anywhere in data.
+    # Phase 3: shrink any remaining long strings anywhere in data (including list elements).
     for max_len in (500, 200, 80, 32):
         data = cleaned.get("data")
         if not isinstance(data, dict):
             break
         if _truncate_any_longest_string(data, max_len=max_len, truncated_fields=truncated_fields):
             _mark_truncated(cleaned, truncated_fields, max_bytes)
-        if _serialized_size(cleaned) <= max_bytes:
+        size = _try_serialized_size(cleaned)
+        if size is not None and size <= max_bytes:
             return cleaned
 
-    # Phase 3b: trim oversized nested dicts (e.g., huge metadata maps).
+    # Phase 3b: trim oversized nested dicts (preserving identity keys).
     for max_keys in (16, 4, 0):
         data = cleaned.get("data")
         if not isinstance(data, dict):
             break
         if _trim_large_dicts(data, max_keys=max_keys, truncated_fields=truncated_fields):
             _mark_truncated(cleaned, truncated_fields, max_bytes)
-        if _serialized_size(cleaned) <= max_bytes:
+        size = _try_serialized_size(cleaned)
+        if size is not None and size <= max_bytes:
             return cleaned
 
     # Phase 4: empty the largest remaining shrinkable lists so the envelope stays valid JSON.
@@ -321,11 +423,13 @@ def enforce_payload_budget(
         if not _drop_list_to_empty(data, truncated_fields=truncated_fields):
             break
         _mark_truncated(cleaned, truncated_fields, max_bytes)
-        if _serialized_size(cleaned) <= max_bytes:
+        size = _try_serialized_size(cleaned)
+        if size is not None and size <= max_bytes:
             return cleaned
 
     # Final fallback: strictly bounded metadata and constant-size emergency envelope guarantee.
-    if _serialized_size(cleaned) > max_bytes:
+    size = _try_serialized_size(cleaned)
+    if size is None or size > max_bytes:
         raw_meta = cleaned.get("meta")
         schema_ver = str(raw_meta.get("schema_version", "1")) if isinstance(raw_meta, dict) else "1"
         fallback_fields = _cap_truncated_fields(truncated_fields or {"data"}, max_items=8)
@@ -341,7 +445,8 @@ def enforce_payload_budget(
             ],
             "meta": {"schema_version": schema_ver},
         }
-    if _serialized_size(cleaned) > max_bytes:
+    size = _try_serialized_size(cleaned)
+    if size is None or size > max_bytes:
         cleaned = {
             "ok": bool(cleaned.get("ok", False)),
             "data": {"truncated": True, "truncated_fields": ["data"]},
