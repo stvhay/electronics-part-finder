@@ -1,0 +1,86 @@
+{
+  "itemserviceresult": {
+    "metadata": {
+      "totalResults": 1,
+      "page": 1
+    },
+    "data": [
+      {
+        "PartList": [
+          {
+            "partNum": "TPS62840DLCR",
+            "itemId": "ARW-100001",
+            "manufacturer": {
+              "mfrName": "Texas Instruments"
+            },
+            "desc": "60nA Quiescent Current 750mA Step-Down Converter",
+            "packageType": "VSON-8",
+            "lifeCycleStatus": "Active",
+            "rohs": "Compliant",
+            "dataSheetUrl": "https://example.invalid/datasheets/tps62840.pdf",
+            "InvOrg": {
+              "webSites": [
+                {
+                  "sources": [
+                    {
+                      "currency": "USD",
+                      "sourceParts": [
+                        {
+                          "sourcePartId": "ARROW-TPS62840DLCR-TR",
+                          "packType": "Tape & Reel",
+                          "minOrderQuantity": 3000,
+                          "multQty": 3000,
+                          "leadTime": "12 Weeks",
+                          "buyUrl": "https://example.invalid/arrow/tps62840dlcr",
+                          "Availability": [
+                            {
+                              "fohQty": 12000
+                            }
+                          ],
+                          "Prices": {
+                            "resaleList": [
+                              {
+                                "minQty": 3000,
+                                "price": "1.1200",
+                                "currency": "USD"
+                              },
+                              {
+                                "minQty": 9000,
+                                "price": "0.9800",
+                                "currency": "USD"
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "crossReferences": [
+              {
+                "partNum": "TPS62841DLCR",
+                "manufacturer": "Texas Instruments",
+                "type": "pin_compatible",
+                "desc": "750mA Step-Down Converter variant",
+                "sourcePartId": "ARROW-TPS62841DLCR-TR",
+                "unitPrice": "1.18",
+                "inStock": 4500
+              },
+              {
+                "partNum": "TPS62841DLCR",
+                "manufacturer": "Texas Instruments",
+                "type": "pin_compatible",
+                "desc": "750mA Step-Down Converter variant",
+                "sourcePartId": "ARROW-TPS62841DLCR-CT",
+                "unitPrice": "1.45",
+                "inStock": 800
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

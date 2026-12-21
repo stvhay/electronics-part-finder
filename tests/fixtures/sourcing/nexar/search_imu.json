@@ -1,0 +1,70 @@
+{
+  "data": {
+    "supSearchMpn": {
+      "hits": 1,
+      "results": [
+        {
+          "part": {
+            "mpn": "BMI270",
+            "shortDescription": "6-axis low-power IMU",
+            "manufacturer": {
+              "name": "Bosch Sensortec"
+            },
+            "category": {
+              "name": "IMUs"
+            },
+            "bestDatasheet": {
+              "url": "https://example.invalid/datasheets/bmi270.pdf"
+            },
+            "specs": [
+              {
+                "attribute": {
+                  "name": "Case/Package",
+                  "shortname": "case_package"
+                },
+                "displayValue": "LGA-14"
+              },
+              {
+                "attribute": {
+                  "name": "Lifecycle Status",
+                  "shortname": "lifecyclestatus"
+                },
+                "displayValue": "Production"
+              }
+            ],
+            "sellers": [
+              {
+                "company": {
+                  "name": "Mouser"
+                },
+                "offers": [
+                  {
+                    "sku": "262-BMI270",
+                    "inventoryLevel": 2400,
+                    "moq": 1,
+                    "orderMultiple": 1,
+                    "factoryLeadDays": 56,
+                    "packaging": "Cut Tape",
+                    "clickUrl": "https://example.invalid/nexar/bmi270",
+                    "prices": [
+                      {
+                        "quantity": 1,
+                        "price": 2.95,
+                        "currency": "USD"
+                      },
+                      {
+                        "quantity": 100,
+                        "price": 2.15,
+                        "currency": "USD"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

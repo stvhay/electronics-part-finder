@@ -1,0 +1,81 @@
+{
+  "data": {
+    "supMultiMatch": [
+      {
+        "hits": 1,
+        "parts": [
+          {
+            "mpn": "BMI270",
+            "shortDescription": "6-axis low-power IMU",
+            "manufacturer": {
+              "name": "Bosch Sensortec"
+            },
+            "category": {
+              "name": "IMUs"
+            },
+            "bestDatasheet": {
+              "url": "https://example.invalid/datasheets/bmi270.pdf"
+            },
+            "specs": [
+              {
+                "attribute": {
+                  "name": "Case/Package",
+                  "shortname": "case_package"
+                },
+                "displayValue": "LGA-14"
+              },
+              {
+                "attribute": {
+                  "name": "Lifecycle Status",
+                  "shortname": "lifecyclestatus"
+                },
+                "displayValue": "Production"
+              }
+            ],
+            "similarParts": [
+              {
+                "mpn": "BMI323",
+                "shortDescription": "General-purpose 6-axis IMU",
+                "manufacturer": {
+                  "name": "Bosch Sensortec"
+                }
+              },
+              {
+                "mpn": "BMI323",
+                "shortDescription": "General-purpose 6-axis IMU",
+                "manufacturer": {
+                  "name": "Bosch Sensortec"
+                }
+              }
+            ],
+            "sellers": [
+              {
+                "company": {
+                  "name": "DigiKey"
+                },
+                "offers": [
+                  {
+                    "sku": "828-BMI270-CT-ND",
+                    "inventoryLevel": 1800,
+                    "moq": 1,
+                    "orderMultiple": 1,
+                    "factoryLeadDays": 42,
+                    "packaging": "Cut Tape",
+                    "clickUrl": "https://example.invalid/nexar/bmi270-dk",
+                    "prices": [
+                      {
+                        "quantity": 1,
+                        "price": 2.9,
+                        "currency": "USD"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

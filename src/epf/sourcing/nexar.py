@@ -1,0 +1,902 @@
+"""Nexar / Octopart GraphQL API ProviderAdapter with OAuth2 and eval-cap warning."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+import httpx
+import orjson
+
+from epf.core.config import EpfConfig
+from epf.core.db import Database
+from epf.core.models import (
+    CanonicalPart,
+    DistributorOffer,
+    LifecycleStatus,
+    PackagingType,
+    PcbaTier,
+    PriceBreak,
+    QuotaEntry,
+    Scope,
+    SourceRef,
+    SourceTier,
+    SpecClaim,
+    ValueType,
+    VerificationStatus,
+    utc_now,
+)
+from epf.core.secrets import SecretResolutionError, SecretValue, resolve_secret
+from epf.core.units import (
+    canonicalize_manufacturer,
+    derive_base_electrical_key,
+    normalize_mpn,
+)
+from epf.sourcing.base import (
+    MissingCredentialsError,
+    PartCandidate,
+    PartDetailsResult,
+    PartNotFoundError,
+    PricingStockResult,
+    QuotaExhaustedError,
+    SearchRequest,
+    SearchResult,
+    SubstituteCandidate,
+    SubstitutionResult,
+    UpstreamError,
+)
+from epf.sourcing.quota import WARN_RATE_LIMIT_EXHAUSTED, RateLimitBudgeter
+
+NEXAR_PROVIDER = "nexar"
+NEXAR_DEFAULT_BASE_URL = "https://api.nexar.com/graphql"
+NEXAR_DEFAULT_TOKEN_URL = "https://identity.nexar.com/connect/token"
+NEXAR_EXTRACTOR_ID = "nexar-graphql-v1"
+NEXAR_EVAL_LIFETIME_PART_CAP = 100
+WARN_NEXAR_EVAL_LIMIT = (
+    f"NEXAR_EVAL_PART_CAP: Nexar evaluation tier enforces a lifetime cap of "
+    f"{NEXAR_EVAL_LIFETIME_PART_CAP} parts."
+)
+
+_SUP_SEARCH_QUERY = """
+query SupSearchMpn($q: String!, $limit: Int!, $start: Int!) {
+  supSearchMpn(q: $q, limit: $limit, start: $start) {
+    hits
+    results {
+      part {
+        mpn
+        shortDescription
+        manufacturer { name }
+        category { name }
+        bestDatasheet { url }
+        specs {
+          attribute { name shortname }
+          displayValue
+        }
+        sellers {
+          company { name }
+          offers {
+            sku
+            inventoryLevel
+            moq
+            orderMultiple
+            factoryLeadDays
+            packaging
+            clickUrl
+            prices { quantity price currency }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+_SUP_MULTI_MATCH_QUERY = """
+query SupMultiMatch($queries: [SupPartMatchQuery!]!) {
+  supMultiMatch(queries: $queries) {
+    hits
+    parts {
+      mpn
+      shortDescription
+      manufacturer { name }
+      category { name }
+      bestDatasheet { url }
+      specs {
+        attribute { name shortname }
+        displayValue
+      }
+      similarParts {
+        mpn
+        shortDescription
+        manufacturer { name }
+      }
+      sellers {
+        company { name }
+        offers {
+          sku
+          inventoryLevel
+          moq
+          orderMultiple
+          factoryLeadDays
+          packaging
+          clickUrl
+          prices { quantity price currency }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+@dataclass(slots=True)
+class _CachedToken:
+    access_token: SecretValue
+    expires_at: datetime
+
+
+def _sanitize_text(text: str, secrets: Sequence[str]) -> str:
+    cleaned = text
+    for secret in secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _parse_decimal(raw: Any) -> Decimal | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        dec = Decimal(str(raw).strip())
+    except InvalidOperation:
+        return None
+    return dec if dec.is_finite() and dec >= Decimal("0") else None
+
+
+def _parse_positive_int(raw: Any, *, default: int = 1) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = int(float(str(raw).strip()))
+    except ValueError:
+        return default
+    return val if val >= 1 else default
+
+
+def _parse_nonneg_int(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        val = int(float(str(raw).strip()))
+    except ValueError:
+        return 0
+    return max(0, val)
+
+
+def normalize_nexar_packaging(raw: Any) -> PackagingType:
+    """Map Nexar offer packaging string to canonical ``PackagingType``."""
+    text = str(raw or "").strip().lower()
+    if not text:
+        return PackagingType.UNKNOWN
+    if "cut tape" in text or text == "ct":
+        return PackagingType.CT
+    if "tape" in text or "reel" in text or text == "tr":
+        return PackagingType.TR
+    if "tube" in text:
+        return PackagingType.TUBE
+    if "tray" in text:
+        return PackagingType.TRAY
+    if "bulk" in text or "bag" in text:
+        return PackagingType.BULK
+    return PackagingType.UNKNOWN
+
+
+def _infer_lifecycle(specs: Sequence[Mapping[str, Any]]) -> LifecycleStatus:
+    for spec in specs:
+        attr = spec.get("attribute")
+        name = (
+            str(attr.get("shortname") or attr.get("name") or "").strip().lower()
+            if isinstance(attr, Mapping)
+            else ""
+        )
+        if name not in ("lifecyclestatus", "lifecycle_status", "lifecycle status"):
+            continue
+        val = str(spec.get("displayValue") or "").strip().lower()
+        if "obsolete" in val or "discontinued" in val:
+            return LifecycleStatus.OBSOLETE
+        if "nrnd" in val or "not recommended" in val:
+            return LifecycleStatus.NRND
+        if "ltb" in val or "last time buy" in val:
+            return LifecycleStatus.LTB
+        if "eol" in val or "end of life" in val:
+            return LifecycleStatus.EOL
+        if "preview" in val or "preliminary" in val:
+            return LifecycleStatus.PREVIEW
+        if "production" in val or "active" in val:
+            return LifecycleStatus.ACTIVE
+    return LifecycleStatus.UNKNOWN
+
+
+def _extract_package_code(specs: Sequence[Mapping[str, Any]]) -> str | None:
+    for spec in specs:
+        attr = spec.get("attribute")
+        name = (
+            str(attr.get("shortname") or attr.get("name") or "").strip().lower()
+            if isinstance(attr, Mapping)
+            else ""
+        )
+        if name in ("case_package", "package", "case/package"):
+            val = str(spec.get("displayValue") or "").strip()
+            if val:
+                return val
+    return None
+
+
+class NexarAdapter:
+    """Nexar/Octopart GraphQL API adapter implementing ``ProviderAdapter``."""
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        budgeter: RateLimitBudgeter | None = None,
+        config: EpfConfig | None = None,
+        client_id: SecretValue | str | None = None,
+        client_secret: SecretValue | str | None = None,
+        base_url: str = NEXAR_DEFAULT_BASE_URL,
+        token_url: str = NEXAR_DEFAULT_TOKEN_URL,
+        token_cache_path: Path | None = None,
+        token_refresh_margin_s: int = 60,
+        offer_ttl_seconds: int | None = None,
+        client: httpx.Client | None = None,
+        transport: httpx.BaseTransport | None = None,
+        timeout_s: float = 30.0,
+        clock: Callable[[], datetime] = utc_now,
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
+        self.db = db
+        self.config = config
+        self._clock = clock
+        self._environ = environ
+        self.base_url = base_url.rstrip("/")
+        self.token_url = token_url.rstrip("/")
+        self.token_cache_path = token_cache_path
+        self.token_refresh_margin_s = max(0, token_refresh_margin_s)
+        self.offer_ttl_seconds = (
+            offer_ttl_seconds
+            if offer_ttl_seconds is not None
+            else (config.offer_ttl_seconds if config is not None else 3600)
+        )
+        self.budgeter = budgeter or RateLimitBudgeter(
+            db,
+            negative_cache_ttl_seconds=(
+                config.negative_cache_ttl_seconds if config is not None else 86400
+            ),
+            taxonomy_cache_ttl_seconds=(
+                config.taxonomy_cache_ttl_seconds if config is not None else 604800
+            ),
+            clock=clock,
+        )
+        self._client_id_override = (
+            client_id
+            if isinstance(client_id, SecretValue)
+            else (SecretValue(client_id) if client_id else None)
+        )
+        self._client_secret_override = (
+            client_secret
+            if isinstance(client_secret, SecretValue)
+            else (SecretValue(client_secret) if client_secret else None)
+        )
+        self._cached_token: _CachedToken | None = None
+        if client is not None:
+            self._http = client
+            self._owns_client = False
+        else:
+            self._http = httpx.Client(transport=transport, timeout=timeout_s)
+            self._owns_client = True
+
+    @property
+    def provider_name(self) -> str:
+        return NEXAR_PROVIDER
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._http.close()
+
+    def __enter__(self) -> NexarAdapter:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _now(self) -> datetime:
+        now = self._clock()
+        return now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
+
+    def _resolve_credentials(self) -> tuple[SecretValue, SecretValue]:
+        hooks = self.config.secrets if self.config is not None else {}
+
+        def _get(name: str, override: SecretValue | None) -> SecretValue | None:
+            if override is not None and override.reveal():
+                return override
+            hook = hooks.get(name)
+            try:
+                return resolve_secret(
+                    name,
+                    command=hook.command if hook is not None else None,
+                    environ=self._environ,
+                )
+            except SecretResolutionError as exc:
+                raise MissingCredentialsError(
+                    NEXAR_PROVIDER,
+                    f"Failed to resolve Nexar credential '{name}': {exc}",
+                ) from None
+
+        cid = _get("nexar_client_id", self._client_id_override)
+        csec = _get("nexar_client_secret", self._client_secret_override)
+        if cid is None or not cid.reveal() or csec is None or not csec.reveal():
+            raise MissingCredentialsError(
+                NEXAR_PROVIDER,
+                "Missing Nexar API credentials. Configure EPF_NEXAR_CLIENT_ID and "
+                "EPF_NEXAR_CLIENT_SECRET (or [secrets.nexar_client_id] / "
+                "[secrets.nexar_client_secret] hooks in config.toml).",
+            )
+        return cid, csec
+
+    def _load_token_from_file(self) -> _CachedToken | None:
+        if self.token_cache_path is None or not self.token_cache_path.is_file():
+            return None
+        try:
+            data = orjson.loads(self.token_cache_path.read_bytes())
+            if not isinstance(data, dict):
+                return None
+            tok = str(data.get("access_token") or "")
+            exp_raw = str(data.get("expires_at") or "")
+            if not tok or not exp_raw:
+                return None
+            exp = datetime.fromisoformat(exp_raw)
+            exp_utc = exp.astimezone(UTC) if exp.tzinfo else exp.replace(tzinfo=UTC)
+            return _CachedToken(access_token=SecretValue(tok), expires_at=exp_utc)
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _save_token_to_file(self, cached: _CachedToken) -> None:
+        if self.token_cache_path is None:
+            return
+        self.token_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = orjson.dumps(
+            {
+                "access_token": cached.access_token.reveal(),
+                "expires_at": cached.expires_at.isoformat(),
+            }
+        )
+        tmp_path = self.token_cache_path.with_suffix(".tmp")
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, self.token_cache_path)
+        os.chmod(self.token_cache_path, 0o600)
+
+    def _is_token_fresh(self, cached: _CachedToken | None) -> bool:
+        if cached is None:
+            return False
+        return self._now() < (cached.expires_at - timedelta(seconds=self.token_refresh_margin_s))
+
+    def _get_access_token(
+        self,
+        client_id: SecretValue,
+        client_secret: SecretValue,
+        *,
+        force_refresh: bool = False,
+    ) -> SecretValue:
+        if not force_refresh:
+            if self._is_token_fresh(self._cached_token):
+                assert self._cached_token is not None
+                return self._cached_token.access_token
+            file_tok = self._load_token_from_file()
+            if self._is_token_fresh(file_tok):
+                self._cached_token = file_tok
+                assert file_tok is not None
+                return file_tok.access_token
+
+        try:
+            resp = self._http.post(
+                self.token_url,
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": client_id.reveal(),
+                    "client_secret": client_secret.reveal(),
+                    "scope": "supply.domain",
+                },
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+            )
+        except httpx.HTTPError as exc:
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                f"Nexar OAuth2 token request failed: {exc.__class__.__name__}",
+            ) from None
+
+        if resp.status_code in (401, 403):
+            raise MissingCredentialsError(
+                NEXAR_PROVIDER,
+                f"Nexar OAuth2 authentication failed (HTTP {resp.status_code}).",
+            )
+        if resp.status_code >= 400:
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                f"Nexar OAuth2 token endpoint returned HTTP {resp.status_code}.",
+                status_code=resp.status_code,
+            )
+
+        try:
+            body = orjson.loads(resp.content)
+        except orjson.JSONDecodeError:
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                "Nexar OAuth2 endpoint returned malformed JSON.",
+                status_code=resp.status_code,
+            ) from None
+
+        access_token = str(body.get("access_token") or "") if isinstance(body, dict) else ""
+        if not access_token:
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                "Nexar OAuth2 response omitted access_token.",
+                status_code=resp.status_code,
+            )
+
+        expires_in = int(body.get("expires_in") or 3600)
+        cached = _CachedToken(
+            access_token=SecretValue(access_token),
+            expires_at=self._now() + timedelta(seconds=expires_in),
+        )
+        self._cached_token = cached
+        self._save_token_to_file(cached)
+        return cached.access_token
+
+    def rate_limit_status(self) -> QuotaEntry:
+        """Return persistent Nexar rate-limit snapshot."""
+        return self.budgeter.get_status(NEXAR_PROVIDER)
+
+    def _graphql_request(
+        self,
+        query: str,
+        variables: dict[str, Any],
+    ) -> tuple[dict[str, Any], QuotaEntry, list[str]]:
+        pre_warnings = self.budgeter.check_before_request(NEXAR_PROVIDER)
+        client_id, client_secret = self._resolve_credentials()
+        token = self._get_access_token(client_id, client_secret)
+        secrets = [client_id.reveal(), client_secret.reveal(), token.reveal()]
+
+        def _post(tok: SecretValue) -> httpx.Response:
+            return self._http.post(
+                self.base_url,
+                json={"query": query, "variables": variables},
+                headers={
+                    "Authorization": f"Bearer {tok.reveal()}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+            )
+
+        try:
+            resp = _post(token)
+        except httpx.HTTPError as exc:
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                _sanitize_text(f"Nexar GraphQL network error: {exc.__class__.__name__}", secrets),
+            ) from None
+
+        if resp.status_code == 401:
+            token = self._get_access_token(client_id, client_secret, force_refresh=True)
+            secrets.append(token.reveal())
+            try:
+                resp = _post(token)
+            except httpx.HTTPError as exc:
+                raise UpstreamError(
+                    NEXAR_PROVIDER,
+                    _sanitize_text(
+                        f"Nexar GraphQL network error on retry: {exc.__class__.__name__}", secrets
+                    ),
+                ) from None
+
+        quota, post_warnings, retry_after_s = self.budgeter.record_response(
+            NEXAR_PROVIDER, resp.status_code, resp.headers
+        )
+        warnings = list(dict.fromkeys([WARN_NEXAR_EVAL_LIMIT, *pre_warnings, *post_warnings]))
+
+        if resp.status_code == 429:
+            raise QuotaExhaustedError(
+                NEXAR_PROVIDER,
+                quota=quota,
+                retry_after_seconds=retry_after_s,
+                reason=WARN_RATE_LIMIT_EXHAUSTED,
+                message="Nexar GraphQL API returned HTTP 429 Too Many Requests.",
+            )
+        if resp.status_code in (401, 403):
+            raise MissingCredentialsError(
+                NEXAR_PROVIDER,
+                f"Nexar GraphQL API rejected credentials (HTTP {resp.status_code}).",
+            )
+        if resp.status_code >= 400:
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                f"Nexar GraphQL API returned HTTP {resp.status_code}.",
+                status_code=resp.status_code,
+            )
+
+        try:
+            body = orjson.loads(resp.content)
+        except orjson.JSONDecodeError:
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                "Nexar GraphQL API returned malformed JSON.",
+                status_code=resp.status_code,
+            ) from None
+        if not isinstance(body, dict):
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                "Nexar GraphQL API returned unexpected non-object response.",
+                status_code=resp.status_code,
+            )
+
+        errors = body.get("errors")
+        if isinstance(errors, list) and errors:
+            messages = " ".join(
+                str(e.get("message") or "") for e in errors if isinstance(e, Mapping)
+            )
+            low = messages.lower()
+            if any(k in low for k in ("limit", "quota", "too many", "rate")):
+                raise QuotaExhaustedError(
+                    NEXAR_PROVIDER,
+                    quota=quota,
+                    reason=WARN_RATE_LIMIT_EXHAUSTED,
+                    message=_sanitize_text(f"Nexar quota/rate limit error: {messages}", secrets),
+                )
+            if any(k in low for k in ("unauthorized", "forbidden", "token")):
+                raise MissingCredentialsError(
+                    NEXAR_PROVIDER,
+                    _sanitize_text(f"Nexar authentication error: {messages}", secrets),
+                )
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                _sanitize_text(f"Nexar GraphQL error: {messages}", secrets),
+                status_code=resp.status_code,
+            )
+
+        data = body.get("data")
+        if not isinstance(data, dict):
+            raise UpstreamError(
+                NEXAR_PROVIDER,
+                "Nexar GraphQL response omitted 'data' object.",
+                status_code=resp.status_code,
+            )
+        return data, quota, warnings
+
+    def _parse_part(
+        self,
+        raw_part: Mapping[str, Any],
+        *,
+        include_raw: bool = False,
+    ) -> PartCandidate:
+        now = self._now()
+        mpn_display = str(raw_part.get("mpn") or "").strip()
+        mpn_norm = normalize_mpn(mpn_display)
+        mfr_obj = raw_part.get("manufacturer")
+        mfr_display = (
+            str(mfr_obj.get("name") or "").strip() if isinstance(mfr_obj, Mapping) else ""
+        ) or "unknown"
+        mfr_norm = canonicalize_manufacturer(mfr_display)
+        desc = str(raw_part.get("shortDescription") or "").strip() or None
+        ds_obj = raw_part.get("bestDatasheet")
+        ds_url = str(ds_obj.get("url") or "").strip() if isinstance(ds_obj, Mapping) else None
+        specs_raw = raw_part.get("specs")
+        specs = (
+            [s for s in specs_raw if isinstance(s, Mapping)] if isinstance(specs_raw, list) else []
+        )
+        package_code = _extract_package_code(specs)
+        lifecycle = _infer_lifecycle(specs)
+
+        base_key = derive_base_electrical_key(mfr_norm, mpn_norm, None)
+        part = CanonicalPart(
+            manufacturer_norm=mfr_norm,
+            manufacturer_display=mfr_display,
+            mpn_norm=mpn_norm,
+            mpn_display=mpn_display,
+            base_electrical_key=base_key,
+            scope=Scope.GLOBAL,
+            lifecycle_status=lifecycle,
+            package_code=package_code,
+            primary_datasheet_url=ds_url or None,
+            description=desc,
+            created_at=now,
+            updated_at=now,
+        )
+
+        offers: list[DistributorOffer] = []
+        sellers = raw_part.get("sellers")
+        if isinstance(sellers, list):
+            for seller in sellers:
+                if not isinstance(seller, Mapping):
+                    continue
+                comp = seller.get("company")
+                seller_name = (
+                    str(comp.get("name") or "").strip() if isinstance(comp, Mapping) else ""
+                )
+                seller_offers = seller.get("offers")
+                if not isinstance(seller_offers, list):
+                    continue
+                for off in seller_offers:
+                    if not isinstance(off, Mapping):
+                        continue
+                    sku_raw = str(off.get("sku") or mpn_display).strip()
+                    sku = f"{seller_name}:{sku_raw}" if seller_name else sku_raw
+                    if not sku:
+                        continue
+                    price_breaks: list[PriceBreak] = []
+                    prices = off.get("prices")
+                    if isinstance(prices, list):
+                        for pb in prices:
+                            if not isinstance(pb, Mapping):
+                                continue
+                            dec = _parse_decimal(pb.get("price"))
+                            if dec is None:
+                                continue
+                            price_breaks.append(
+                                PriceBreak(
+                                    qty=_parse_positive_int(pb.get("quantity"), default=1),
+                                    unit_price=dec,
+                                    currency=str(pb.get("currency") or "USD").strip().upper(),
+                                )
+                            )
+                    price_breaks.sort(key=lambda b: b.qty)
+                    lead_days = off.get("factoryLeadDays")
+                    lead_weeks = (
+                        float(lead_days) / 7.0
+                        if isinstance(lead_days, (int, float)) and lead_days >= 0
+                        else None
+                    )
+                    offers.append(
+                        DistributorOffer(
+                            provider=NEXAR_PROVIDER,
+                            distributor_sku=sku,
+                            part_id=part.part_id,
+                            packaging_type=normalize_nexar_packaging(off.get("packaging")),
+                            moq=_parse_positive_int(off.get("moq"), default=1),
+                            order_multiple=_parse_positive_int(off.get("orderMultiple"), default=1),
+                            stock_qty=_parse_nonneg_int(off.get("inventoryLevel")),
+                            lead_time_weeks=lead_weeks,
+                            price_breaks=price_breaks,
+                            pcba_tier=PcbaTier.NONE,
+                            product_url=str(off.get("clickUrl") or "").strip() or None,
+                            fetched_at=now,
+                            ttl_seconds=self.offer_ttl_seconds,
+                        )
+                    )
+
+        claims: list[SpecClaim] = []
+        source_ref = SourceRef(provider=NEXAR_PROVIDER, fetched_at=now)
+        if package_code:
+            claims.append(
+                SpecClaim(
+                    scope=Scope.GLOBAL,
+                    subject_key=base_key,
+                    package_code=package_code,
+                    attr_key="package_code",
+                    value_type=ValueType.ENUM,
+                    value_json={"value": package_code},
+                    source_tier=SourceTier.DISTRIBUTOR_API,
+                    source_ref=source_ref,
+                    extractor_id=NEXAR_EXTRACTOR_ID,
+                    verification_status=VerificationStatus.UNVERIFIED,
+                    created_at=now,
+                )
+            )
+
+        return PartCandidate(
+            part=part,
+            offers=offers,
+            claims=claims,
+            warnings=[WARN_NEXAR_EVAL_LIMIT],
+            raw_payload=dict(raw_part) if include_raw else None,
+        )
+
+    def search(self, request: SearchRequest) -> SearchResult:
+        """Execute a GraphQL ``supSearchMpn`` search on Nexar."""
+        query = request.query.strip()
+        if not query:
+            return SearchResult(
+                provider=NEXAR_PROVIDER,
+                quota=self.rate_limit_status(),
+                warnings=[WARN_NEXAR_EVAL_LIMIT],
+            )
+
+        data, quota, warnings = self._graphql_request(
+            _SUP_SEARCH_QUERY,
+            {"q": query, "limit": min(request.limit, 100), "start": request.offset},
+        )
+        search_node = data.get("supSearchMpn")
+        if not isinstance(search_node, Mapping):
+            return SearchResult(
+                provider=NEXAR_PROVIDER,
+                quota=quota,
+                warnings=warnings,
+                raw_payload=data if request.raw else None,
+            )
+
+        results = search_node.get("results")
+        candidates: list[PartCandidate] = []
+        if isinstance(results, list):
+            for entry in results:
+                if not isinstance(entry, Mapping):
+                    continue
+                part_obj = entry.get("part")
+                if isinstance(part_obj, Mapping):
+                    candidates.append(self._parse_part(part_obj, include_raw=request.raw))
+
+        if request.in_stock_only:
+            candidates = [c for c in candidates if any(o.stock_qty > 0 for o in c.offers)]
+
+        hits = int(search_node.get("hits") or len(candidates))
+        return SearchResult(
+            provider=NEXAR_PROVIDER,
+            candidates=candidates,
+            total_count=max(0, hits),
+            quota=quota,
+            warnings=warnings,
+            raw_payload=data if request.raw else None,
+        )
+
+    def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
+        """Fetch part details via GraphQL ``supMultiMatch`` with 24h negative caching."""
+        ident = mpn_or_sku.strip()
+        if not ident:
+            raise PartNotFoundError(NEXAR_PROVIDER, mpn_or_sku, detail="Empty identifier.")
+
+        cached_miss = self.budgeter.is_negative_cached(NEXAR_PROVIDER, f"part:{ident.upper()}")
+        if cached_miss is not None:
+            raise PartNotFoundError(
+                NEXAR_PROVIDER,
+                ident,
+                detail=f"Cached miss ({cached_miss}).",
+                from_negative_cache=True,
+            )
+
+        data, quota, warnings = self._graphql_request(
+            _SUP_MULTI_MATCH_QUERY,
+            {"queries": [{"mpn": ident, "limit": 5}]},
+        )
+        matches = data.get("supMultiMatch")
+        parts: list[Mapping[str, Any]] = []
+        if isinstance(matches, list):
+            for m in matches:
+                if isinstance(m, Mapping) and isinstance(m.get("parts"), list):
+                    parts.extend(p for p in m["parts"] if isinstance(p, Mapping))
+
+        if not parts:
+            self.budgeter.record_negative_cache(
+                NEXAR_PROVIDER, f"part:{ident.upper()}", "no_nexar_match"
+            )
+            raise PartNotFoundError(NEXAR_PROVIDER, ident, detail="No matching part on Nexar.")
+
+        cand = self._parse_part(parts[0], include_raw=raw)
+        return PartDetailsResult(
+            provider=NEXAR_PROVIDER,
+            part=cand.part,
+            offers=cand.offers,
+            claims=cand.claims,
+            quota=quota,
+            warnings=warnings,
+            raw_payload=cand.raw_payload,
+        )
+
+    def get_pricing_stock(self, skus: Sequence[str]) -> PricingStockResult:
+        """Refresh commercial offers for one or more MPNs/SKUs via ``supMultiMatch``."""
+        cleaned = list(dict.fromkeys(s.strip() for s in skus if s and s.strip()))
+        if not cleaned:
+            return PricingStockResult(
+                provider=NEXAR_PROVIDER,
+                quota=self.rate_limit_status(),
+                warnings=[WARN_NEXAR_EVAL_LIMIT],
+            )
+
+        data, quota, warnings = self._graphql_request(
+            _SUP_MULTI_MATCH_QUERY,
+            {"queries": [{"mpn": sku, "limit": 3} for sku in cleaned]},
+        )
+        matches = data.get("supMultiMatch")
+        offers: list[DistributorOffer] = []
+        missing: list[str] = []
+        if isinstance(matches, list):
+            for idx, sku in enumerate(cleaned):
+                if idx >= len(matches) or not isinstance(matches[idx], Mapping):
+                    missing.append(sku)
+                    continue
+                node = matches[idx]
+                node_parts = node.get("parts")
+                if not isinstance(node_parts, list) or not node_parts:
+                    missing.append(sku)
+                    continue
+                for p in node_parts:
+                    if isinstance(p, Mapping):
+                        offers.extend(self._parse_part(p).offers)
+        else:
+            missing.extend(cleaned)
+
+        return PricingStockResult(
+            provider=NEXAR_PROVIDER,
+            offers=offers,
+            missing_skus=missing,
+            quota=quota,
+            warnings=warnings,
+        )
+
+    def get_substitutions(self, mpn_or_sku: str) -> SubstitutionResult:
+        """Fetch deduplicated ``similarParts`` candidates from Nexar ``supMultiMatch``."""
+        ident = mpn_or_sku.strip()
+        if not ident:
+            raise PartNotFoundError(NEXAR_PROVIDER, mpn_or_sku, detail="Empty identifier.")
+
+        details = self.get_part(ident, raw=True)
+        raw = details.raw_payload or {}
+        similar_raw = raw.get("similarParts")
+        items = (
+            [s for s in similar_raw if isinstance(s, Mapping)]
+            if isinstance(similar_raw, list)
+            else []
+        )
+
+        dedup: dict[tuple[str, str], SubstituteCandidate] = {}
+        for item in items:
+            sub_mpn = str(item.get("mpn") or "").strip()
+            if not sub_mpn:
+                continue
+            mfr_obj = item.get("manufacturer")
+            sub_mfr = (
+                str(mfr_obj.get("name") or "").strip() if isinstance(mfr_obj, Mapping) else ""
+            ) or "unknown"
+            mfr_norm = canonicalize_manufacturer(sub_mfr)
+            mpn_norm = normalize_mpn(sub_mpn)
+            key = (mfr_norm, mpn_norm)
+            if key in dedup:
+                continue
+            dedup[key] = SubstituteCandidate(
+                manufacturer_norm=mfr_norm,
+                manufacturer_display=sub_mfr,
+                mpn_norm=mpn_norm,
+                mpn_display=sub_mpn,
+                substitute_type="similar_part",
+                description=str(item.get("shortDescription") or "").strip() or None,
+            )
+
+        return SubstitutionResult(
+            provider=NEXAR_PROVIDER,
+            queried_identifier=ident,
+            substitutes=list(dedup.values()),
+            total_raw_count=len(items),
+            quota=details.quota,
+            warnings=details.warnings,
+        )
+
+
+__all__ = [
+    "NEXAR_DEFAULT_BASE_URL",
+    "NEXAR_DEFAULT_TOKEN_URL",
+    "NEXAR_EVAL_LIFETIME_PART_CAP",
+    "NEXAR_EXTRACTOR_ID",
+    "NEXAR_PROVIDER",
+    "WARN_NEXAR_EVAL_LIMIT",
+    "NexarAdapter",
+    "normalize_nexar_packaging",
+]

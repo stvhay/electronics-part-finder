@@ -1,0 +1,794 @@
+"""Arrow Electronics REST API v4 ProviderAdapter with quota, caching, and redaction."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+import orjson
+
+from epf.core.config import EpfConfig
+from epf.core.db import Database
+from epf.core.models import (
+    CanonicalPart,
+    DistributorOffer,
+    LifecycleStatus,
+    PackagingType,
+    PcbaTier,
+    PriceBreak,
+    QuotaEntry,
+    Scope,
+    SourceRef,
+    SourceTier,
+    SpecClaim,
+    ValueType,
+    VerificationStatus,
+    utc_now,
+)
+from epf.core.secrets import SecretResolutionError, SecretValue, resolve_secret
+from epf.core.units import (
+    canonicalize_manufacturer,
+    derive_base_electrical_key,
+    normalize_mpn,
+)
+from epf.sourcing.base import (
+    MissingCredentialsError,
+    PartCandidate,
+    PartDetailsResult,
+    PartNotFoundError,
+    PricingStockResult,
+    QuotaExhaustedError,
+    SearchRequest,
+    SearchResult,
+    SubstituteCandidate,
+    SubstitutionResult,
+    UpstreamError,
+)
+from epf.sourcing.quota import WARN_RATE_LIMIT_EXHAUSTED, RateLimitBudgeter
+
+ARROW_PROVIDER = "arrow"
+ARROW_DEFAULT_BASE_URL = "https://api.arrow.com/itemservice/v4/en"
+ARROW_EXTRACTOR_ID = "arrow-v4"
+ARROW_SEARCH_LIST_PATH = "/search/list"
+ARROW_SEARCH_TOKEN_PATH = "/search/token"
+
+_CRED_QUERY_RE = re.compile(r"((?:apikey|api_key|login)=)[^&\s'\"\)\]]+", re.IGNORECASE)
+_LEAD_TIME_RE = re.compile(
+    r"(?P<lo>\d+(?:\.\d+)?)\s*(?:-\s*(?P<hi>\d+(?:\.\d+)?)\s*)?"
+    r"(?P<unit>weeks?|wks?|wk|days?|d)\b",
+    re.IGNORECASE,
+)
+
+
+class _ArrowSecretRedactionFilter(logging.Filter):
+    """Ensure httpx/httpcore logs never expose Arrow login/apikey query parameters."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str) and (
+            "apikey=" in record.msg.lower() or "login=" in record.msg.lower()
+        ):
+            record.msg = sanitize_arrow_text(record.msg)
+        if record.args:
+            if isinstance(record.args, tuple):
+                changed = False
+                new_args: list[Any] = []
+                for arg in record.args:
+                    text = str(arg)
+                    if "apikey=" in text.lower() or "login=" in text.lower():
+                        new_args.append(sanitize_arrow_text(text))
+                        changed = True
+                    else:
+                        new_args.append(arg)
+                if changed:
+                    record.args = tuple(new_args)
+            elif isinstance(record.args, dict):
+                changed = False
+                new_dict: dict[str, Any] = {}
+                for k, val in record.args.items():
+                    text = str(val)
+                    if "apikey=" in text.lower() or "login=" in text.lower():
+                        new_dict[k] = sanitize_arrow_text(text)
+                        changed = True
+                    else:
+                        new_dict[k] = val
+                if changed:
+                    record.args = new_dict
+        return True
+
+
+def _install_http_log_redaction() -> None:
+    for logger_name in ("httpx", "httpcore"):
+        log = logging.getLogger(logger_name)
+        if not any(isinstance(f, _ArrowSecretRedactionFilter) for f in log.filters):
+            log.addFilter(_ArrowSecretRedactionFilter())
+
+
+_install_http_log_redaction()
+
+
+def sanitize_arrow_text(text: str, secrets: Sequence[str] = ()) -> str:
+    """Redact Arrow query parameters and literal credential strings from text."""
+    cleaned = _CRED_QUERY_RE.sub(r"\1[REDACTED]", text)
+    for secret in secrets:
+        if not secret:
+            continue
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+        encoded = quote(secret, safe="")
+        if encoded and encoded != secret:
+            cleaned = cleaned.replace(encoded, "[REDACTED]")
+    return cleaned
+
+
+def _sanitize_payload(payload: Any, secrets: Sequence[str] = ()) -> Any:
+    if isinstance(payload, dict):
+        return {
+            k: _sanitize_payload(v, secrets)
+            for k, v in payload.items()
+            if str(k).lower() not in ("apikey", "api_key", "login")
+        }
+    if isinstance(payload, list):
+        return [_sanitize_payload(item, secrets) for item in payload]
+    if isinstance(payload, str):
+        low = payload.lower()
+        if "apikey=" in low or "login=" in low or any(s and s in payload for s in secrets):
+            return sanitize_arrow_text(payload, secrets)
+        return payload
+    return payload
+
+
+def _parse_decimal(raw: Any) -> Decimal | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip().replace("$", "").replace(",", "")
+    if not text:
+        return None
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return None
+    return dec if dec.is_finite() and dec >= Decimal("0") else None
+
+
+def _parse_positive_int(raw: Any, *, default: int = 1) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = int(float(str(raw).strip().replace(",", "")))
+    except ValueError:
+        return default
+    return val if val >= 1 else default
+
+
+def _parse_nonneg_int(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        val = int(float(str(raw).strip().replace(",", "")))
+    except ValueError:
+        return 0
+    return max(0, val)
+
+
+def _parse_lead_time_weeks(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if val >= 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    match = _LEAD_TIME_RE.search(text)
+    if match:
+        val = float(match.group("hi") or match.group("lo"))
+        unit = match.group("unit").lower()
+        return val if unit.startswith("w") else val / 7.0
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if val >= 0 else None
+
+
+def normalize_arrow_packaging(raw: Any) -> PackagingType:
+    """Map Arrow packaging strings to canonical ``PackagingType``."""
+    text = str(raw or "").strip().lower()
+    if not text:
+        return PackagingType.UNKNOWN
+    if "cut tape" in text or text in ("ct", "cut"):
+        return PackagingType.CT
+    if "tape" in text or "reel" in text or text in ("tr", "t&r"):
+        return PackagingType.TR
+    if "tube" in text:
+        return PackagingType.TUBE
+    if "tray" in text:
+        return PackagingType.TRAY
+    if "bulk" in text or "bag" in text or "box" in text:
+        return PackagingType.BULK
+    return PackagingType.UNKNOWN
+
+
+def normalize_arrow_lifecycle(raw: Any) -> LifecycleStatus:
+    """Map Arrow ``lifeCycleStatus`` strings to canonical ``LifecycleStatus``."""
+    text = str(raw or "").strip().lower()
+    if not text:
+        return LifecycleStatus.UNKNOWN
+    if "obsolete" in text or "discontinued" in text:
+        return LifecycleStatus.OBSOLETE
+    if "nrnd" in text or "not recommended" in text:
+        return LifecycleStatus.NRND
+    if "ltb" in text or "last time buy" in text:
+        return LifecycleStatus.LTB
+    if "eol" in text or "end of life" in text:
+        return LifecycleStatus.EOL
+    if "preview" in text or "preliminary" in text:
+        return LifecycleStatus.PREVIEW
+    if "active" in text or "new" in text:
+        return LifecycleStatus.ACTIVE
+    return LifecycleStatus.UNKNOWN
+
+
+class ArrowAdapter:
+    """Arrow Electronics REST API v4 adapter implementing ``ProviderAdapter``."""
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        budgeter: RateLimitBudgeter | None = None,
+        config: EpfConfig | None = None,
+        api_login: SecretValue | str | None = None,
+        api_key: SecretValue | str | None = None,
+        base_url: str = ARROW_DEFAULT_BASE_URL,
+        offer_ttl_seconds: int | None = None,
+        client: httpx.Client | None = None,
+        transport: httpx.BaseTransport | None = None,
+        timeout_s: float = 30.0,
+        clock: Callable[[], datetime] = utc_now,
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
+        self.db = db
+        self.config = config
+        self._clock = clock
+        self._environ = environ
+        self.base_url = base_url.rstrip("/")
+        self.offer_ttl_seconds = (
+            offer_ttl_seconds
+            if offer_ttl_seconds is not None
+            else (config.offer_ttl_seconds if config is not None else 3600)
+        )
+        self.budgeter = budgeter or RateLimitBudgeter(
+            db,
+            negative_cache_ttl_seconds=(
+                config.negative_cache_ttl_seconds if config is not None else 86400
+            ),
+            taxonomy_cache_ttl_seconds=(
+                config.taxonomy_cache_ttl_seconds if config is not None else 604800
+            ),
+            clock=clock,
+        )
+        self._api_login_override = (
+            api_login
+            if isinstance(api_login, SecretValue)
+            else (SecretValue(api_login) if api_login else None)
+        )
+        self._api_key_override = (
+            api_key
+            if isinstance(api_key, SecretValue)
+            else (SecretValue(api_key) if api_key else None)
+        )
+        if client is not None:
+            self._http = client
+            self._owns_client = False
+        else:
+            self._http = httpx.Client(
+                base_url=self.base_url,
+                transport=transport,
+                timeout=timeout_s,
+            )
+            self._owns_client = True
+
+    @property
+    def provider_name(self) -> str:
+        return ARROW_PROVIDER
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._http.close()
+
+    def __enter__(self) -> ArrowAdapter:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _now(self) -> datetime:
+        now = self._clock()
+        return now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
+
+    def _resolve_credentials(self) -> tuple[SecretValue, SecretValue]:
+        hooks = self.config.secrets if self.config is not None else {}
+
+        def _get(name: str, override: SecretValue | None) -> SecretValue | None:
+            if override is not None and override.reveal():
+                return override
+            hook = hooks.get(name)
+            try:
+                return resolve_secret(
+                    name,
+                    command=hook.command if hook is not None else None,
+                    environ=self._environ,
+                )
+            except SecretResolutionError as exc:
+                raise MissingCredentialsError(
+                    ARROW_PROVIDER,
+                    f"Failed to resolve Arrow credential '{name}': {exc}",
+                ) from None
+
+        login = _get("arrow_api_login", self._api_login_override)
+        key = _get("arrow_api_key", self._api_key_override)
+        if login is None or not login.reveal() or key is None or not key.reveal():
+            raise MissingCredentialsError(
+                ARROW_PROVIDER,
+                "Missing Arrow API credentials. Configure EPF_ARROW_API_LOGIN and "
+                "EPF_ARROW_API_KEY (or [secrets.arrow_api_login] / [secrets.arrow_api_key] "
+                "hooks in config.toml).",
+            )
+        return login, key
+
+    def rate_limit_status(self) -> QuotaEntry:
+        """Return persistent Arrow rate-limit snapshot."""
+        return self.budgeter.get_status(ARROW_PROVIDER)
+
+    def _api_get(
+        self,
+        path: str,
+        params: Mapping[str, str | int],
+    ) -> tuple[dict[str, Any], QuotaEntry, list[str], list[str]]:
+        pre_warnings = self.budgeter.check_before_request(ARROW_PROVIDER)
+        login, api_key = self._resolve_credentials()
+        raw_secrets = [login.reveal(), api_key.reveal()]
+
+        query_params: dict[str, str | int] = {
+            "login": login.reveal(),
+            "apikey": api_key.reveal(),
+            **params,
+        }
+        try:
+            resp = self._http.get(
+                f"{self.base_url}{path}",
+                params=query_params,
+                headers={"Accept": "application/json"},
+            )
+        except httpx.HTTPError as exc:
+            raise UpstreamError(
+                ARROW_PROVIDER,
+                sanitize_arrow_text(
+                    f"Arrow network error on GET {path}: {exc.__class__.__name__}",
+                    raw_secrets,
+                ),
+            ) from None
+
+        quota, post_warnings, retry_after_s = self.budgeter.record_response(
+            ARROW_PROVIDER,
+            resp.status_code,
+            resp.headers,
+        )
+        warnings = list(dict.fromkeys([*pre_warnings, *post_warnings]))
+
+        if resp.status_code == 429:
+            raise QuotaExhaustedError(
+                ARROW_PROVIDER,
+                quota=quota,
+                retry_after_seconds=retry_after_s,
+                reason=WARN_RATE_LIMIT_EXHAUSTED,
+                message="Arrow API returned HTTP 429 Too Many Requests.",
+            )
+        if resp.status_code in (401, 403):
+            raise MissingCredentialsError(
+                ARROW_PROVIDER,
+                f"Arrow API rejected credentials (HTTP {resp.status_code}).",
+            )
+        if resp.status_code >= 400:
+            raise UpstreamError(
+                ARROW_PROVIDER,
+                sanitize_arrow_text(
+                    f"Arrow API returned HTTP {resp.status_code} on {path}.",
+                    raw_secrets,
+                ),
+                status_code=resp.status_code,
+            )
+
+        try:
+            body = orjson.loads(resp.content)
+        except orjson.JSONDecodeError:
+            raise UpstreamError(
+                ARROW_PROVIDER,
+                "Arrow API returned malformed JSON.",
+                status_code=resp.status_code,
+            ) from None
+        if not isinstance(body, dict):
+            raise UpstreamError(
+                ARROW_PROVIDER,
+                "Arrow API returned unexpected non-object JSON payload.",
+                status_code=resp.status_code,
+            )
+        return body, quota, warnings, raw_secrets
+
+    def _extract_part_records(self, body: Mapping[str, Any]) -> list[dict[str, Any]]:
+        isr = body.get("itemserviceresult")
+        if not isinstance(isr, Mapping):
+            return []
+        data_items = isr.get("data")
+        if isinstance(data_items, list):
+            parts: list[dict[str, Any]] = []
+            for entry in data_items:
+                if not isinstance(entry, Mapping):
+                    continue
+                plist = entry.get("PartList")
+                if isinstance(plist, list):
+                    parts.extend(p for p in plist if isinstance(p, dict))
+                elif "partNum" in entry:
+                    parts.append(dict(entry))
+            return parts
+        result_items = isr.get("result")
+        if isinstance(result_items, list):
+            parts = []
+            for entry in result_items:
+                if not isinstance(entry, Mapping):
+                    continue
+                plist = entry.get("PartList")
+                if isinstance(plist, list):
+                    parts.extend(p for p in plist if isinstance(p, dict))
+                elif "partNum" in entry:
+                    parts.append(dict(entry))
+            return parts
+        return []
+
+    def _parse_part_record(
+        self,
+        raw_part: Mapping[str, Any],
+        *,
+        include_raw: bool = False,
+        secrets: Sequence[str] = (),
+    ) -> PartCandidate:
+        now = self._now()
+        mpn_display = str(raw_part.get("partNum") or raw_part.get("itemId") or "").strip()
+        mpn_norm = normalize_mpn(mpn_display)
+        mfr_obj = raw_part.get("manufacturer")
+        if isinstance(mfr_obj, Mapping):
+            mfr_display = str(mfr_obj.get("mfrName") or "").strip() or "unknown"
+        else:
+            mfr_display = str(mfr_obj or "").strip() or "unknown"
+        mfr_norm = canonicalize_manufacturer(mfr_display)
+        desc = str(raw_part.get("desc") or "").strip() or None
+        pkg_raw = raw_part.get("packageType") or raw_part.get("casePackage")
+        package_code = str(pkg_raw).strip() if pkg_raw else None
+        lifecycle = normalize_arrow_lifecycle(raw_part.get("lifeCycleStatus"))
+        rohs_raw = raw_part.get("rohs")
+        rohs_status = str(rohs_raw).strip() if rohs_raw is not None else None
+        datasheet_url = str(raw_part.get("dataSheetUrl") or "").strip() or None
+
+        base_key = derive_base_electrical_key(mfr_norm, mpn_norm, None)
+        part = CanonicalPart(
+            manufacturer_norm=mfr_norm,
+            manufacturer_display=mfr_display,
+            mpn_norm=mpn_norm,
+            mpn_display=mpn_display,
+            base_electrical_key=base_key,
+            scope=Scope.GLOBAL,
+            lifecycle_status=lifecycle,
+            rohs_status=rohs_status,
+            package_code=package_code,
+            primary_datasheet_url=datasheet_url,
+            description=desc,
+            created_at=now,
+            updated_at=now,
+        )
+
+        offers: list[DistributorOffer] = []
+        inv_org = raw_part.get("InvOrg")
+        websites = inv_org.get("webSites") if isinstance(inv_org, Mapping) else None
+        if isinstance(websites, list):
+            for ws in websites:
+                if not isinstance(ws, Mapping):
+                    continue
+                sources = ws.get("sources")
+                if not isinstance(sources, list):
+                    continue
+                for src in sources:
+                    if not isinstance(src, Mapping):
+                        continue
+                    currency = str(src.get("currency") or "USD").strip().upper()
+                    source_parts = src.get("sourceParts")
+                    if not isinstance(source_parts, list):
+                        continue
+                    for sp in source_parts:
+                        if not isinstance(sp, Mapping):
+                            continue
+                        sku = str(
+                            sp.get("sourcePartId") or sp.get("partNumber") or mpn_display
+                        ).strip()
+                        if not sku:
+                            continue
+                        avail_list = sp.get("Availability")
+                        stock_qty = 0
+                        if isinstance(avail_list, list):
+                            for av in avail_list:
+                                if isinstance(av, Mapping):
+                                    stock_qty += _parse_nonneg_int(av.get("fohQty"))
+                        elif isinstance(sp.get("inStock"), (int, str)):
+                            stock_qty = _parse_nonneg_int(sp.get("inStock"))
+
+                        price_breaks: list[PriceBreak] = []
+                        prices_obj = sp.get("Prices")
+                        resale_list = (
+                            prices_obj.get("resaleList")
+                            if isinstance(prices_obj, Mapping)
+                            else None
+                        )
+                        if isinstance(resale_list, list):
+                            for pb in resale_list:
+                                if not isinstance(pb, Mapping):
+                                    continue
+                                unit_price = _parse_decimal(pb.get("price"))
+                                if unit_price is None:
+                                    continue
+                                qty = _parse_positive_int(pb.get("minQty"), default=1)
+                                pb_cur = str(pb.get("currency") or currency).strip().upper()
+                                price_breaks.append(
+                                    PriceBreak(qty=qty, unit_price=unit_price, currency=pb_cur)
+                                )
+                        price_breaks.sort(key=lambda b: b.qty)
+
+                        moq = _parse_positive_int(sp.get("minOrderQuantity"), default=1)
+                        order_mult = _parse_positive_int(sp.get("multQty"), default=1)
+                        lead_weeks = _parse_lead_time_weeks(sp.get("leadTime"))
+                        pack_type = normalize_arrow_packaging(
+                            sp.get("packType") or sp.get("packSize") or package_code
+                        )
+                        buy_url = str(sp.get("buyUrl") or "").strip() or None
+                        offers.append(
+                            DistributorOffer(
+                                provider=ARROW_PROVIDER,
+                                distributor_sku=sku,
+                                part_id=part.part_id,
+                                packaging_type=pack_type,
+                                moq=moq,
+                                order_multiple=order_mult,
+                                stock_qty=stock_qty,
+                                lead_time_weeks=lead_weeks,
+                                price_breaks=price_breaks,
+                                pcba_tier=PcbaTier.NONE,
+                                product_url=buy_url,
+                                fetched_at=now,
+                                ttl_seconds=self.offer_ttl_seconds,
+                            )
+                        )
+
+        claims: list[SpecClaim] = []
+        source_ref = SourceRef(provider=ARROW_PROVIDER, fetched_at=now)
+        if package_code:
+            claims.append(
+                SpecClaim(
+                    scope=Scope.GLOBAL,
+                    subject_key=base_key,
+                    package_code=package_code,
+                    attr_key="package_code",
+                    value_type=ValueType.ENUM,
+                    value_json={"value": package_code},
+                    source_tier=SourceTier.DISTRIBUTOR_API,
+                    source_ref=source_ref,
+                    extractor_id=ARROW_EXTRACTOR_ID,
+                    verification_status=VerificationStatus.UNVERIFIED,
+                    created_at=now,
+                )
+            )
+        if rohs_status:
+            claims.append(
+                SpecClaim(
+                    scope=Scope.GLOBAL,
+                    subject_key=base_key,
+                    package_code=package_code,
+                    attr_key="rohs_status",
+                    value_type=ValueType.ENUM,
+                    value_json={"value": rohs_status},
+                    source_tier=SourceTier.DISTRIBUTOR_API,
+                    source_ref=source_ref,
+                    extractor_id=ARROW_EXTRACTOR_ID,
+                    verification_status=VerificationStatus.UNVERIFIED,
+                    created_at=now,
+                )
+            )
+
+        sanitized_raw = _sanitize_payload(dict(raw_part), secrets) if include_raw else None
+        return PartCandidate(
+            part=part,
+            offers=offers,
+            claims=claims,
+            raw_payload=sanitized_raw if isinstance(sanitized_raw, dict) else None,
+        )
+
+    def search(self, request: SearchRequest) -> SearchResult:
+        """Execute a keyword search via Arrow ``/search/list``."""
+        query = request.query.strip()
+        if not query:
+            return SearchResult(provider=ARROW_PROVIDER, quota=self.rate_limit_status())
+
+        rows_limit = min(request.limit, 100)
+        body, quota, warnings, secrets = self._api_get(
+            ARROW_SEARCH_LIST_PATH,
+            {
+                "search_token": query,
+                "rows": rows_limit,
+                "start": request.offset,
+            },
+        )
+        raw_parts = self._extract_part_records(body)
+        candidates = [
+            self._parse_part_record(p, include_raw=request.raw, secrets=secrets) for p in raw_parts
+        ]
+        if request.in_stock_only:
+            candidates = [c for c in candidates if any(o.stock_qty > 0 for o in c.offers)]
+
+        isr = body.get("itemserviceresult")
+        total_count = len(candidates)
+        if isinstance(isr, Mapping) and isinstance(isr.get("metadata"), Mapping):
+            meta_total = isr["metadata"].get("totalResults")
+            if isinstance(meta_total, int) and meta_total >= 0:
+                total_count = meta_total
+
+        return SearchResult(
+            provider=ARROW_PROVIDER,
+            candidates=candidates,
+            total_count=total_count,
+            quota=quota,
+            warnings=warnings,
+            raw_payload=_sanitize_payload(body, secrets) if request.raw else None,
+        )
+
+    def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
+        """Fetch canonical part details for an exact MPN or Arrow SKU with 24h negative cache."""
+        ident = mpn_or_sku.strip()
+        if not ident:
+            raise PartNotFoundError(ARROW_PROVIDER, mpn_or_sku, detail="Empty identifier.")
+
+        cached_miss = self.budgeter.is_negative_cached(ARROW_PROVIDER, f"part:{ident.upper()}")
+        if cached_miss is not None:
+            raise PartNotFoundError(
+                ARROW_PROVIDER,
+                ident,
+                detail=f"Cached miss ({cached_miss}).",
+                from_negative_cache=True,
+            )
+
+        body, quota, warnings, secrets = self._api_get(
+            ARROW_SEARCH_TOKEN_PATH,
+            {"search_token": ident, "rows": 10},
+        )
+        raw_parts = self._extract_part_records(body)
+        if not raw_parts:
+            self.budgeter.record_negative_cache(
+                ARROW_PROVIDER, f"part:{ident.upper()}", "no_arrow_match"
+            )
+            raise PartNotFoundError(ARROW_PROVIDER, ident, detail="No matching part on Arrow.")
+
+        ident_norm = normalize_mpn(ident)
+        chosen: dict[str, Any] = raw_parts[0]
+        for rec in raw_parts:
+            if normalize_mpn(str(rec.get("partNum") or "")) == ident_norm:
+                chosen = rec
+                break
+
+        cand = self._parse_part_record(chosen, include_raw=raw, secrets=secrets)
+        return PartDetailsResult(
+            provider=ARROW_PROVIDER,
+            part=cand.part,
+            offers=cand.offers,
+            claims=cand.claims,
+            quota=quota,
+            warnings=warnings,
+            raw_payload=cand.raw_payload,
+        )
+
+    def get_pricing_stock(self, skus: Sequence[str]) -> PricingStockResult:
+        """Refresh commercial offers for one or more Arrow SKUs / MPNs."""
+        cleaned = list(dict.fromkeys(s.strip() for s in skus if s and s.strip()))
+        if not cleaned:
+            return PricingStockResult(provider=ARROW_PROVIDER, quota=self.rate_limit_status())
+
+        offers: list[DistributorOffer] = []
+        missing: list[str] = []
+        warnings: list[str] = []
+        last_quota: QuotaEntry | None = None
+
+        for sku in cleaned:
+            try:
+                details = self.get_part(sku)
+            except PartNotFoundError:
+                missing.append(sku)
+                continue
+            offers.extend(details.offers)
+            if details.quota is not None:
+                last_quota = details.quota
+            warnings.extend(details.warnings)
+
+        return PricingStockResult(
+            provider=ARROW_PROVIDER,
+            offers=offers,
+            missing_skus=missing,
+            quota=last_quota or self.rate_limit_status(),
+            warnings=list(dict.fromkeys(warnings)),
+        )
+
+    def get_substitutions(self, mpn_or_sku: str) -> SubstitutionResult:
+        """Extract deduplicated cross-references/alternates from an Arrow part lookup."""
+        ident = mpn_or_sku.strip()
+        if not ident:
+            raise PartNotFoundError(ARROW_PROVIDER, mpn_or_sku, detail="Empty identifier.")
+
+        details = self.get_part(ident, raw=True)
+        raw = details.raw_payload or {}
+        raw_subs: list[Mapping[str, Any]] = []
+        for field_name in ("crossReferences", "alternateParts", "substitutes"):
+            items = raw.get(field_name)
+            if isinstance(items, list):
+                raw_subs.extend(item for item in items if isinstance(item, Mapping))
+
+        dedup: dict[tuple[str, str], SubstituteCandidate] = {}
+        for item in raw_subs:
+            sub_mpn = str(item.get("partNum") or item.get("mpn") or "").strip()
+            if not sub_mpn:
+                continue
+            sub_mfr = str(item.get("manufacturer") or item.get("mfrName") or "unknown").strip()
+            mfr_norm = canonicalize_manufacturer(sub_mfr)
+            mpn_norm = normalize_mpn(sub_mpn)
+            key = (mfr_norm, mpn_norm)
+            sku = str(item.get("sourcePartId") or "").strip()
+            if key in dedup:
+                existing = dedup[key]
+                skus_list = list(existing.distributor_skus)
+                if sku and sku not in skus_list:
+                    skus_list.append(sku)
+                dedup[key] = existing.model_copy(update={"distributor_skus": skus_list})
+                continue
+            dedup[key] = SubstituteCandidate(
+                manufacturer_norm=mfr_norm,
+                manufacturer_display=sub_mfr,
+                mpn_norm=mpn_norm,
+                mpn_display=sub_mpn,
+                substitute_type=str(item.get("type") or "cross_reference"),
+                description=str(item.get("desc") or "").strip() or None,
+                unit_price=_parse_decimal(item.get("unitPrice")),
+                quantity_available=_parse_nonneg_int(item.get("inStock"))
+                if item.get("inStock") is not None
+                else None,
+                distributor_skus=[sku] if sku else [],
+                product_url=str(item.get("buyUrl") or "").strip() or None,
+            )
+
+        return SubstitutionResult(
+            provider=ARROW_PROVIDER,
+            queried_identifier=ident,
+            substitutes=list(dedup.values()),
+            total_raw_count=len(raw_subs),
+            quota=details.quota,
+            warnings=details.warnings,
+        )
+
+
+__all__ = [
+    "ARROW_DEFAULT_BASE_URL",
+    "ARROW_EXTRACTOR_ID",
+    "ARROW_PROVIDER",
+    "ArrowAdapter",
+    "normalize_arrow_lifecycle",
+    "normalize_arrow_packaging",
+    "sanitize_arrow_text",
+]
