@@ -13,6 +13,7 @@ from typing import Annotated
 import typer
 
 from epf import __version__
+from epf.cli.bom_cmd import register_bom_commands
 from epf.cli.catalog_cmd import register_catalog_commands
 from epf.cli.datasheet_cmd import register_datasheet_commands
 from epf.cli.ecad_cmd import register_ecad_commands
@@ -122,6 +123,7 @@ register_pinmap_commands(app)
 register_openness_commands(app)
 register_catalog_commands(app)
 register_ecad_commands(app)
+register_bom_commands(app, part_app)
 set_openness_checker(evaluate_part_openness)
 set_openness_policy_validator(get_policy)
 set_pinmap_quote_verifier(_verify_pinmap_quote)

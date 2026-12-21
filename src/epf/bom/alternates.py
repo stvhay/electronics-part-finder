@@ -40,10 +40,12 @@ from epf.silicon_truth.pinmap_models import PinCompatibilityClass, PinMap
 from epf.silicon_truth.pinmap_store import get_pinmap, list_pinmaps
 from epf.silicon_truth.verify_symbol import diff_pinmaps
 from epf.sourcing.base import (
+    MissingCredentialsError,
     PartCandidate,
     PartNotFoundError,
     ProviderAdapter,
     QuotaExhaustedError,
+    SourcingError,
     SubstituteCandidate,
     UpstreamError,
 )
@@ -467,7 +469,7 @@ def _compute_rank_score(
 ) -> int:
     score = 0
     if approved:
-        score += _APPROVED_BONUS
+        score += _APPROVED_BONUS if verdict != ConstraintVerdict.FAIL else 500
     score += _VERDICT_POINTS[verdict]
     score += _PIN_COMPAT_POINTS[pin_compatibility]
     if total_stock > 0:
@@ -607,6 +609,12 @@ def find_alternates(
             for prov in providers:
                 try:
                     sub_res = prov.get_substitutions(queried_mpn)
+                except MissingCredentialsError as exc:
+                    degraded = True
+                    warnings.append(
+                        f"MISSING_CREDENTIALS ({prov.provider_name}): {exc}"
+                    )
+                    continue
                 except QuotaExhaustedError as exc:
                     degraded = True
                     warnings.append(
@@ -617,7 +625,7 @@ def find_alternates(
                     degraded = True
                     warnings.append(f"PART_NOT_FOUND ({prov.provider_name}): {exc}")
                     continue
-                except (UpstreamError, httpx.HTTPError) as exc:
+                except (UpstreamError, SourcingError, httpx.HTTPError) as exc:
                     degraded = True
                     warnings.append(f"UPSTREAM_ERROR ({prov.provider_name}): {exc}")
                     continue

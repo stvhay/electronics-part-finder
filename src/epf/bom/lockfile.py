@@ -52,11 +52,14 @@ from epf.silicon_truth.specs import SpecService
 
 _HASH_CHUNK_BYTES = 65536
 
-# Pattern matching private local paths (POSIX/Windows absolute paths, file:// URIs, .epf blobs/db).
+# Pattern matching private local paths (POSIX/Windows absolute, ~/, ../, UNC, file:/, .epf).
 _PRIVATE_PATH_RE = re.compile(
-    r"(?:file://[^\s'\"<>]+|"
+    r"(?:file:/+[^\s'\"<>]+|"
+    r"(?:^|[\s'\"(,=])~[/\\][^\s'\"<>]+|"
+    r"(?:^|[\s'\"(,=])\.\.[/\\][^\s'\"<>]+|"
+    r"\\\\[^\s'\"<>\\]+\\[^\s'\"<>]+|"
     r"(?:^|[\s'\"(,=])(?:/[A-Za-z0-9._-]+){2,}|"
-    r"[A-Za-z]:\\[^\s'\"<>]+|"
+    r"[A-Za-z]:[/\\][^\s'\"<>]+|"
     r"\.epf[/\\](?:blobs|local\.sqlite)[^\s'\"<>]*)"
 )
 
@@ -415,7 +418,7 @@ def build_bom_lockfile(
         )
 
         raw_ecad = part.ecad_readiness_summary if part is not None else None
-        ecad_readiness = _sanitize_nda_text(raw_ecad) if is_custom_nda else raw_ecad
+        ecad_readiness = _sanitize_nda_text(raw_ecad)
 
         per_tier = line_pricing_by_id.get(line.line_id, {})
         tier_allocations: dict[str, OfferAllocation | None] = {}

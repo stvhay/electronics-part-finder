@@ -46,8 +46,8 @@ from epf.sourcing.jlcpcb import JlcpcbCatalog, format_lcsc_code
 _XML_DTD_OR_ENTITY_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _REFDES_SPLIT_RE = re.compile(r"[,\s;]+")
 _HEADER_CLEAN_RE = re.compile(r"[^a-z0-9]+")
-_STRICT_NUMBER_RE = re.compile(r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_STRICT_NUMBER_RE = re.compile(r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\Z")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\uff1d")
 _IO_VOLTAGE_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*[vV]?\s*$")
 
 _DNP_TRUTHY: frozenset[str] = frozenset(
@@ -297,9 +297,12 @@ def _csv_safe(value: str) -> str:
     """
     if not value:
         return value
-    if _STRICT_NUMBER_RE.match(value):
+    if _STRICT_NUMBER_RE.fullmatch(value):
         return value
-    if value[0] in _CSV_FORMULA_PREFIXES:
+    stripped = value.lstrip(" \t\r\n")
+    if value[0] in _CSV_FORMULA_PREFIXES or (
+        stripped and stripped[0] in ("=", "+", "-", "@", "\uff1d")
+    ):
         return f"'{value}"
     return value
 
@@ -1271,20 +1274,34 @@ def _lookup_part_readonly(
         return (None, [])
 
     part: CanonicalPart | None = None
-    if manufacturer:
-        mfr_norm = canonicalize_manufacturer(manufacturer)
-        part = db.find_part_by_mpn(mfr_norm, mpn_norm)
+    explicit_mfr_norm: str | None = None
+    if manufacturer and manufacturer.strip():
+        cand_mfr = canonicalize_manufacturer(manufacturer)
+        explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
+        part = db.find_part_by_mpn(cand_mfr, mpn_norm)
 
     if part is None:
-        row = db.connection.execute(
-            """
-            SELECT part_id FROM parts
-            WHERE mpn_norm = ?
-            ORDER BY manufacturer_norm ASC, part_id ASC
-            LIMIT 1
-            """,
-            (mpn_norm,),
-        ).fetchone()
+        if explicit_mfr_norm is not None:
+            # Never silently fall back to a different known manufacturer's SKU.
+            row = db.connection.execute(
+                """
+                SELECT part_id FROM parts
+                WHERE mpn_norm = ? AND manufacturer_norm = 'unknown'
+                ORDER BY part_id ASC
+                LIMIT 1
+                """,
+                (mpn_norm,),
+            ).fetchone()
+        else:
+            row = db.connection.execute(
+                """
+                SELECT part_id FROM parts
+                WHERE mpn_norm = ?
+                ORDER BY manufacturer_norm ASC, part_id ASC
+                LIMIT 1
+                """,
+                (mpn_norm,),
+            ).fetchone()
         if row is not None:
             part = db.get_part(str(row["part_id"]))
 
@@ -1353,13 +1370,22 @@ def _select_lcsc_and_tier(
         return (chosen.distributor_sku.strip().upper(), chosen.pcba_tier)
 
     if jlcpcb_catalog is not None and jlcpcb_catalog.exists:
+        explicit_mfr_norm: str | None = None
+        if line.manufacturer and line.manufacturer.strip():
+            cand_mfr = canonicalize_manufacturer(line.manufacturer)
+            explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
         candidates = (
             jlcpcb_catalog.lookup_by_mpn(line.mpn, line.manufacturer)
             if line.manufacturer
             else []
         )
         if not candidates:
-            candidates = jlcpcb_catalog.lookup_by_mpn(line.mpn)
+            mpn_only = jlcpcb_catalog.lookup_by_mpn(line.mpn)
+            candidates = (
+                [c for c in mpn_only if c.part.manufacturer_norm == "unknown"]
+                if explicit_mfr_norm is not None
+                else mpn_only
+            )
         if candidates:
             candidates_with_offer = [c for c in candidates if c.offers]
             if candidates_with_offer:

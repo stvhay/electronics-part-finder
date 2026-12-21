@@ -148,7 +148,8 @@ def solve_offer_allocation(
         or offer.pcba_tier != PcbaTier.NONE
     ):
         schedule = fee_schedule if fee_schedule is not None else PcbaFeeSchedule()
-        pcba_feeder_fee = Decimal(schedule.fee_for_tier(offer.pcba_tier))
+        if schedule.currency.strip().upper() == selected_break.currency.strip().upper():
+            pcba_feeder_fee = Decimal(schedule.fee_for_tier(offer.pcba_tier))
 
     total_outlay = parts_cost + reel_fee + pcba_feeder_fee
     excess_qty = max(0, order_qty - required_qty)
@@ -723,23 +724,52 @@ def price_bom_ladder(
 
             line_tiers.append(lt)
 
+        target_cur = bom.currency.strip().upper()
+        adjusted_tiers: list[LinePriceTier] = []
+        matching_tiers: list[LinePriceTier] = []
+        for lt in line_tiers:
+            if lt.allocation is not None:
+                alloc_cur = lt.allocation.currency.strip().upper()
+                if alloc_cur != target_cur:
+                    msg = (
+                        f"build_qty={build_qty}: currency mismatch on {lt.line_id} "
+                        f"({alloc_cur} != {target_cur}); excluded from {target_cur} totals."
+                    )
+                    report_warnings.append(msg)
+                    adjusted_tiers.append(
+                        lt.model_copy(
+                            update={
+                                "unpriced": True,
+                                "warnings": [*lt.warnings, msg],
+                            }
+                        )
+                    )
+                    continue
+            adjusted_tiers.append(lt)
+            matching_tiers.append(lt)
+        line_tiers = adjusted_tiers
+
         amortized_per_board = sum(
-            (lt.amortized_per_board for lt in line_tiers),
+            (lt.amortized_per_board for lt in matching_tiers),
             Decimal("0"),
         )
         total_parts_cost = sum(
-            (lt.allocation.parts_cost for lt in line_tiers if lt.allocation is not None),
+            (lt.allocation.parts_cost for lt in matching_tiers if lt.allocation is not None),
             Decimal("0"),
         )
         total_reel_fees = sum(
-            (lt.allocation.reel_fee for lt in line_tiers if lt.allocation is not None),
+            (lt.allocation.reel_fee for lt in matching_tiers if lt.allocation is not None),
             Decimal("0"),
         )
         total_pcba_feeder_fees = sum(
-            (lt.allocation.pcba_feeder_fee for lt in line_tiers if lt.allocation is not None),
+            (
+                lt.allocation.pcba_feeder_fee
+                for lt in matching_tiers
+                if lt.allocation is not None
+            ),
             Decimal("0"),
         )
-        total_cash_outlay = sum((lt.total_outlay for lt in line_tiers), Decimal("0"))
+        total_cash_outlay = sum((lt.total_outlay for lt in matching_tiers), Decimal("0"))
         outlay_per_board = _divide_money(total_cash_outlay, build_qty)
 
         unpriced_lines = [lt.line_id for lt in line_tiers if lt.unpriced]

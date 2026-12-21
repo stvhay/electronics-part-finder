@@ -143,17 +143,19 @@ def test_cli_help_lists_all_wired_commands() -> None:
         "openness",
         "catalog",
         "ecad",
+        "bom",
     ):
         assert expected in root_res.output
 
     sub_checks = {
-        ("part",): ("get", "compare", "add-custom", "promote"),
+        ("part",): ("get", "compare", "alternates", "add-custom", "promote"),
         ("datasheet",): ("fetch", "index", "locate", "slice"),
         ("spec",): ("get", "put", "verify", "conflicts"),
         ("pinmap",): ("import", "get", "put", "verify", "diff"),
         ("openness",): ("sync", "check", "put", "status"),
         ("catalog",): ("sync", "status"),
         ("ecad",): ("check", "link"),
+        ("bom",): ("init", "add", "import", "export", "check", "price", "risk", "lock", "diff"),
         ("config",): ("init", "doctor", "quota"),
     }
     for cmd_path, subcmds in sub_checks.items():

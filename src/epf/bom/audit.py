@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -336,6 +337,11 @@ def _extract_i2c_addresses_from_claims(claims: Sequence[SpecClaim]) -> list[str]
                 addrs.add(normalize_i2c_address(raw))
             except (BomSchemaError, ValueError, TypeError):
                 return
+        if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+            try:
+                addrs.add(normalize_i2c_address(int(raw)))
+            except (BomSchemaError, ValueError, TypeError):
+                return
 
     for claim in claims:
         if not claim.is_active:
@@ -452,12 +458,10 @@ def _extract_pinmap_io_voltages(
     proto_matches: list[tuple[float, str]] = []
     io_matches: list[tuple[float, str]] = []
     any_matches: list[tuple[float, str]] = []
+    has_unlabeled_io_or_proto = False
 
     for pin in pinmap.pins:
         if not pin.power_domain:
-            continue
-        volts = _parse_voltages_from_label(pin.power_domain)
-        if not volts:
             continue
         pin_upper = pin.pin_name.upper()
         alts_upper = [a.upper() for a in pin.alt_functions]
@@ -468,6 +472,12 @@ def _extract_pinmap_io_voltages(
             or any(any(tok in alt for tok in proto_tokens) for alt in alts_upper)
         )
         is_io_dom = any(tok in dom_upper for tok in _IO_DOMAIN_HINTS)
+
+        volts = _parse_voltages_from_label(pin.power_domain)
+        if not volts:
+            if is_proto_pin or is_io_dom:
+                has_unlabeled_io_or_proto = True
+            continue
 
         for v in volts:
             entry = (v, pin.power_domain)
@@ -481,6 +491,8 @@ def _extract_pinmap_io_voltages(
         return proto_matches
     if io_matches:
         return io_matches
+    if has_unlabeled_io_or_proto:
+        return []
     return any_matches
 
 
@@ -559,9 +571,13 @@ def check_bus_consistency(
                 project_db=project_db,
             )
 
-            # 1. Collect all 7-bit I2C addresses from line + active SpecClaims.
-            line_addrs = set(line.all_i2c_addresses())
-            line_addrs.update(_extract_i2c_addresses_from_claims(claims))
+            # 1. Explicit BomLine strap addresses override datasheet strap-option SpecClaims.
+            explicit_addrs = set(line.all_i2c_addresses())
+            line_addrs = (
+                explicit_addrs
+                if explicit_addrs
+                else set(_extract_i2c_addresses_from_claims(claims))
+            )
             for addr in sorted(line_addrs):
                 addr_to_lines.setdefault(addr, []).append(line)
 
@@ -703,32 +719,50 @@ def check_bus_consistency(
                     )
                 )
 
-        # Emit I2C address collisions across distinct BOM lines on this bus segment.
+        # Emit I2C address collisions across distinct BOM lines or within a multi-qty line.
         for addr, colliding_lines in sorted(addr_to_lines.items()):
             if addr in allowed_shared:
                 continue
-            if len(colliding_lines) < 2:
+            same_line_collision = (
+                len(colliding_lines) == 1
+                and max(len(colliding_lines[0].refdes), colliding_lines[0].qty_per_board)
+                > max(len(colliding_lines[0].all_i2c_addresses()), 1)
+            )
+            if len(colliding_lines) < 2 and not same_line_collision:
                 continue
             all_refdes = sorted({r for ln in colliding_lines for r in ln.refdes})
             line_ids = [ln.line_id for ln in colliding_lines]
             mpns = [ln.mpn for ln in colliding_lines]
+            if same_line_collision:
+                ln0 = colliding_lines[0]
+                msg = (
+                    f"I2C address collision at {addr} on bus {seg_name!r} "
+                    f"within line {ln0.line_id} ({ln0.mpn}, qty={ln0.qty_per_board})."
+                )
+                flag_line_id: str | None = ln0.line_id
+                flag_mpn: str | None = ln0.mpn
+            else:
+                msg = (
+                    f"I2C address collision at {addr} on bus {seg_name!r} "
+                    f"between lines {', '.join(line_ids)} ({', '.join(mpns)})."
+                )
+                flag_line_id = None
+                flag_mpn = None
             findings.append(
                 RiskFlag(
                     code=RiskFlagCode.I2C_ADDRESS_COLLISION,
                     domain=RiskDomain.ELECTRICAL,
                     severity=RiskSeverity.ERROR,
-                    message=(
-                        f"I2C address collision at {addr} on bus {seg_name!r} "
-                        f"between lines {', '.join(line_ids)} ({', '.join(mpns)})."
-                    ),
-                    line_id=None,
+                    message=msg,
+                    line_id=flag_line_id,
                     refdes=all_refdes,
-                    mpn=None,
+                    mpn=flag_mpn,
                     bus_segment=seg_name,
                     details={
                         "address": addr,
                         "line_ids": line_ids,
                         "mpns": mpns,
+                        "same_line": same_line_collision,
                     },
                 )
             )

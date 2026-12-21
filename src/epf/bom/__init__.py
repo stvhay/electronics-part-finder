@@ -1,5 +1,29 @@
 """BOM schemas, pricing solver, lockfiles, risk auditing, alternates & open IO (M5)."""
 
+from epf.bom.alternates import find_alternates
+from epf.bom.audit import audit_bom, check_bus_consistency
+from epf.bom.io import (
+    BomExportResult,
+    export_bom,
+    export_bom_csv,
+    export_bom_digikey_csv,
+    export_bom_jlcpcb_csv,
+    export_bom_json,
+    export_bom_kicad_csv,
+    import_bom,
+    import_bom_csv,
+    import_bom_json,
+    import_bom_kicad_csv,
+    import_bom_kicad_xml,
+)
+from epf.bom.lockfile import (
+    build_bom_lockfile,
+    compute_active_claims_sha256,
+    compute_file_sha256,
+    diff_bom_lockfiles,
+    load_bom_lockfile,
+    write_bom_lockfile,
+)
 from epf.bom.models import (
     AlternateCandidateReport,
     AlternatesReport,
@@ -37,6 +61,11 @@ from epf.bom.models import (
     save_bom_yaml,
     save_constraints_yaml,
 )
+from epf.bom.pricing import (
+    price_bom_ladder,
+    price_bom_line,
+    solve_offer_allocation,
+)
 
 __all__ = [
     "AlternateCandidateReport",
@@ -46,6 +75,7 @@ __all__ = [
     "BomAuditReport",
     "BomDocument",
     "BomExportFormat",
+    "BomExportResult",
     "BomImportFormat",
     "BomLine",
     "BomLineAudit",
@@ -67,11 +97,34 @@ __all__ = [
     "RiskFlag",
     "RiskFlagCode",
     "RiskSeverity",
+    "audit_bom",
+    "build_bom_lockfile",
+    "check_bus_consistency",
+    "compute_active_claims_sha256",
     "compute_attrition",
+    "compute_file_sha256",
     "default_attrition_rules",
+    "diff_bom_lockfiles",
+    "export_bom",
+    "export_bom_csv",
+    "export_bom_digikey_csv",
+    "export_bom_jlcpcb_csv",
+    "export_bom_json",
+    "export_bom_kicad_csv",
+    "find_alternates",
+    "import_bom",
+    "import_bom_csv",
+    "import_bom_json",
+    "import_bom_kicad_csv",
+    "import_bom_kicad_xml",
+    "load_bom_lockfile",
     "load_bom_yaml",
     "load_constraints_yaml",
     "normalize_i2c_address",
+    "price_bom_ladder",
+    "price_bom_line",
     "save_bom_yaml",
     "save_constraints_yaml",
+    "solve_offer_allocation",
+    "write_bom_lockfile",
 ]
