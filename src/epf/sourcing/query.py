@@ -56,7 +56,12 @@ if TYPE_CHECKING:
     from epf.silicon_truth.curves import BehavioralCurve
     from epf.sourcing.jlcpcb import JlcpcbCatalog
 
-VALID_SOURCES: frozenset[str] = frozenset({"auto", "local", "jlcpcb", "lcsc", "digikey", "mouser"})
+LIVE_PROVIDER_SOURCES: frozenset[str] = frozenset(
+    {"digikey", "mouser", "arrow", "nexar", "farnell"}
+)
+VALID_SOURCES: frozenset[str] = frozenset({"auto", "local", "jlcpcb", "lcsc"}) | (
+    LIVE_PROVIDER_SOURCES
+)
 
 # Hook signature allowing epf.openness.gate to plug in without circular imports:
 # (part, policy_name) -> (verdict_str, reasons)
@@ -1384,7 +1389,7 @@ def _normalize_source_name(source: str) -> str:
     if src not in VALID_SOURCES:
         raise ValueError(
             f"Invalid source {source!r}; expected one of: "
-            "auto, local, jlcpcb, lcsc, digikey, mouser."
+            "auto, local, jlcpcb, lcsc, digikey, mouser, arrow, nexar, farnell."
         )
     return "jlcpcb" if src == "lcsc" else src
 
@@ -1484,7 +1489,7 @@ def _resolve_ordered_live(
     all_live: list[ProviderAdapter],
     src: str,
 ) -> list[ProviderAdapter]:
-    if src in ("digikey", "mouser"):
+    if src in LIVE_PROVIDER_SOURCES:
         return [
             *[p for p in all_live if p.provider_name.lower() == src],
             *[p for p in all_live if p.provider_name.lower() != src],
@@ -1587,7 +1592,7 @@ def search_parts(
         need_live_tier = False
         warnings.append(WARN_NDA_OUTBOUND_SUPPRESSED)
     else:
-        need_live_tier = src in ("digikey", "mouser") or (src == "auto" and len(collected) == 0)
+        need_live_tier = src in LIVE_PROVIDER_SOURCES or (src == "auto" and len(collected) == 0)
     factory_created: list[ProviderAdapter] = []
     try:
         if need_live_tier and not ordered_live and provider_factory is not None:
@@ -1602,7 +1607,7 @@ def search_parts(
             for idx, prov in enumerate(ordered_live):
                 is_primary = idx == 0 or src == "auto"
                 # Only hit secondary live providers when requested source failed or auto mode.
-                if src in ("digikey", "mouser") and not is_primary and live_succeeded:
+                if src in LIVE_PROVIDER_SOURCES and not is_primary and live_succeeded:
                     break
                 try:
                     live_req = _build_live_search_request(
@@ -1903,10 +1908,10 @@ def get_part_with_fallback(
     project_owned_query = query_matches_project_part(project_db, mpn_or_sku)
     if project_owned_query:
         need_live_tier = False
-        if src in ("digikey", "mouser"):
+        if src in LIVE_PROVIDER_SOURCES:
             warnings.append(WARN_NDA_OUTBOUND_SUPPRESSED)
     else:
-        need_live_tier = src in ("digikey", "mouser") or (src == "auto" and not collected)
+        need_live_tier = src in LIVE_PROVIDER_SOURCES or (src == "auto" and not collected)
     factory_created: list[ProviderAdapter] = []
     try:
         if need_live_tier and not ordered_live and provider_factory is not None:
@@ -1919,7 +1924,7 @@ def get_part_with_fallback(
             live_succeeded = False
             last_fatal_exc: QuotaExhaustedError | UpstreamError | None = None
             for idx, prov in enumerate(ordered_live):
-                if src in ("digikey", "mouser") and idx > 0 and live_succeeded:
+                if src in LIVE_PROVIDER_SOURCES and idx > 0 and live_succeeded:
                     break
                 try:
                     details: PartDetailsResult = prov.get_part(mpn_or_sku, raw=raw)

@@ -139,6 +139,12 @@ PORTABLE_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
         "shared_bonded_positions",
         "diff_keyword_variant",
         "curve_note",
+        "csv_format",
+        "point_count",
+        "csv_part_number",
+        "csv_manufacturer",
+        "derived_from_pct_change",
+        "nominal_cap_f",
         "temperature_c",
         "vdd_v",
         "test_condition",
@@ -1468,6 +1474,15 @@ def _load_curves_rows(
         if str(row["source_tier"]).strip().lower() == SourceTier.DISTRIBUTOR_API.value:
             skipped_dist += 1
             continue
+        meta_raw = orjson.loads(row["metadata_json"])
+        if isinstance(meta_raw, dict) and "source_filename" in meta_raw:
+            _assert_no_private_paths(
+                meta_raw["source_filename"],
+                "$.behavioral_curve.metadata_json.source_filename",
+            )
+            meta_clean: Any = {k: v for k, v in meta_raw.items() if k != "source_filename"}
+        else:
+            meta_clean = meta_raw
         raw_curve = {
             "curve_id": str(row["curve_id"]),
             "scope": str(row["scope"]),
@@ -1483,7 +1498,7 @@ def _load_curves_rows(
             "source_tier": str(row["source_tier"]),
             "source_vendor": row["source_vendor"],
             "source_blob_sha256": row["source_blob_sha256"],
-            "metadata_json": orjson.loads(row["metadata_json"]),
+            "metadata_json": meta_clean,
             "created_at": str(row["created_at"]),
             "updated_at": str(row["updated_at"]),
         }

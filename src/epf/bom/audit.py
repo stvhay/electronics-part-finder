@@ -53,7 +53,6 @@ from epf.core.units import (
 from epf.openness.gate import check_openness
 from epf.openness.models import OpennessRiskFlag, get_policy
 from epf.openness.store import OpennessStore
-from epf.silicon_truth.collateral import CollateralSeverity, load_unacknowledged_errata
 from epf.silicon_truth.ecad import EcadFindingCode, check_ecad_readiness
 from epf.silicon_truth.pinmap_models import DefectSeverity, PinMap, SymbolDefectCode
 from epf.silicon_truth.verify_symbol import SymbolLoadError, verify_symbol_file
@@ -1384,6 +1383,12 @@ def audit_bom(
                 )
 
             # Layer-D design_collateral errata (strict scope isolation; works without PinMap).
+            # Lazy import breaks the collateral -> bom.models -> bom.__init__ -> bom.audit cycle.
+            from epf.silicon_truth.collateral import (
+                CollateralSeverity,
+                load_unacknowledged_errata,
+            )
+
             collateral_errata = load_unacknowledged_errata(
                 part.base_electrical_key,
                 package_code=line.package_code or part.package_code,

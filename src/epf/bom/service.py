@@ -25,6 +25,7 @@ from epf.core.models import EnvelopeMeta, ExitCode, SourceTier
 from epf.openness.models import get_policy
 from epf.sourcing.base import MissingCredentialsError
 from epf.sourcing.jlcpcb import JlcpcbCatalog
+from epf.sourcing.query import LIVE_PROVIDER_SOURCES, VALID_SOURCES
 from epf.sourcing.service import build_live_providers
 
 
@@ -175,9 +176,10 @@ def run_part_alternates_service(
 ) -> BomServiceResult:
     """Shared PinMap-compatible, constraint-checked alternate ranking workflow."""
     src_norm = source.strip().lower()
-    if src_norm not in ("auto", "local", "jlcpcb", "lcsc", "digikey", "mouser"):
+    if src_norm not in VALID_SOURCES:
         msg = (
-            f"Invalid --source {source!r}; expected auto, local, jlcpcb, lcsc, digikey, or mouser."
+            f"Invalid --source {source!r}; expected auto, local, jlcpcb, lcsc, "
+            "digikey, mouser, arrow, nexar, or farnell."
         )
         return BomServiceResult(
             data={"error": msg}, ok=False, warnings=[msg], exit_code=ExitCode.USAGE_ERROR
@@ -244,7 +246,7 @@ def run_part_alternates_service(
         )
 
     try:
-        if src_norm in ("digikey", "mouser"):
+        if src_norm in LIVE_PROVIDER_SOURCES:
             with Database(global_db_path) as global_db:
                 global_db.migrate()
                 project_db: Database | None = None
@@ -336,7 +338,7 @@ def run_part_alternates_service(
         ok=True,
         warnings=report.warnings,
         meta=EnvelopeMeta(
-            cache_hit=(src_norm not in ("digikey", "mouser")),
+            cache_hit=(src_norm not in LIVE_PROVIDER_SOURCES),
             degraded=report.degraded,
         ),
         exit_code=ExitCode.OK,

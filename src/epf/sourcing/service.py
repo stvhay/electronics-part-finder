@@ -18,6 +18,7 @@ from epf.core.models import (
     QuotaEntry,
     SourceTier,
 )
+from epf.sourcing.arrow import ArrowAdapter
 from epf.sourcing.base import (
     MissingCredentialsError,
     PartNotFoundError,
@@ -26,9 +27,12 @@ from epf.sourcing.base import (
     UpstreamError,
 )
 from epf.sourcing.digikey import DigiKeyAdapter
+from epf.sourcing.farnell import FarnellAdapter
 from epf.sourcing.jlcpcb import JlcpcbCatalog
 from epf.sourcing.mouser import MouserAdapter
+from epf.sourcing.nexar import NexarAdapter
 from epf.sourcing.query import (
+    LIVE_PROVIDER_SOURCES,
     VALID_SOURCES,
     ConstraintParseError,
     EvaluatedCandidate,
@@ -164,6 +168,7 @@ def build_live_providers(
         return []
 
     token_cache = epf_home / ".digikey_token.json"
+    nexar_token_cache = epf_home / ".nexar_token.json"
     providers: list[ProviderAdapter] = []
 
     def _try_digikey(*, required: bool) -> None:
@@ -188,16 +193,57 @@ def build_live_providers(
             return
         providers.append(mouser)
 
+    def _try_arrow(*, required: bool) -> None:
+        arrow = ArrowAdapter(db, config=cfg)
+        try:
+            arrow._resolve_credentials()
+        except MissingCredentialsError:
+            arrow.close()
+            if required:
+                raise
+            return
+        providers.append(arrow)
+
+    def _try_nexar(*, required: bool) -> None:
+        nexar = NexarAdapter(db, config=cfg, token_cache_path=nexar_token_cache)
+        try:
+            nexar._resolve_credentials()
+        except MissingCredentialsError:
+            nexar.close()
+            if required:
+                raise
+            return
+        providers.append(nexar)
+
+    def _try_farnell(*, required: bool) -> None:
+        farnell = FarnellAdapter(db, config=cfg)
+        try:
+            farnell._resolve_api_key()
+        except MissingCredentialsError:
+            farnell.close()
+            if required:
+                raise
+            return
+        providers.append(farnell)
+
+    builders: list[tuple[str, Callable[..., None]]] = [
+        ("digikey", _try_digikey),
+        ("mouser", _try_mouser),
+        ("arrow", _try_arrow),
+        ("nexar", _try_nexar),
+        ("farnell", _try_farnell),
+    ]
+    builder_map = dict(builders)
+
     try:
-        if src == "digikey":
-            _try_digikey(required=True)
-            _try_mouser(required=False)
-        elif src == "mouser":
-            _try_mouser(required=True)
-            _try_digikey(required=False)
+        if src in LIVE_PROVIDER_SOURCES:
+            builder_map[src](required=True)
+            for name, fn in builders:
+                if name != src:
+                    fn(required=False)
         else:
-            _try_digikey(required=False)
-            _try_mouser(required=False)
+            for _name, fn in builders:
+                fn(required=False)
     except Exception:
         close_providers(providers)
         raise
@@ -311,7 +357,7 @@ def run_search_service(
     if src_norm not in VALID_SOURCES:
         msg = (
             f"Invalid --source {source!r}; expected one of: "
-            "auto, local, jlcpcb, lcsc, digikey, mouser."
+            "auto, local, jlcpcb, lcsc, digikey, mouser, arrow, nexar, farnell."
         )
         return SourcingServiceResult(
             data={"error": msg}, ok=False, warnings=[msg], exit_code=ExitCode.USAGE_ERROR
@@ -452,7 +498,7 @@ def run_part_get_service(
     if src_norm not in VALID_SOURCES:
         msg = (
             f"Invalid --source {source!r}; expected one of: "
-            "auto, local, jlcpcb, lcsc, digikey, mouser."
+            "auto, local, jlcpcb, lcsc, digikey, mouser, arrow, nexar, farnell."
         )
         return SourcingServiceResult(
             data={"error": msg}, ok=False, warnings=[msg], exit_code=ExitCode.USAGE_ERROR
@@ -588,7 +634,7 @@ def run_part_compare_service(
     if src_norm not in VALID_SOURCES:
         msg = (
             f"Invalid --source {source!r}; expected one of: "
-            "auto, local, jlcpcb, lcsc, digikey, mouser."
+            "auto, local, jlcpcb, lcsc, digikey, mouser, arrow, nexar, farnell."
         )
         return SourcingServiceResult(
             data={"error": msg}, ok=False, warnings=[msg], exit_code=ExitCode.USAGE_ERROR
