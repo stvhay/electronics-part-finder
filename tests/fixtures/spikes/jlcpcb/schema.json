@@ -1,0 +1,449 @@
+{
+  "source_repo": "CDFER/jlcpcb-parts-database",
+  "upstream_repo": "yaqwsx/jlcparts",
+  "source_url": "https://cdfer.github.io/jlcpcb-parts-database/jlcpcb-components.sqlite3",
+  "meta": {
+    "format": "source-db-v2"
+  },
+  "downloads": {
+    "csv": {
+      "url": "https://cdfer.github.io/jlcpcb-parts-database/jlcpcb-components-basic-preferred.csv",
+      "reused_cached": true,
+      "wire_bytes_downloaded": 122940,
+      "uncompressed_bytes": 1260635,
+      "last_modified": "Sun, 20 Dec 2026 05:55:53 GMT"
+    },
+    "sqlite": {
+      "url": "https://cdfer.github.io/jlcpcb-parts-database/jlcpcb-components.sqlite3",
+      "reused_cached": true,
+      "wire_bytes_downloaded": 71209751,
+      "uncompressed_bytes": 514994176,
+      "last_modified": "Sun, 20 Dec 2026 05:55:53 GMT"
+    }
+  },
+  "counts": {
+    "total": 611138,
+    "present_1": 611138,
+    "stock_ge_5": 611138,
+    "stock_ge_100": 417573,
+    "stock_ge_1000": 243975,
+    "lcsc_components_rows": 75360,
+    "lcsc_join_overlap": 7831,
+    "lcsc_join_pct": 1.28
+  },
+  "fts5_actual_match_hits": {
+    "10uF": 0,
+    "0402": 0,
+    "LM393": 0
+  },
+  "tier_breakdown": [
+    {
+      "library_type": "expand",
+      "preferred": 0,
+      "basic": 0,
+      "count": 609577
+    },
+    {
+      "library_type": "expand",
+      "preferred": 1,
+      "basic": 0,
+      "count": 1210
+    },
+    {
+      "library_type": "base",
+      "preferred": 0,
+      "basic": 1,
+      "count": 351
+    }
+  ],
+  "freshness": {
+    "fetched_at_min": "2026-09-14T16:53:30+00:00",
+    "fetched_at_max": "2026-12-19T22:30:59+00:00",
+    "last_on_stock_min": "2026-09-14T16:53:30+00:00",
+    "last_on_stock_max": "2026-12-19T22:30:59+00:00"
+  },
+  "explicit_indexes": [
+    "sqlite_autoindex_meta_1"
+  ],
+  "objects": [
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_meta_1",
+      "tbl_name": "meta",
+      "sql": null
+    },
+    {
+      "type": "table",
+      "name": "jlc_components",
+      "tbl_name": "jlc_components",
+      "sql": "CREATE TABLE jlc_components (\n                lcsc INTEGER PRIMARY KEY NOT NULL,\n                fetched_at INTEGER NOT NULL,\n                present INTEGER NOT NULL,\n                sync_seen INTEGER NOT NULL DEFAULT 0,\n                category TEXT NOT NULL,\n                subcategory TEXT NOT NULL,\n                mfr TEXT NOT NULL,\n                package TEXT NOT NULL,\n                joints INTEGER NOT NULL,\n                manufacturer TEXT NOT NULL,\n                library_type TEXT NOT NULL,\n                preferred INTEGER NOT NULL,\n                last_on_stock INTEGER NOT NULL,\n                description TEXT NOT NULL,\n                datasheet TEXT NOT NULL,\n                stock INTEGER NOT NULL,\n                price TEXT NOT NULL,\n                attributes TEXT NOT NULL,\n                rohs INTEGER,\n                eccn TEXT NOT NULL,\n                assembly INTEGER,\n                assembly_process TEXT,\n                assembly_mode TEXT,\n                website_component_id TEXT,\n                attrition TEXT NOT NULL\n            , basic INTEGER DEFAULT 0)"
+    },
+    {
+      "type": "table",
+      "name": "jlc_components_fts",
+      "tbl_name": "jlc_components_fts",
+      "sql": "CREATE VIRTUAL TABLE jlc_components_fts USING fts5(\n            lcsc,\n            mfr,\n            package,\n            description,\n            datasheet,\n            content='jlc_components'\n        )"
+    },
+    {
+      "type": "table",
+      "name": "jlc_components_fts_config",
+      "tbl_name": "jlc_components_fts_config",
+      "sql": "CREATE TABLE 'jlc_components_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID"
+    },
+    {
+      "type": "table",
+      "name": "jlc_components_fts_data",
+      "tbl_name": "jlc_components_fts_data",
+      "sql": "CREATE TABLE 'jlc_components_fts_data'(id INTEGER PRIMARY KEY, block BLOB)"
+    },
+    {
+      "type": "table",
+      "name": "jlc_components_fts_docsize",
+      "tbl_name": "jlc_components_fts_docsize",
+      "sql": "CREATE TABLE 'jlc_components_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)"
+    },
+    {
+      "type": "table",
+      "name": "jlc_components_fts_idx",
+      "tbl_name": "jlc_components_fts_idx",
+      "sql": "CREATE TABLE 'jlc_components_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID"
+    },
+    {
+      "type": "table",
+      "name": "lcsc_components",
+      "tbl_name": "lcsc_components",
+      "sql": "CREATE TABLE lcsc_components (\n                lcsc INTEGER PRIMARY KEY NOT NULL,\n                fetched_at INTEGER NOT NULL,\n                manufacturer TEXT NOT NULL,\n                attributes TEXT NOT NULL,\n                image TEXT,\n                url_slug TEXT\n            )"
+    },
+    {
+      "type": "table",
+      "name": "meta",
+      "tbl_name": "meta",
+      "sql": "CREATE TABLE meta (\n                key TEXT PRIMARY KEY NOT NULL,\n                value TEXT NOT NULL\n            )"
+    },
+    {
+      "type": "table",
+      "name": "sqlite_stat1",
+      "tbl_name": "sqlite_stat1",
+      "sql": "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
+    }
+  ],
+  "table_info": {
+    "jlc_components": [
+      {
+        "cid": 0,
+        "name": "lcsc",
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 1
+      },
+      {
+        "cid": 1,
+        "name": "fetched_at",
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 2,
+        "name": "present",
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 3,
+        "name": "sync_seen",
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt_value": "0",
+        "pk": 0
+      },
+      {
+        "cid": 4,
+        "name": "category",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 5,
+        "name": "subcategory",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 6,
+        "name": "mfr",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 7,
+        "name": "package",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 8,
+        "name": "joints",
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 9,
+        "name": "manufacturer",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 10,
+        "name": "library_type",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 11,
+        "name": "preferred",
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 12,
+        "name": "last_on_stock",
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 13,
+        "name": "description",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 14,
+        "name": "datasheet",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 15,
+        "name": "stock",
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 16,
+        "name": "price",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 17,
+        "name": "attributes",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 18,
+        "name": "rohs",
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 19,
+        "name": "eccn",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 20,
+        "name": "assembly",
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 21,
+        "name": "assembly_process",
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 22,
+        "name": "assembly_mode",
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 23,
+        "name": "website_component_id",
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 24,
+        "name": "attrition",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 25,
+        "name": "basic",
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt_value": "0",
+        "pk": 0
+      }
+    ],
+    "lcsc_components": [
+      {
+        "cid": 0,
+        "name": "lcsc",
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 1
+      },
+      {
+        "cid": 1,
+        "name": "fetched_at",
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 2,
+        "name": "manufacturer",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 3,
+        "name": "attributes",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 4,
+        "name": "image",
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 5,
+        "name": "url_slug",
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
+      }
+    ],
+    "meta": [
+      {
+        "cid": 0,
+        "name": "key",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 1
+      },
+      {
+        "cid": 1,
+        "name": "value",
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt_value": null,
+        "pk": 0
+      }
+    ]
+  },
+  "csv_summary": {
+    "columns": [
+      "lcsc",
+      "fetched_at",
+      "present",
+      "sync_seen",
+      "category",
+      "subcategory",
+      "mfr",
+      "package",
+      "joints",
+      "manufacturer",
+      "library_type",
+      "preferred",
+      "last_on_stock",
+      "description",
+      "datasheet",
+      "stock",
+      "price",
+      "attributes",
+      "rohs",
+      "eccn",
+      "assembly",
+      "assembly_process",
+      "assembly_mode",
+      "website_component_id",
+      "attrition",
+      "basic",
+      "Assembly Process",
+      "Min Order Qty",
+      "Attrition Qty"
+    ],
+    "row_count": 1587,
+    "basic_count": 352,
+    "preferred_count": 1235,
+    "pkg_0201_count": 0,
+    "in_csv_not_db_bp": 0,
+    "in_db_bp_not_csv": 0
+  }
+}
