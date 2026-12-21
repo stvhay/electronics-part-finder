@@ -490,10 +490,79 @@ CREATE INDEX IF NOT EXISTS idx_mpn_aliases_key
     ON mpn_aliases(canonical_base_electrical_key);
 """
 
+_MIGRATION_V4_SQL = """
+CREATE TABLE IF NOT EXISTS behavioral_curves (
+    curve_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'project')),
+    base_electrical_key TEXT NOT NULL,
+    package_code TEXT NOT NULL DEFAULT '',
+    curve_type TEXT NOT NULL,
+    x_key TEXT NOT NULL,
+    x_unit TEXT NOT NULL DEFAULT '',
+    y_key TEXT NOT NULL,
+    y_unit TEXT NOT NULL DEFAULT '',
+    conditions_json TEXT NOT NULL DEFAULT '{}',
+    points_json TEXT NOT NULL,
+    source_tier TEXT NOT NULL,
+    source_vendor TEXT,
+    source_blob_sha256 TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_curves_lookup
+    ON behavioral_curves(scope, base_electrical_key, package_code, curve_type);
+
+CREATE TABLE IF NOT EXISTS simulation_models (
+    model_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'project')),
+    base_electrical_key TEXT NOT NULL,
+    package_code TEXT NOT NULL DEFAULT '',
+    model_type TEXT NOT NULL,
+    blob_sha256 TEXT NOT NULL,
+    filename TEXT,
+    source_url TEXT,
+    source_tier TEXT NOT NULL DEFAULT 'manufacturer_structured',
+    conditions_json TEXT NOT NULL DEFAULT '{}',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE (scope, base_electrical_key, package_code, model_type, blob_sha256)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sim_models_lookup
+    ON simulation_models(scope, base_electrical_key, package_code, model_type);
+
+CREATE TABLE IF NOT EXISTS design_collateral (
+    collateral_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'project')),
+    base_electrical_key TEXT NOT NULL,
+    package_code TEXT NOT NULL DEFAULT '',
+    collateral_type TEXT NOT NULL,
+    doc_code TEXT,
+    title TEXT NOT NULL,
+    summary TEXT,
+    severity TEXT NOT NULL DEFAULT 'warning',
+    affected_pins_json TEXT NOT NULL DEFAULT '[]',
+    affected_revisions_json TEXT NOT NULL DEFAULT '[]',
+    source_url TEXT,
+    blob_sha256 TEXT,
+    published_at TEXT,
+    acknowledged_default INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_collateral_lookup
+    ON design_collateral(scope, base_electrical_key, package_code, collateral_type);
+"""
+
 MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "initial_core_schema", _MIGRATION_V1_SQL),
     (2, "silicon_truth_datasheet_and_pinmap_tables", _MIGRATION_V2_SQL),
     (3, "m3_ecad_refs_and_mpn_aliases", _MIGRATION_V3_SQL),
+    (4, "m7_curves_sim_models_and_design_collateral", _MIGRATION_V4_SQL),
 ]
 
 

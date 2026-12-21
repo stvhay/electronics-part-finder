@@ -37,8 +37,8 @@ def test_config_init_and_doctor_json_envelope(
     init_payload = orjson.loads(init_res.output)
     assert init_payload["ok"] is True
     assert init_payload["meta"]["schema_version"] == "1"
-    assert init_payload["data"]["schema_version"] == 3
-    assert init_payload["data"]["migrations_applied"] == [1, 2, 3]
+    assert init_payload["data"]["schema_version"] == 4
+    assert init_payload["data"]["migrations_applied"] == [1, 2, 3, 4]
     assert cfg_path.is_file()
     assert (home_path / "kb.sqlite").is_file()
 
@@ -49,7 +49,7 @@ def test_config_init_and_doctor_json_envelope(
     assert doc_payload["ok"] is True
     assert doc_payload["data"]["config_valid"] is True
     assert doc_payload["data"]["global_db_exists"] is True
-    assert doc_payload["data"]["global_schema_version"] == 3
+    assert doc_payload["data"]["global_schema_version"] == 4
     assert doc_payload["data"]["project_db_exists"] is False
 
 
