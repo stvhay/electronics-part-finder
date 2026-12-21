@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+import pytest
 
 from epf.openness.indexers import (
     LINUX_DEFAULT_SPARSE_SUBTREES,
@@ -13,12 +16,14 @@ from epf.openness.indexers import (
     index_zephyr_tree,
     parse_makefile_kconfigs,
     parse_whence_text,
+    sync_upstream_repos,
 )
 from epf.openness.models import (
     BusOrMatchType,
     UpstreamRepoName,
     WhenceRedistributableClass,
 )
+from epf.openness.store import OpennessStore
 
 LINUX_SHA = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 LIBCAM_SHA = "9b18b4427c28a51ceb895f92847adc5f60cfbdfd"
@@ -524,3 +529,120 @@ Licence: Licensed under the MIT license.
         by_name["true_mit_drv"].redistributable_class
         == WhenceRedistributableClass.OPEN_DRIVER_REDISTRIBUTABLE_BLOB
     )
+
+
+def test_fu012_parse_whence_per_file_soc_scopes() -> None:
+    """FU-012: Track per-file SoC scopes accurately across multi-SoC WHENCE stanzas."""
+    whence = """\
+--------------------------------------------------------------------------
+Driver: qcom_q6v5_pas - Qualcomm PAS remoteproc
+# qcom/sc7280
+File: qcom/sc7280/adsp.mbn
+RawFile: qcom/sc7280/cdsp.mbn
+File: qcom/sm8250/slpi.mbn
+# qcom/qcm6490
+File: qcom/shared_qcm6490.bin
+Link: qcom/qcm6490/ipa_fws.mbn -> ipa_fws_base.mbn
+
+File: qcom/unscoped_common.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+SPDX-License-Identifier: LicenseRef-LICENSE.qcom
+"""
+    entries = parse_whence_text(whence, FW_SHA)
+    assert len(entries) == 1
+    q6 = entries[0]
+    assert q6.file_soc_scopes == {
+        "qcom/sc7280/adsp.mbn": ["qcom/sc7280"],
+        "qcom/sc7280/cdsp.mbn": ["qcom/sc7280"],
+        "qcom/sm8250/slpi.mbn": ["qcom/sm8250"],
+        "qcom/shared_qcm6490.bin": ["qcom/qcm6490"],
+        "qcom/qcm6490/ipa_fws.mbn": ["qcom/qcm6490"],
+    }
+    assert "qcom/unscoped_common.bin" not in q6.file_soc_scopes
+    assert q6.soc_scopes == ["qcom/sc7280", "qcom/sm8250", "qcom/qcm6490"]
+
+
+def test_verify_blc_p1_5_whence_orphan_superseded_and_blank_line_comments() -> None:
+    """P1-5: Superseded, blank-line-separated, and orphan comments never pollute soc_scopes."""
+    whence = """\
+--------------------------------------------------------------------------
+Driver: superseded_file_drv
+# qcom/sc7280
+File: qcom/sm8250/adsp.mbn
+File: qcom/unscoped_common.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: superseded_link_drv
+# qcom/sc7280
+Link: qcom/sm8250/ipa_fws.mbn -> ../common/ipa_fws.mbn
+File: qcom/unscoped_after_link.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: blank_line_comment_drv
+# qcom/sc7280
+
+File: qcom/unscoped_blank.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: orphan_comment_drv
+File: qcom/sm8250/cdsp.mbn
+# qcom/sc7280
+Licence: Redistributable. See LICENSE.qcom for details.
+--------------------------------------------------------------------------
+Driver: genuine_comment_scoped_drv
+# qcom/qcm6490
+File: qcom/shared_qcm6490.bin
+Link: qcom/shared_qcm6490_link.bin -> shared_qcm6490.bin
+Licence: Redistributable. See LICENSE.qcom for details.
+"""
+    entries = parse_whence_text(whence, FW_SHA)
+    by_name = {e.driver_name: e for e in entries}
+
+    # Superseded by different path-scoped File:
+    sf = by_name["superseded_file_drv"]
+    assert sf.soc_scopes == ["qcom/sm8250"]
+    assert sf.file_soc_scopes == {"qcom/sm8250/adsp.mbn": ["qcom/sm8250"]}
+
+    # Superseded by different path-scoped Link:
+    sl = by_name["superseded_link_drv"]
+    assert sl.soc_scopes == ["qcom/sm8250"]
+    assert sl.file_soc_scopes == {"qcom/sm8250/ipa_fws.mbn": ["qcom/sm8250"]}
+
+    # Blank line clears active comment scope before any file inherits it:
+    bl = by_name["blank_line_comment_drv"]
+    assert bl.soc_scopes == []
+    assert bl.file_soc_scopes == {}
+
+    # Orphan comment before Licence: with zero inheriting files:
+    oc = by_name["orphan_comment_drv"]
+    assert oc.soc_scopes == ["qcom/sm8250"]
+    assert oc.file_soc_scopes == {"qcom/sm8250/cdsp.mbn": ["qcom/sm8250"]}
+
+    # Genuine comment-scoped File: and Link: without path-derived scope inherit it:
+    gc = by_name["genuine_comment_scoped_drv"]
+    assert gc.soc_scopes == ["qcom/qcm6490"]
+    assert gc.file_soc_scopes == {
+        "qcom/shared_qcm6490.bin": ["qcom/qcm6490"],
+        "qcom/shared_qcm6490_link.bin": ["qcom/qcm6490"],
+    }
+
+
+@pytest.mark.live
+def test_fu012_live_upstream_sync_smoke(tmp_path: Path) -> None:
+    """FU-012: Opt-in live sparse upstream sync smoke test (requires EPF_RUN_LIVE_TESTS=1)."""
+    if os.environ.get("EPF_RUN_LIVE_TESTS") != "1":
+        pytest.skip(
+            "Set EPF_RUN_LIVE_TESTS=1 and run `pytest -m live` for live upstream sync smoke test."
+        )
+
+    cache_dir = tmp_path / "repos"
+    db_path = tmp_path / "upstream.sqlite"
+    with OpennessStore(db_path) as store:
+        synced = sync_upstream_repos([UpstreamRepoName.LINUX_FIRMWARE], cache_dir, store)
+        assert UpstreamRepoName.LINUX_FIRMWARE.value in synced
+        meta = synced[UpstreamRepoName.LINUX_FIRMWARE.value]
+        assert len(meta.commit_sha) == 40
+        assert meta.entry_count > 0
+        hits = store.search_whence("ath10k")
+        assert hits
+        assert all(len(h.commit_sha) == 40 for h in hits)

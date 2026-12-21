@@ -202,6 +202,13 @@ def openness_check(
         str | None,
         typer.Option("--category", help="Optional component category (e.g., camera, display)."),
     ] = None,
+    description: Annotated[
+        str | None,
+        typer.Option(
+            "--description",
+            help="Optional component description used to disambiguate camera/display roles.",
+        ),
+    ] = None,
     strict: Annotated[
         bool,
         typer.Option("--strict", help="Treat UNKNOWN_OPENNESS as gate failure (exit code 3)."),
@@ -283,6 +290,7 @@ def openness_check(
                         ident,
                         store=store,
                         category=category,
+                        description=description,
                         policy=policy_obj,
                     )
                     results_payload.append(res.model_dump(mode="json"))

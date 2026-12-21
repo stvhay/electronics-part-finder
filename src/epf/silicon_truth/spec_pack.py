@@ -51,6 +51,12 @@ from epf.silicon_truth.collateral import (
     CollateralType,
     DesignCollateral,
 )
+from epf.silicon_truth.curves import (
+    BehavioralCurve,
+    CurvePoint,
+    CurveType,
+    validate_canonical_curve_axes,
+)
 from epf.silicon_truth.pinmap_models import (
     ActivePolarity,
     DiffPolarity,
@@ -248,6 +254,10 @@ def _assert_global_scope(scope: Scope, *, label: str) -> Scope:
 
 
 def _validate_optional_sha256(value: Any, *, field_name: str) -> str | None:
+    if isinstance(value, str) and not value.isascii():
+        raise PackIntegrityError(
+            f"Invalid SHA-256 in {field_name!r}: non-ASCII characters are forbidden."
+        )
     cleaned = _blank_to_none(value)
     if cleaned is None:
         return None
@@ -257,6 +267,15 @@ def _validate_optional_sha256(value: Any, *, field_name: str) -> str | None:
         return validate_sha256(cleaned)
     except BlobError as exc:
         raise PackIntegrityError(f"Invalid SHA-256 in {field_name!r}: {exc}") from exc
+
+
+def _digests_equal(actual: str, expected: str, *, field_name: str) -> bool:
+    """Compare two hex digests in constant time, rejecting non-ASCII cleanly."""
+    if not actual.isascii() or not expected.isascii():
+        raise PackIntegrityError(f"Invalid non-ASCII checksum in {field_name!r}.")
+    actual_bytes = actual.strip().lower().encode("ascii")
+    expected_bytes = expected.strip().lower().encode("ascii")
+    return hmac.compare_digest(actual_bytes, expected_bytes)
 
 
 def _validate_portable_metadata(raw: Any, *, field_path: str) -> dict[str, PortableScalar]:
@@ -849,7 +868,7 @@ class PortableBehavioralCurve(_PortableModel):
     scope: Scope = Scope.GLOBAL
     base_electrical_key: str = Field(min_length=1)
     package_code: str = ""
-    curve_type: str = Field(min_length=1)
+    curve_type: CurveType
     x_key: str = Field(min_length=1)
     x_unit: str = ""
     y_key: str = Field(min_length=1)
@@ -898,9 +917,47 @@ class PortableBehavioralCurve(_PortableModel):
         return _validate_curve_points(value, field_path="$.behavioral_curve.points_json")
 
     @model_validator(mode="after")
-    def _val_paths(self) -> PortableBehavioralCurve:
+    def _val_invariants(self) -> PortableBehavioralCurve:
+        try:
+            validate_canonical_curve_axes(
+                self.curve_type,
+                self.x_key,
+                self.x_unit,
+                self.y_key,
+                self.y_unit,
+            )
+            self.to_domain()
+        except ValueError as exc:
+            raise PackIntegrityError(str(exc)) from exc
         _assert_no_private_paths(self.model_dump(mode="json"), "$.behavioral_curve")
         return self
+
+    def to_domain(self) -> BehavioralCurve:
+        pts = [
+            CurvePoint(x=pt["x"], y=pt["y"])
+            if isinstance(pt, dict)
+            else CurvePoint(x=pt[0], y=pt[1])
+            for pt in self.points_json
+        ]
+        return BehavioralCurve(
+            curve_id=self.curve_id,
+            scope=self.scope,
+            base_electrical_key=self.base_electrical_key,
+            package_code=self.package_code,
+            curve_type=self.curve_type,
+            x_key=self.x_key,
+            x_unit=self.x_unit,
+            y_key=self.y_key,
+            y_unit=self.y_unit,
+            conditions_json=dict(self.conditions_json),
+            points=pts,
+            source_tier=self.source_tier,
+            source_vendor=self.source_vendor,
+            source_blob_sha256=self.source_blob_sha256,
+            metadata_json=dict(self.metadata_json),
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+        )
 
 
 class SpecPackPayload(_PortableModel):
@@ -930,13 +987,25 @@ class SpecPackManifest(_PortableModel):
     payload_sha256: str | None = None
     counts: dict[str, int] = Field(default_factory=dict)
 
-    @field_validator("files", mode="after")
+    @field_validator("files", mode="before")
     @classmethod
-    def _val_files(cls, value: dict[str, str]) -> dict[str, str]:
+    def _val_files(cls, value: Any) -> dict[str, str]:
+        if not isinstance(value, dict):
+            raise PackIntegrityError(
+                "manifest.files must be a JSON object mapping filenames to SHA-256 checksums."
+            )
         out: dict[str, str] = {}
         for name, digest in value.items():
-            if name != "pack.json":
+            if not isinstance(name, str) or name != "pack.json":
                 raise PackIntegrityError(f"Unexpected file entry in manifest.files: {name!r}")
+            if not isinstance(digest, str):
+                raise PackIntegrityError(
+                    f"Invalid manifest checksum for {name!r}: expected SHA-256 string."
+                )
+            if not digest.isascii():
+                raise PackIntegrityError(
+                    f"Invalid manifest checksum for {name!r}: non-ASCII characters are forbidden."
+                )
             try:
                 out[name] = validate_sha256(digest)
             except BlobError as exc:
@@ -1238,7 +1307,7 @@ def _is_identifier_nda_owned(
 def _preflight_payload_nda_ownership(
     payload: SpecPackPayload,
     *,
-    global_db: Database,
+    global_db: Database | None,
     project_db: Database | None,
     project_blobs: BlobStore | None,
     global_blobs: BlobStore | None,
@@ -1303,57 +1372,53 @@ def _preflight_payload_nda_ownership(
 
 def _preflight_destination_scope_collisions(
     payload: SpecPackPayload,
-    global_db: Database,
+    global_db: Database | None,
+    *,
+    project_db: Database | None = None,
 ) -> None:
-    """Reject importing global rows whose IDs collide with existing scope='project' rows."""
-    conn = global_db.connection
-    if payload.claims and _table_exists(global_db, "spec_claims"):
-        for claim in payload.claims:
-            row = conn.execute(
-                "SELECT scope FROM spec_claims WHERE claim_id = ?",
-                (claim.claim_id,),
-            ).fetchone()
-            if row is not None and str(row["scope"]).strip().lower() != Scope.GLOBAL.value:
-                raise NdaPackExportError(
-                    f"Cross-scope collision on spec_claims.claim_id={claim.claim_id!r}: "
-                    f"existing destination scope is {row['scope']!r}."
-                )
+    """Reject importing global rows whose IDs collide with project rows in global or project DB."""
+    id_checks: tuple[tuple[str, str, list[str]], ...] = (
+        ("spec_claims", "claim_id", [c.claim_id for c in payload.claims]),
+        ("pinmaps", "pinmap_id", [p.pinmap_id for p in payload.pinmaps]),
+        (
+            "design_collateral",
+            "collateral_id",
+            [d.collateral_id for d in payload.design_collateral],
+        ),
+        ("behavioral_curves", "curve_id", [b.curve_id for b in payload.behavioral_curves]),
+    )
 
-    if payload.pinmaps and _table_exists(global_db, "pinmaps"):
-        for pm in payload.pinmaps:
-            row = conn.execute(
-                "SELECT scope FROM pinmaps WHERE pinmap_id = ?",
-                (pm.pinmap_id,),
-            ).fetchone()
-            if row is not None and str(row["scope"]).strip().lower() != Scope.GLOBAL.value:
-                raise NdaPackExportError(
-                    f"Cross-scope collision on pinmaps.pinmap_id={pm.pinmap_id!r}: "
-                    f"existing destination scope is {row['scope']!r}."
-                )
+    if global_db is not None:
+        gconn = global_db.connection
+        for table, id_col, ids in id_checks:
+            if not ids or not _table_exists(global_db, table):
+                continue
+            for item_id in ids:
+                row = gconn.execute(
+                    f"SELECT scope FROM {table} WHERE {id_col} = ?",
+                    (item_id,),
+                ).fetchone()
+                if row is not None and str(row["scope"]).strip().lower() != Scope.GLOBAL.value:
+                    raise NdaPackExportError(
+                        f"Cross-scope collision on {table}.{id_col}={item_id!r}: "
+                        f"existing destination scope is {row['scope']!r}."
+                    )
 
-    if payload.design_collateral and _table_exists(global_db, "design_collateral"):
-        for col in payload.design_collateral:
-            row = conn.execute(
-                "SELECT scope FROM design_collateral WHERE collateral_id = ?",
-                (col.collateral_id,),
-            ).fetchone()
-            if row is not None and str(row["scope"]).strip().lower() != Scope.GLOBAL.value:
-                raise NdaPackExportError(
-                    f"Cross-scope collision on design_collateral.collateral_id="
-                    f"{col.collateral_id!r}: existing destination scope is {row['scope']!r}."
-                )
-
-    if payload.behavioral_curves and _table_exists(global_db, "behavioral_curves"):
-        for curve in payload.behavioral_curves:
-            row = conn.execute(
-                "SELECT scope FROM behavioral_curves WHERE curve_id = ?",
-                (curve.curve_id,),
-            ).fetchone()
-            if row is not None and str(row["scope"]).strip().lower() != Scope.GLOBAL.value:
-                raise NdaPackExportError(
-                    f"Cross-scope collision on behavioral_curves.curve_id={curve.curve_id!r}: "
-                    f"existing destination scope is {row['scope']!r}."
-                )
+    if project_db is not None:
+        pconn = project_db.connection
+        for table, id_col, ids in id_checks:
+            if not ids or not _table_exists(project_db, table):
+                continue
+            for item_id in ids:
+                row = pconn.execute(
+                    f"SELECT scope FROM {table} WHERE {id_col} = ?",
+                    (item_id,),
+                ).fetchone()
+                if row is not None:
+                    raise NdaPackExportError(
+                        f"Project-overlay ID collision on {table}.{id_col}={item_id!r}: "
+                        f"existing project database row has scope {row['scope']!r}."
+                    )
 
 
 def _resolve_pack_format(out_path: Path, pack_format: str | None) -> str:
@@ -2033,9 +2098,18 @@ def _read_and_verify_pack(
             if not expected_sha:
                 raise PackIntegrityError("manifest.json is missing checksum for 'pack.json'.")
             actual_sha = _sha256_hex(members_data["pack.json"])
-            if not hmac.compare_digest(actual_sha.lower(), expected_sha.strip().lower()):
+            if not _digests_equal(
+                actual_sha, expected_sha, field_name="manifest.files['pack.json']"
+            ):
                 raise PackIntegrityError(
                     f"Checksum mismatch for pack.json: expected {expected_sha}, got {actual_sha}."
+                )
+            if manifest.payload_sha256 is not None and not _digests_equal(
+                actual_sha, manifest.payload_sha256, field_name="manifest.payload_sha256"
+            ):
+                raise PackIntegrityError(
+                    f"Checksum mismatch for manifest.payload_sha256: "
+                    f"expected {manifest.payload_sha256}, got {actual_sha}."
                 )
 
             try:
@@ -2094,9 +2168,22 @@ def _read_and_verify_pack(
         if not expected_sha:
             raise PackIntegrityError("JSON spec pack manifest is missing 'payload_sha256'.")
         actual_sha = _sha256_hex(_canonical_json_bytes(payload_raw))
-        if not hmac.compare_digest(actual_sha.lower(), expected_sha.strip().lower()):
+        if not _digests_equal(actual_sha, expected_sha, field_name="manifest.payload_sha256"):
             raise PackIntegrityError(
                 f"Checksum mismatch for JSON payload: expected {expected_sha}, got {actual_sha}."
+            )
+        if (
+            manifest.payload_sha256 is not None
+            and "pack.json" in manifest.files
+            and not _digests_equal(
+                actual_sha,
+                manifest.files["pack.json"],
+                field_name="manifest.files['pack.json']",
+            )
+        ):
+            raise PackIntegrityError(
+                f"Checksum mismatch for manifest.files['pack.json']: "
+                f"expected {manifest.files['pack.json']}, got {actual_sha}."
             )
 
         assert_pack_tos_and_nda_safe(wrapper_raw)
@@ -2403,9 +2490,10 @@ def _upsert_collateral_in_conn(
 
 def _upsert_curve_in_conn(
     conn: sqlite3.Connection,
-    curve: PortableBehavioralCurve,
+    curve: BehavioralCurve,
 ) -> None:
     """Upsert a global BehavioralCurve row inside an already-open transaction."""
+    points_payload = [{"x": p.x, "y": p.y} for p in curve.points]
     row = conn.execute(
         """
         INSERT INTO behavioral_curves (
@@ -2438,13 +2526,13 @@ def _upsert_curve_in_conn(
             Scope.GLOBAL.value,
             curve.base_electrical_key,
             curve.package_code,
-            curve.curve_type,
+            curve.curve_type.value,
             curve.x_key,
             curve.x_unit,
             curve.y_key,
             curve.y_unit,
-            _canonical_json_bytes(curve.conditions_json).decode("utf-8"),
-            _canonical_json_bytes(curve.points_json).decode("utf-8"),
+            canonical_conditions_json(curve.conditions_json),
+            _canonical_json_bytes(points_payload).decode("utf-8"),
             curve.source_tier.value,
             curve.source_vendor,
             curve.source_blob_sha256,
@@ -2496,7 +2584,7 @@ def _put_override_in_conn(conn: sqlite3.Connection, override: OpennessOverride) 
 
 def import_spec_pack(
     pack_path: Path,
-    global_db: Database,
+    global_db: Database | None,
     *,
     openness_db_path: Path | None = None,
     dry_run: bool = False,
@@ -2504,7 +2592,22 @@ def import_spec_pack(
     project_blobs: BlobStore | None = None,
     global_blobs: BlobStore | None = None,
 ) -> SpecPackImportReport:
-    """Strictly verify and atomically import a spec pack into ``global_db`` (and openness DB)."""
+    """Strictly verify and import a spec pack into ``global_db`` (and optional openness DB).
+
+    When ``dry_run=True``, ``global_db`` may be ``None`` (no global DB file created on disk)
+    while still running full pack verification, schema/ToS/NDA validation, and project-overlay
+    ownership/digest checks.
+
+    Commit boundary note: SQLite does not support atomic cross-database commits across two
+    separate database files (``kb.sqlite`` and ``openness/upstream.sqlite``). All mutations
+    are staged inside one ``BEGIN IMMEDIATE`` transaction per database before committing; if
+    ``kb.sqlite`` commits and the subsequent ``openness/upstream.sqlite`` commit fails, a
+    contextual ``SpecPackError`` is raised stating that the KB commit succeeded while the
+    openness commit failed and can be safely retried idempotently.
+    """
+    if not dry_run and global_db is None:
+        raise SpecPackError("global_db is required when dry_run=False.")
+
     # 1. Identical upfront verification & validation for both dry_run=True and dry_run=False.
     fmt, file_sha, manifest, payload = _read_and_verify_pack(pack_path)
     counts = _counts_for_payload(payload)
@@ -2521,17 +2624,19 @@ def import_spec_pack(
         global_blobs=global_blobs,
         context="import",
     )
-    _preflight_destination_scope_collisions(payload, global_db)
+    _preflight_destination_scope_collisions(payload, global_db, project_db=project_db)
 
     # Pre-materialize every domain object upfront so no conversion can fail mid-transaction.
     domain_claims = [c.to_domain() for c in payload.claims]
     domain_pinmaps = [p.to_domain() for p in payload.pinmaps]
     domain_collateral = [d.to_domain() for d in payload.design_collateral]
     domain_overrides = [o.to_domain() for o in payload.openness_overrides]
-    curves = list(payload.behavioral_curves)
+    domain_curves = [b.to_domain() for b in payload.behavioral_curves]
 
-    has_collateral_table = _table_exists(global_db, "design_collateral")
-    has_curves_table = _table_exists(global_db, "behavioral_curves")
+    has_collateral_table = (
+        True if global_db is None else _table_exists(global_db, "design_collateral")
+    )
+    has_curves_table = True if global_db is None else _table_exists(global_db, "behavioral_curves")
 
     imported = {k: 0 for k in counts}
     skipped = {k: 0 for k in counts}
@@ -2539,7 +2644,7 @@ def import_spec_pack(
 
     if domain_collateral and not has_collateral_table:
         warnings.append("Target database has no design_collateral table; migrate to schema v4.")
-    if curves and not has_curves_table:
+    if domain_curves and not has_curves_table:
         warnings.append("Target database has no behavioral_curves table; migrate to schema v4.")
     if domain_overrides and openness_db_path is None:
         warnings.append("No openness_db_path provided; skipped importing openness_overrides.")
@@ -2558,10 +2663,12 @@ def import_spec_pack(
         )
 
     # 2. Execute ALL KB mutations inside ONE single atomic SQLite transaction,
-    #    coordinated with ONE atomic OpennessStore transaction before committing.
+    #    staged alongside ONE atomic OpennessStore transaction before sequential commit.
+    assert global_db is not None
     now = utc_now()
     conn = global_db.connection
     ostore: OpennessStore | None = None
+    kb_committed = False
 
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -2583,13 +2690,13 @@ def import_spec_pack(
             else:
                 skipped["design_collateral"] += len(domain_collateral)
 
-        if curves:
+        if domain_curves:
             if has_curves_table:
-                for curve in curves:
+                for curve in domain_curves:
                     _upsert_curve_in_conn(conn, curve)
                     imported["behavioral_curves"] += 1
             else:
-                skipped["behavioral_curves"] += len(curves)
+                skipped["behavioral_curves"] += len(domain_curves)
 
         if domain_overrides:
             if openness_db_path is not None:
@@ -2602,12 +2709,25 @@ def import_spec_pack(
                 skipped["openness_overrides"] += len(domain_overrides)
 
         conn.execute("COMMIT")
+        kb_committed = True
         if ostore is not None and ostore._conn.in_transaction:
-            ostore._conn.execute("COMMIT")
+            try:
+                ostore._conn.execute("COMMIT")
+            except BaseException as exc:
+                if ostore._conn.in_transaction:
+                    ostore._conn.execute("ROLLBACK")
+                if isinstance(exc, Exception):
+                    raise SpecPackError(
+                        "Partial spec-pack import: knowledge base commit succeeded "
+                        f"({global_db.path}), but openness database commit failed "
+                        f"({openness_db_path}): {exc}. Re-running import is idempotent "
+                        "and will apply the remaining openness overrides."
+                    ) from exc
+                raise
     except BaseException:
         if ostore is not None and ostore._conn.in_transaction:
             ostore._conn.execute("ROLLBACK")
-        if conn.in_transaction:
+        if not kb_committed and conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
     finally:
