@@ -346,17 +346,11 @@ def run_search_service(
                 build_fn = live_providers_builder or (
                     lambda db, c, h, s: build_live_providers(db, c, h, source=s)
                 )
-                if src_norm != "auto":
-                    providers = build_fn(global_db, cfg, epf_home, src_norm)
                 resp = search_parts(
                     global_db,
                     project_db=project_db,
-                    providers=providers if providers else None,
-                    provider_factory=(
-                        (lambda: build_fn(global_db, cfg, epf_home, src_norm))
-                        if src_norm == "auto"
-                        else None
-                    ),
+                    providers=None,
+                    provider_factory=lambda: build_fn(global_db, cfg, epf_home, src_norm),
                     jlcpcb_catalog=jlcpcb_cat,
                     query=query,
                     category=category,
@@ -487,18 +481,12 @@ def run_part_get_service(
                 build_fn = live_providers_builder or (
                     lambda db, c, h, s: build_live_providers(db, c, h, source=s)
                 )
-                if src_norm != "auto":
-                    providers = build_fn(global_db, cfg, epf_home, src_norm)
                 resp = get_part_with_fallback(
                     global_db,
                     mpn,
                     project_db=project_db,
-                    providers=providers if providers else None,
-                    provider_factory=(
-                        (lambda: build_fn(global_db, cfg, epf_home, src_norm))
-                        if src_norm == "auto"
-                        else None
-                    ),
+                    providers=None,
+                    provider_factory=lambda: build_fn(global_db, cfg, epf_home, src_norm),
                     jlcpcb_catalog=jlcpcb_cat,
                     source=src_norm,
                     raw=raw,
@@ -644,8 +632,6 @@ def run_part_compare_service(
                 build_fn = live_providers_builder or (
                     lambda db, c, h, s: build_live_providers(db, c, h, source=s)
                 )
-                if src_norm != "auto":
-                    providers = build_fn(global_db, cfg, epf_home, src_norm)
 
                 def _lazy_compare_providers() -> list[ProviderAdapter]:
                     if not providers:
@@ -657,8 +643,8 @@ def run_part_compare_service(
                         global_db,
                         mpn,
                         project_db=project_db,
-                        providers=providers if providers else None,
-                        provider_factory=(_lazy_compare_providers if src_norm == "auto" else None),
+                        providers=None,
+                        provider_factory=_lazy_compare_providers,
                         close_factory_providers=False,
                         jlcpcb_catalog=jlcpcb_cat,
                         source=src_norm,

@@ -979,6 +979,24 @@ def test_finding1_filtered_auto_search_suppresses_nda_outbound(
     assert WARN_NDA_OUTBOUND_SUPPRESSED in r_explicit.warnings
     assert WARN_NDA_OUTBOUND_SUPPRESSED in r_get.warnings
 
+    # Explicit source="digikey" via MCP handlers must also defer build_live_providers
+    # and never invoke credential/secret hooks for NDA project-owned MPNs.
+    mcp_explicit_search = handle_parts_search(
+        query="NDA-MODEM-9000",
+        source="digikey",
+        default_project_root=ctx["proj_root"],
+    )
+    mcp_explicit_get = handle_part_get(
+        mpn="NDA-MODEM-9000",
+        source="digikey",
+        default_project_root=ctx["proj_root"],
+    )
+    assert mcp_explicit_search["ok"] is True
+    assert WARN_NDA_OUTBOUND_SUPPRESSED in mcp_explicit_search["warnings"]
+    assert mcp_explicit_get["ok"] is True
+    assert WARN_NDA_OUTBOUND_SUPPRESSED in mcp_explicit_get["warnings"]
+    assert not ctx["marker_file"].exists()
+
 
 def test_findings_2_3_4_nda_write_isolation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1254,15 +1272,24 @@ def test_findings_8_9_10_11_13_slice_paths_wal_corrupt_and_scope(
     writer.execute("PRAGMA journal_mode = WAL;")
     writer.execute("PRAGMA wal_autocheckpoint = 0;")
     writer.execute("CREATE TABLE t (v TEXT);")
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     writer.execute("INSERT INTO t (v) VALUES ('pending_wal_value');")
-    # Force closing without checkpointing by copying wal sidecar before removing shm.
+    # Capture main DB and uncheckpointed -wal sidecar before writer.close() checkpoints it.
     wal_sidecar = Path(f"{wal_db}-wal")
     shm_sidecar = Path(f"{wal_db}-shm")
+    saved_db = wal_db.read_bytes()
     saved_wal = wal_sidecar.read_bytes() if wal_sidecar.exists() else b""
+    assert len(saved_wal) > 0
     writer.close()
-    if saved_wal:
-        wal_sidecar.write_bytes(saved_wal)
+    wal_db.write_bytes(saved_db)
+    wal_sidecar.write_bytes(saved_wal)
     shm_sidecar.unlink(missing_ok=True)
+    # Confirm the pending row lives exclusively in -wal (not checkpointed into main DB).
+    imm_conn = sqlite3.connect(f"file:{wal_db}?immutable=1", uri=True)
+    try:
+        assert imm_conn.execute("SELECT v FROM t").fetchall() == []
+    finally:
+        imm_conn.close()
     with Database(wal_db, read_only=True) as ro_db:
         vals = [r["v"] for r in ro_db.connection.execute("SELECT v FROM t").fetchall()]
     assert vals == ["pending_wal_value"]
