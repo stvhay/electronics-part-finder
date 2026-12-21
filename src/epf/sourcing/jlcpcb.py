@@ -177,7 +177,11 @@ _TOL_PCT_RE = re.compile(r"[±+-]?\s*(\d+(?:\.\d+)?)\s*%")
 _TCR_RE = re.compile(r"[±+-]?\s*(\d+(?:\.\d+)?)\s*ppm\s*/\s*(?:℃|°C|C|K)", re.IGNORECASE)
 _FRAC_POWER_RE = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\s*W\s*$", re.IGNORECASE)
 _RDSON_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*([mµμukK]?)\s*(?:Ω|ω|ohm)\s*(?:@\s*(\d+(?:\.\d+)?)\s*V)?",
+    r"(\d+(?:\.\d+)?)\s*([mµμukK]?)\s*(?:Ω|ω|ohm)(?:\s*@\s*([^;\n]+))?",
+    re.IGNORECASE,
+)
+_RDSON_COND_V_RE = re.compile(
+    r"(?:([A-Za-z_][A-Za-z0-9_()]*)\s*=\s*)?(\d+(?:\.\d+)?)\s*(m?V)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _VGSTH_RE = re.compile(
@@ -705,8 +709,7 @@ def _parse_dielectric(val: str | None, desc: str | None = None) -> str | None:
 def _parse_rdson(text: str | None) -> tuple[float | None, float | None]:
     if not text:
         return (None, None)
-    compact = text.replace(" ", "")
-    match = _RDSON_RE.search(compact)
+    match = _RDSON_RE.search(text)
     if not match:
         return (None, None)
     rds_raw = f"{match.group(1)}{match.group(2)}Ω"
@@ -714,7 +717,16 @@ def _parse_rdson(text: str | None) -> tuple[float | None, float | None]:
         rds_qty = parse_quantity(rds_raw)
     except UnitParseError:
         return (None, None)
-    vgs = float(match.group(3)) if match.group(3) else None
+    vgs: float | None = None
+    cond_text = match.group(3)
+    if cond_text:
+        for vm in _RDSON_COND_V_RE.finditer(cond_text):
+            label = vm.group(1)
+            if label is not None and label.strip().lower() != "vgs":
+                continue
+            val = float(vm.group(2))
+            vgs = val * 1e-3 if vm.group(3).lower() == "mv" else val
+            break
     return (rds_qty.value, vgs)
 
 
@@ -2633,10 +2645,12 @@ class JlcpcbCatalog:
         min_stock: int | None = None,
         package_code: str | None = None,
         limit: int = 20,
+        offset: int = 0,
     ) -> list[PartCandidate]:
         """Execute offline FTS5 and/or typed SI-indexed parametric queries."""
         if not self.catalog_path.is_file() or limit < 1:
             return []
+        effective_offset = max(0, offset)
 
         parsed_constraints: list[ParsedConstraint] = []
         for item in constraints or ():
@@ -2690,6 +2704,7 @@ class JlcpcbCatalog:
                 min_stock=effective_min_stock,
                 pkg_filter=pkg_filter,
                 limit=limit,
+                offset=effective_offset,
             )
 
         return self._search_base_or_fts(
@@ -2702,6 +2717,7 @@ class JlcpcbCatalog:
             min_stock=effective_min_stock,
             pkg_filter=pkg_filter,
             limit=limit,
+            offset=effective_offset,
         )
 
     def _search_si_family(
@@ -2716,6 +2732,7 @@ class JlcpcbCatalog:
         min_stock: int,
         pkg_filter: str | None,
         limit: int,
+        offset: int = 0,
     ) -> list[PartCandidate]:
         attr_map = _SI_ATTR_MAP[family_table]
         clauses: list[str] = []
@@ -2780,9 +2797,9 @@ class JlcpcbCatalog:
                 f"WHERE {where_sql} "
                 "ORDER BY s.pcba_tier = 'basic' DESC, s.pcba_tier = 'preferred' DESC, "
                 "s.unit_price_qty1 IS NULL ASC, s.unit_price_qty1 ASC, s.stock_qty DESC "
-                "LIMIT ?"
+                "LIMIT ? OFFSET ?"
             )
-            params.append(limit)
+            params.extend([limit, max(0, offset)])
             matched_codes = [str(r[0]) for r in conn.execute(sql, params).fetchall()]
         else:
             # Pure covering index / single-table SI query first, then hydrate top-N rows by PK.
@@ -2791,9 +2808,9 @@ class JlcpcbCatalog:
                 f"WHERE {where_sql} "
                 "ORDER BY s.pcba_tier = 'basic' DESC, s.pcba_tier = 'preferred' DESC, "
                 "s.unit_price_qty1 IS NULL ASC, s.unit_price_qty1 ASC, s.stock_qty DESC "
-                "LIMIT ?"
+                "LIMIT ? OFFSET ?"
             )
-            params.append(limit)
+            params.extend([limit, max(0, offset)])
             si_rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
             if not si_rows:
                 return []
@@ -2857,6 +2874,7 @@ class JlcpcbCatalog:
         min_stock: int,
         pkg_filter: str | None,
         limit: int,
+        offset: int = 0,
     ) -> list[PartCandidate]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -2894,6 +2912,9 @@ class JlcpcbCatalog:
             else:
                 return []
 
+        effective_offset = max(0, offset)
+        target_end = effective_offset + limit
+
         if query:
             rows_found: list[sqlite3.Row] = []
             seen_codes: set[str] = set()
@@ -2914,14 +2935,14 @@ class JlcpcbCatalog:
                         "p.pcba_tier = 'basic' DESC, p.stock_qty DESC "
                         "LIMIT ?"
                     )
-                    prefix_params = [*params, mpn_prefix, upper_bound, mpn_prefix, limit]
+                    prefix_params = [*params, mpn_prefix, upper_bound, mpn_prefix, target_end]
                     for row in conn.execute(prefix_sql, prefix_params).fetchall():
                         code = str(row["lcsc_code"])
                         if code not in seen_codes:
                             seen_codes.add(code)
                             rows_found.append(row)
 
-            remaining = limit - len(rows_found)
+            remaining = target_end - len(rows_found)
             if remaining > 0:
                 fts_clauses = [*clauses, "jlc_parts_fts MATCH ?"]
                 fts_sql = (
@@ -2931,15 +2952,15 @@ class JlcpcbCatalog:
                     "ORDER BY rank "
                     "LIMIT ?"
                 )
-                fts_params = [*params, _escape_fts5(query), limit]
+                fts_params = [*params, _escape_fts5(query), target_end]
                 for row in conn.execute(fts_sql, fts_params).fetchall():
                     code = str(row["lcsc_code"])
                     if code not in seen_codes:
                         seen_codes.add(code)
                         rows_found.append(row)
-                        if len(rows_found) >= limit:
+                        if len(rows_found) >= target_end:
                             break
-            rows = rows_found
+            rows = rows_found[effective_offset:target_end]
         else:
             where_sql = " AND ".join(clauses) if clauses else "1 = 1"
             sql = (
@@ -2947,9 +2968,9 @@ class JlcpcbCatalog:
                 f"WHERE {where_sql} "
                 "ORDER BY p.pcba_tier = 'basic' DESC, p.pcba_tier = 'preferred' DESC, "
                 "p.stock_qty DESC "
-                "LIMIT ?"
+                "LIMIT ? OFFSET ?"
             )
-            params.append(limit)
+            params.extend([limit, effective_offset])
             rows = conn.execute(sql, params).fetchall()
         return [self._hydrate_candidate(conn, r) for r in rows]
 
@@ -2973,17 +2994,48 @@ class JlcpcbProviderAdapter:
                 total_count=0,
                 warnings=status.warnings,
             )
+        warnings = list(status.warnings)
+        resolved_category = request.category
+        if not resolved_category and request.category_id is not None:
+            warnings.append(
+                "UNSUPPORTED_CATEGORY_ID: offline JLCPCB mirror cannot resolve numeric "
+                f"category_id={request.category_id}; pass string category instead."
+            )
+            return SearchResult(
+                provider=JLCPCB_PROVIDER,
+                candidates=[],
+                total_count=0,
+                warnings=warnings,
+            )
+        if request.parameter_filters:
+            param_ids = sorted({pf.parameter_id for pf in request.parameter_filters})
+            warnings.append(
+                "UNSUPPORTED_PARAMETER_FILTERS: offline JLCPCB mirror does not support opaque "
+                f"numeric parameter_filters (parameter_ids={param_ids}); pass typed SI "
+                "constraints via JlcpcbCatalog.search(constraints=...) instead."
+            )
+            return SearchResult(
+                provider=JLCPCB_PROVIDER,
+                candidates=[],
+                total_count=0,
+                warnings=warnings,
+                applied_filters=[],
+            )
+        effective_offset = (
+            int(request.cursor) if (request.cursor and request.cursor.isdigit()) else request.offset
+        )
         candidates = self._catalog.search(
             request.query,
-            category=request.category,
+            category=resolved_category,
             in_stock_only=request.in_stock_only,
             limit=request.limit,
+            offset=effective_offset,
         )
         return SearchResult(
             provider=JLCPCB_PROVIDER,
             candidates=candidates,
             total_count=len(candidates),
-            warnings=status.warnings,
+            warnings=warnings,
         )
 
     def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
