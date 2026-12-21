@@ -874,6 +874,32 @@ def _extract_soc_scope_from_path(fw_path: str) -> str | None:
     return match.group(1)
 
 
+def _record_whence_file(
+    fw_path: str,
+    fw_files: list[str],
+    soc_scopes: list[str],
+    file_soc_scopes: dict[str, list[str]],
+    active_comment_scope: str | None,
+) -> str | None:
+    """Record a WHENCE firmware file and update per-file SoC scope mapping."""
+    fw_files.append(fw_path)
+    pscope = _extract_soc_scope_from_path(fw_path)
+    if pscope is not None:
+        soc_scopes.append(pscope)
+        scopes_for_file = file_soc_scopes.setdefault(fw_path, [])
+        if pscope not in scopes_for_file:
+            scopes_for_file.append(pscope)
+        # Explicit chip directory on this file supersedes any unrelated earlier comment.
+        if active_comment_scope is not None and active_comment_scope != pscope:
+            return None
+        return active_comment_scope
+    if active_comment_scope is not None:
+        scopes_for_file = file_soc_scopes.setdefault(fw_path, [])
+        if active_comment_scope not in scopes_for_file:
+            scopes_for_file.append(active_comment_scope)
+    return active_comment_scope
+
+
 def parse_whence_text(text: str, commit_sha: str) -> list[WhenceEntry]:
     """Parse ``linux-firmware/WHENCE`` text handling Spike S4 quirks and SoC scopes (FU-006)."""
     sha = validate_commit_sha40(commit_sha)
@@ -900,14 +926,21 @@ def parse_whence_text(text: str, commit_sha: str) -> list[WhenceEntry]:
         lic_lines: list[str] = []
         spdx_ids: list[str] = []
         soc_scopes: list[str] = []
+        file_soc_scopes: dict[str, list[str]] = {}
+        active_comment_scope: str | None = None
         in_lic = False
 
         for line in block:
             stripped = line.strip()
+            if not stripped:
+                in_lic = False
+                active_comment_scope = None
+                continue
             if stripped.startswith("#"):
                 in_lic = False
                 scope = _extract_soc_scope_from_comment(stripped)
                 if scope is not None:
+                    active_comment_scope = scope
                     soc_scopes.append(scope)
                 continue
 
@@ -916,31 +949,35 @@ def parse_whence_text(text: str, commit_sha: str) -> list[WhenceEntry]:
                 key, val = match.group(1), match.group(2).strip()
                 in_lic = False
                 if key == "Driver":
+                    active_comment_scope = None
                     if val:
                         drivers.append(val)
                 elif key in ("File", "RawFile"):
                     if val:
-                        fw_files.append(val)
-                        pscope = _extract_soc_scope_from_path(val)
-                        if pscope is not None:
-                            soc_scopes.append(pscope)
+                        active_comment_scope = _record_whence_file(
+                            val, fw_files, soc_scopes, file_soc_scopes, active_comment_scope
+                        )
                 elif key == "Link":
                     link_target = val.split("->", 1)[0].strip()
                     if link_target:
-                        fw_files.append(link_target)
-                        pscope = _extract_soc_scope_from_path(link_target)
-                        if pscope is not None:
-                            soc_scopes.append(pscope)
+                        active_comment_scope = _record_whence_file(
+                            link_target,
+                            fw_files,
+                            soc_scopes,
+                            file_soc_scopes,
+                            active_comment_scope,
+                        )
                 elif key in ("Licence", "License"):
+                    active_comment_scope = None
                     if val:
                         lic_lines.append(val)
                     in_lic = True
-                elif key == "SPDX-License-Identifier" and val:
-                    spdx_ids.append(val)
+                elif key == "SPDX-License-Identifier":
+                    active_comment_scope = None
+                    if val:
+                        spdx_ids.append(val)
             elif in_lic and stripped:
                 lic_lines.append(stripped)
-            elif in_lic and not stripped:
-                in_lic = False
 
         if not drivers:
             continue
@@ -948,6 +985,9 @@ def parse_whence_text(text: str, commit_sha: str) -> list[WhenceEntry]:
         dedup_fw = list(dict.fromkeys(fw_files))
         dedup_spdx = list(dict.fromkeys(spdx_ids))
         dedup_scopes = list(dict.fromkeys(soc_scopes))
+        dedup_file_scopes = {
+            fw: list(dict.fromkeys(scopes)) for fw, scopes in file_soc_scopes.items() if scopes
+        }
         lic_summary = " ".join(lic_lines).strip()
         if len(lic_summary) > 400:
             lic_summary = lic_summary[:397] + "..."
@@ -963,6 +1003,7 @@ def parse_whence_text(text: str, commit_sha: str) -> list[WhenceEntry]:
                     license_summary=lic_summary or None,
                     redistributable_class=rclass,
                     soc_scopes=dedup_scopes,
+                    file_soc_scopes=dict(dedup_file_scopes),
                     no_source_visible=no_source_visible,
                     commit_sha=sha,
                     line_start=s_ln,

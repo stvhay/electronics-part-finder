@@ -17,6 +17,7 @@ from epf.core.models import CanonicalPart, ConstraintVerdict, ExitCode, Openness
 from epf.openness import evaluate_part_openness
 from epf.openness.gate import check_openness, evaluate_for_search
 from epf.openness.models import (
+    SOC_FAMILY_ALIASES,
     BusOrMatchType,
     OpennessOverride,
     OpennessRiskFlag,
@@ -24,6 +25,7 @@ from epf.openness.models import (
     UpstreamRepoName,
     WhenceEntry,
     WhenceRedistributableClass,
+    expand_soc_aliases,
     get_policy,
 )
 from epf.openness.store import OpennessStore
@@ -800,3 +802,365 @@ def test_cli_openness_check_missing_db_does_not_create_file_f5(tmp_path: Path) -
     assert strict_payload["data"]["results"][0]["verdict"] == "UNKNOWN_OPENNESS"
     assert not missing_db.exists()
     assert not missing_db.parent.exists()
+
+
+def test_fu012_soc_family_aliases_and_strict_conservatism(tmp_path: Path) -> None:
+    """FU-012: Curated SoC-family aliases resolve bidirectionally while staying conservative."""
+    assert "sc7280" in SOC_FAMILY_ALIASES["qcm6490"]
+    assert "qcm6490" in SOC_FAMILY_ALIASES["sc7280"]
+    assert expand_soc_aliases("qcom,qcs6490") == ["qcom,qcs6490", "qcom,sc7280", "qcom,qcm6490"]
+
+    db_path = tmp_path / "upstream_aliases.sqlite"
+    with OpennessStore(db_path) as store:
+        store.replace_repo_drivers(
+            UpstreamRepoName.LINUX,
+            FULL_SHA,
+            [
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="Documentation/devicetree/bindings/arm/qcom.yaml",
+                    line_start=20,
+                    line_end=20,
+                    compatible_string="qcom,sc7280",
+                    subsystem="arm",
+                    bus_or_match_type=BusOrMatchType.DT_BINDING,
+                ),
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="Documentation/devicetree/bindings/arm/qcom.yaml",
+                    line_start=35,
+                    line_end=35,
+                    compatible_string="qcom,sm8250",
+                    subsystem="arm",
+                    bus_or_match_type=BusOrMatchType.DT_BINDING,
+                ),
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="Documentation/devicetree/bindings/arm/rockchip.yaml",
+                    line_start=50,
+                    line_end=50,
+                    compatible_string="rockchip,rk3588",
+                    subsystem="arm",
+                    bus_or_match_type=BusOrMatchType.DT_BINDING,
+                ),
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="Documentation/devicetree/bindings/arm/fsl.yaml",
+                    line_start=60,
+                    line_end=60,
+                    compatible_string="fsl,imx8mp",
+                    subsystem="arm",
+                    bus_or_match_type=BusOrMatchType.DT_BINDING,
+                ),
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="Documentation/devicetree/bindings/arm/bcm/brcm,bcm2835.yaml",
+                    line_start=70,
+                    line_end=70,
+                    compatible_string="brcm,bcm2712",
+                    subsystem="arm",
+                    bus_or_match_type=BusOrMatchType.DT_BINDING,
+                ),
+            ],
+        )
+        store.replace_whence_entries(
+            FW_SHA,
+            [
+                WhenceEntry(
+                    driver_name="qcom_q6v5_pas",
+                    firmware_files=["qcom/sc7280/adsp.mbn", "qcom/sm8250/adsp.mbn"],
+                    license_summary="Redistributable. See LICENSE.qcom for details.",
+                    redistributable_class=WhenceRedistributableClass.OPEN_DRIVER_REDISTRIBUTABLE_BLOB,
+                    soc_scopes=["qcom/sc7280", "qcom/sm8250"],
+                    file_soc_scopes={
+                        "qcom/sc7280/adsp.mbn": ["qcom/sc7280"],
+                        "qcom/sm8250/adsp.mbn": ["qcom/sm8250"],
+                    },
+                    commit_sha=FW_SHA,
+                    line_start=1,
+                    line_end=10,
+                ),
+            ],
+        )
+
+        # qcm6490 and qcs6490 resolve to sc7280 driver + sc7280 WHENCE (NOT sm8250!).
+        for q_ident in ("qcm6490", "qcs6490", "qcom,qcs6490"):
+            res = check_openness(q_ident, store=store, policy="open-phone-strict")
+            assert res.verdict == ConstraintVerdict.PASS, q_ident
+            assert res.openness_class == OpennessClass.OPEN_DRIVER_REDISTRIBUTABLE_BLOB
+            assert any(h.compatible_string == "qcom,sc7280" for h in res.driver_hits)
+            assert len(res.whence_hits) == 1
+            assert res.whence_hits[0].firmware_files == ["qcom/sc7280/adsp.mbn"]
+
+        # qrb5165 -> sm8250 (NOT sc7280!)
+        qrb = check_openness("qrb5165", store=store, policy="open-phone-strict")
+        assert qrb.verdict == ConstraintVerdict.PASS
+        assert qrb.openness_class == OpennessClass.OPEN_DRIVER_REDISTRIBUTABLE_BLOB
+        assert qrb.whence_hits[0].firmware_files == ["qcom/sm8250/adsp.mbn"]
+
+        # rk3588s -> rk3588, imx8mplus -> imx8mp, rpi5 -> bcm2712
+        for alias_q, expected_compat in (
+            ("rk3588s", "rockchip,rk3588"),
+            ("imx8mplus", "fsl,imx8mp"),
+            ("fsl,imx8mplus", "fsl,imx8mp"),
+            ("rpi5", "brcm,bcm2712"),
+        ):
+            res = check_openness(alias_q, store=store, policy="open-phone-strict")
+            assert res.verdict == ConstraintVerdict.PASS, alias_q
+            assert any(h.compatible_string == expected_compat for h in res.driver_hits)
+
+        # Wrong vendor prefix or unrelated chip prefixes MUST NOT falsely match.
+        for non_match in ("sony,qcs6490", "qcm649", "rk3566", "imx8m", "bcm2711"):
+            res = check_openness(non_match, store=store, policy="open-phone-strict")
+            assert res.verdict == ConstraintVerdict.UNKNOWN_OPENNESS, non_match
+
+
+def test_fu012_per_file_whence_scoping_and_legacy_db_migration(tmp_path: Path) -> None:
+    """FU-012: Per-file WHENCE avoids cross-SoC false positives and keeps old DBs readable."""
+    db_path = tmp_path / "upstream_per_file.sqlite"
+    with OpennessStore(db_path) as store:
+        store.replace_whence_entries(
+            FW_SHA,
+            [
+                WhenceEntry(
+                    driver_name="qcom_q6v5_pas",
+                    firmware_files=["qcom/sc7280/adsp.mbn", "qcom/sm8250/cdsp.mbn"],
+                    license_summary="Redistributable. See LICENSE.qcom for details.",
+                    redistributable_class=WhenceRedistributableClass.OPEN_DRIVER_REDISTRIBUTABLE_BLOB,
+                    soc_scopes=["qcom/sc7280", "qcom/sm8250"],
+                    file_soc_scopes={
+                        "qcom/sc7280/adsp.mbn": ["qcom/sc7280"],
+                        "qcom/sm8250/cdsp.mbn": ["qcom/sm8250"],
+                    },
+                    commit_sha=FW_SHA,
+                    line_start=1,
+                    line_end=12,
+                ),
+            ],
+        )
+
+        # Per-file narrowing isolates each SoC's firmware files.
+        sc = check_openness("sc7280", store=store, policy="open-phone-pragmatic")
+        assert len(sc.whence_hits) == 1
+        assert sc.whence_hits[0].firmware_files == ["qcom/sc7280/adsp.mbn"]
+        assert sc.whence_hits[0].soc_scopes == ["qcom/sc7280"]
+
+        sm = check_openness("sm8250", store=store, policy="open-phone-pragmatic")
+        assert len(sm.whence_hits) == 1
+        assert sm.whence_hits[0].firmware_files == ["qcom/sm8250/cdsp.mbn"]
+        assert sm.whence_hits[0].soc_scopes == ["qcom/sm8250"]
+
+        # Cross-SoC compound queries must NOT false-positive across separate File: lines.
+        cross1 = check_openness("sc7280 cdsp", store=store, policy="open-phone-pragmatic")
+        assert cross1.verdict == ConstraintVerdict.UNKNOWN_OPENNESS
+        assert cross1.whence_hits == []
+
+        cross2 = check_openness("sm8250 adsp", store=store, policy="open-phone-pragmatic")
+        assert cross2.verdict == ConstraintVerdict.UNKNOWN_OPENNESS
+        assert cross2.whence_hits == []
+
+        # Direct driver-name query returns the full stanza.
+        drv = check_openness("qcom_q6v5_pas", store=store, policy="open-phone-pragmatic")
+        assert len(drv.whence_hits) == 1
+        assert drv.whence_hits[0].firmware_files == [
+            "qcom/sc7280/adsp.mbn",
+            "qcom/sm8250/cdsp.mbn",
+        ]
+
+    # Legacy DB without file_soc_scopes_json column works read-only AND migrates cleanly RW.
+    legacy_db = tmp_path / "legacy_upstream.sqlite"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.executescript(
+        f"""
+        CREATE TABLE sync_metadata (
+            repo TEXT PRIMARY KEY,
+            commit_sha TEXT NOT NULL,
+            synced_at TEXT NOT NULL,
+            entry_count INTEGER NOT NULL
+        );
+        CREATE TABLE driver_entries (
+            id INTEGER PRIMARY KEY,
+            repo TEXT NOT NULL,
+            commit_sha TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            line_start INTEGER NOT NULL,
+            line_end INTEGER NOT NULL,
+            compatible_string TEXT NOT NULL,
+            subsystem TEXT NOT NULL,
+            driver_symbol TEXT,
+            bus_or_match_type TEXT NOT NULL,
+            kconfig_symbol TEXT
+        );
+        CREATE VIRTUAL TABLE driver_entries_fts USING fts5(
+            compatible_string, driver_symbol, kconfig_symbol, subsystem, file_path,
+            content='driver_entries', content_rowid='id', tokenize='unicode61'
+        );
+        CREATE TABLE whence_firmware (
+            id INTEGER PRIMARY KEY,
+            driver_name TEXT NOT NULL,
+            firmware_files_json TEXT NOT NULL DEFAULT '[]',
+            license_summary TEXT,
+            redistributable_class TEXT NOT NULL,
+            soc_scopes_json TEXT NOT NULL DEFAULT '[]',
+            no_source_visible INTEGER NOT NULL DEFAULT 0,
+            spdx_ids_json TEXT NOT NULL DEFAULT '[]',
+            commit_sha TEXT NOT NULL,
+            line_start INTEGER NOT NULL,
+            line_end INTEGER NOT NULL
+        );
+        CREATE VIRTUAL TABLE whence_firmware_fts USING fts5(
+            driver_name, soc_scopes_json, firmware_files_json, license_summary,
+            content='whence_firmware', content_rowid='id', tokenize='unicode61'
+        );
+        CREATE TABLE openness_overrides (
+            identifier TEXT PRIMARY KEY,
+            identifier_raw TEXT NOT NULL,
+            openness_class TEXT NOT NULL,
+            evidence_url_or_ref TEXT NOT NULL,
+            commit_sha TEXT,
+            file_path TEXT,
+            line_range TEXT,
+            compatible_string TEXT,
+            note TEXT,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO whence_firmware (
+            id, driver_name, firmware_files_json, license_summary,
+            redistributable_class, soc_scopes_json, no_source_visible,
+            spdx_ids_json, commit_sha, line_start, line_end
+        ) VALUES (
+            1, 'qcom_q6v5_pas',
+            '["qcom/sc7280/adsp.mbn", "qcom/sm8250/cdsp.mbn"]',
+            'Redistributable',
+            'open_driver_redistributable_blob',
+            '["qcom/sc7280", "qcom/sm8250"]',
+            0, '[]', '{FW_SHA}', 1, 10
+        );
+        INSERT INTO whence_firmware_fts (
+            rowid, driver_name, soc_scopes_json, firmware_files_json, license_summary
+        ) VALUES (
+            1, 'qcom_q6v5_pas', '["qcom/sc7280", "qcom/sm8250"]',
+            '["qcom/sc7280/adsp.mbn", "qcom/sm8250/cdsp.mbn"]', 'Redistributable'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Read-only open on legacy DB works without error and still narrows per-file via path fallback.
+    with OpennessStore(legacy_db, read_only=True) as ro_store:
+        ro_res = check_openness("sc7280", store=ro_store, policy="open-phone-pragmatic")
+        assert len(ro_res.whence_hits) == 1
+        assert ro_res.whence_hits[0].firmware_files == ["qcom/sc7280/adsp.mbn"]
+
+    # Read-write open migrates file_soc_scopes_json safely without losing existing rows.
+    with OpennessStore(legacy_db, read_only=False) as rw_store:
+        cols = {
+            str(r["name"])
+            for r in rw_store._conn.execute("PRAGMA table_info(whence_firmware)").fetchall()
+        }
+        assert "file_soc_scopes_json" in cols
+        assert len(rw_store.search_whence("sc7280")) == 1
+
+
+def test_fu012_cli_openness_check_description_option(tmp_path: Path) -> None:
+    """FU-012: `epf openness check --description` disambiguates media roles via CLI."""
+    runner = CliRunner()
+    cli = _make_cli_app()
+    db_path = tmp_path / "upstream_desc.sqlite"
+
+    with OpennessStore(db_path) as store:
+        store.replace_repo_drivers(
+            UpstreamRepoName.LINUX,
+            FULL_SHA,
+            [
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="Documentation/devicetree/bindings/display/panel/acme,dtpanel.yaml",
+                    line_start=10,
+                    line_end=10,
+                    compatible_string="acme,dtpanel",
+                    subsystem="display/panel",
+                    bus_or_match_type=BusOrMatchType.DT_BINDING,
+                ),
+                UpstreamDriverEntry(
+                    repo=UpstreamRepoName.LINUX,
+                    commit_sha=FULL_SHA,
+                    file_path="drivers/mfd/rk8xx-i2c.c",
+                    line_start=261,
+                    line_end=261,
+                    compatible_string="rockchip,rk809",
+                    subsystem="drivers/mfd",
+                    driver_symbol="rk8xx_of_match",
+                    bus_or_match_type=BusOrMatchType.OF_DEVICE_ID,
+                ),
+            ],
+        )
+
+    # Without --description, composite category leaves DT-only panel ambiguous -> PASS.
+    res_no_desc = runner.invoke(
+        cli,
+        [
+            "openness",
+            "check",
+            "dtpanel",
+            "--category",
+            "sensors_cameras_displays",
+            "--policy",
+            "open-phone-strict",
+            "--db",
+            str(db_path),
+            "--json",
+        ],
+    )
+    assert res_no_desc.exit_code == int(ExitCode.OK)
+
+    # With --description identifying an AMOLED MIPI DSI panel, open-phone-strict FAILS (no DRM).
+    res_desc = runner.invoke(
+        cli,
+        [
+            "openness",
+            "check",
+            "dtpanel",
+            "--category",
+            "sensors_cameras_displays",
+            "--description",
+            "6.1-inch FHD AMOLED MIPI DSI panel",
+            "--policy",
+            "open-phone-strict",
+            "--db",
+            str(db_path),
+            "--json",
+        ],
+    )
+    assert res_desc.exit_code == int(ExitCode.GATE_FAIL), res_desc.output
+    payload = orjson.loads(res_desc.output)
+    assert payload["ok"] is False
+    assert payload["data"]["results"][0]["verdict"] == "FAIL"
+    assert "NO_MAINLINE_DRIVER" in payload["data"]["results"][0]["risk_flags"]
+
+    # Non-media category ignores display keywords in --description -> PASS.
+    res_pmic = runner.invoke(
+        cli,
+        [
+            "openness",
+            "check",
+            "rk809",
+            "--category",
+            "power_management",
+            "--description",
+            "PMIC powering AMOLED display and camera rails",
+            "--policy",
+            "open-phone-strict",
+            "--db",
+            str(db_path),
+            "--json",
+        ],
+    )
+    assert res_pmic.exit_code == int(ExitCode.OK)

@@ -1940,3 +1940,160 @@ def test_r3_1_short_colliding_credentials_never_corrupt_structured_fields_and_st
 
     # Ensure HTTP logs emitted during the echo checks never leaked the short colliding secrets.
     _assert_no_sentinels(caplog.text, ["min", "qty", "pri", "sku"], context="r3.echo.caplog")
+
+
+# =============================================================================
+# FU-025 Extended Provider Hardening Tests
+# =============================================================================
+
+
+def test_fu025_nexar_oauth_429_and_graphql_quota_persisted_without_leaks(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """FU-025: Nexar persists OAuth 429 and GraphQL quota exhaustion into RateLimitBudgeter."""
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="httpx")
+    caplog.set_level(logging.DEBUG, logger="httpcore")
+
+    cid = "NX_CID_FU025_SECRET"
+    csec = "NX_SEC_FU025_SECRET"
+    tok = "NX_TOK_FU025_BEARER"
+
+    # 1. OAuth HTTP 429 with Retry-After + rate-limit headers persists into RateLimitBudgeter
+    #    and suppresses HTTP logs without leaking credentials.
+    oauth_db = _new_db(tmp_path, "nexar_oauth_429.sqlite")
+    oauth_calls = 0
+
+    def oauth_429_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal oauth_calls
+        oauth_calls += 1
+        return httpx.Response(
+            429,
+            headers={
+                "Retry-After": "120",
+                "X-BurstLimit-Limit": "10",
+                "X-BurstLimit-Remaining": "0",
+            },
+            extensions={"reason_phrase": f"TooMany {cid} {csec}".encode()},
+            json={"error": f"rate_limited {csec}"},
+        )
+
+    with NexarAdapter(
+        oauth_db,
+        client_id=cid,
+        client_secret=csec,
+        transport=httpx.MockTransport(oauth_429_handler),
+    ) as adapter_oauth:
+        with pytest.raises(QuotaExhaustedError) as qerr:
+            adapter_oauth.search(SearchRequest(query="BMI270"))
+        assert qerr.value.retry_after_seconds == 120
+        _assert_no_sentinels(str(qerr.value), [cid, csec], context="nexar.oauth_429.err")
+        status = adapter_oauth.rate_limit_status()
+        assert status.remaining_minute == 0
+        assert status.limit_minute == 10
+        assert status.reset_at is not None
+
+        # Subsequent request is blocked locally by RateLimitBudgeter (0 extra HTTP calls).
+        with pytest.raises(QuotaExhaustedError):
+            adapter_oauth.search(SearchRequest(query="BMI270"))
+        assert oauth_calls == 1
+    oauth_db.close()
+
+    # 2. GraphQL HTTP 200 quota error persists remaining_day=0 even when headers report positive
+    #    quota, blocking subsequent calls locally with zero credential leaks.
+    gql_db = _new_db(tmp_path, "nexar_gql_quota.sqlite")
+    gql_calls = 0
+
+    def gql_quota_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal gql_calls
+        if str(req.url).endswith("/connect/token"):
+            return httpx.Response(200, json={"access_token": tok, "expires_in": 3600})
+        gql_calls += 1
+        return httpx.Response(
+            200,
+            headers={"X-RateLimit-Limit": "100", "X-RateLimit-Remaining": "25"},
+            json={
+                "errors": [
+                    {"message": f"Evaluation lifetime part limit reached for {csec} / {tok}"}
+                ]
+            },
+        )
+
+    with NexarAdapter(
+        gql_db,
+        client_id=cid,
+        client_secret=csec,
+        transport=httpx.MockTransport(gql_quota_handler),
+    ) as adapter_gql:
+        with pytest.raises(QuotaExhaustedError) as gql_err:
+            adapter_gql.get_part("BMI270")
+        _assert_no_sentinels(str(gql_err.value), [cid, csec, tok], context="nexar.gql_quota.err")
+        status_gql = adapter_gql.rate_limit_status()
+        assert status_gql.remaining_day == 0
+        assert status_gql.limit_day == 100
+
+        # Subsequent call is short-circuited locally by RateLimitBudgeter (0 extra GQL calls).
+        with pytest.raises(QuotaExhaustedError):
+            adapter_gql.get_part("BMI270")
+        assert gql_calls == 1
+    gql_db.close()
+
+    _assert_no_sentinels(caplog.text, [cid, csec, tok], context="fu025.nexar.caplog")
+
+
+def test_fu025_farnell_negative_cache_scoped_by_store_id(tmp_path: Path) -> None:
+    """FU-025: A miss on uk.farnell.com must NOT poison www.newark.com negative cache."""
+    db = _new_db(tmp_path, "farnell_store_scope.sqlite")
+    miss_payload = _load_fixture("farnell", "empty_miss.json")
+    hit_payload = _load_fixture("farnell", "search_mcu.json")
+    seen_calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        store = request.url.params.get("storeInfo.id", "")
+        term = request.url.params.get("term", "")
+        seen_calls.append((store, term))
+        if store.lower() == "uk.farnell.com":
+            return httpx.Response(200, content=miss_payload)
+        return httpx.Response(200, content=hit_payload)
+
+    with (
+        FarnellAdapter(
+            db,
+            api_key="fnl-store-test-key",
+            store_id="uk.farnell.com",
+            transport=httpx.MockTransport(handler),
+        ) as uk,
+        FarnellAdapter(
+            db,
+            api_key="fnl-store-test-key",
+            store_id="UK.FARNELL.COM",
+            transport=httpx.MockTransport(handler),
+        ) as uk_upper,
+        FarnellAdapter(
+            db,
+            api_key="fnl-store-test-key",
+            store_id="www.newark.com",
+            transport=httpx.MockTransport(handler),
+        ) as newark,
+    ):
+        # 1. Miss on uk.farnell.com is cached under normalized uk.farnell.com key.
+        with pytest.raises(PartNotFoundError) as err1:
+            uk.get_part("STM32U575RIT6")
+        assert err1.value.from_negative_cache is False
+        assert len(seen_calls) == 1
+
+        # Repeat lookup on UK.FARNELL.COM hits the normalized uk.farnell.com negative cache.
+        with pytest.raises(PartNotFoundError) as err2:
+            uk_upper.get_part("STM32U575RIT6")
+        assert err2.value.from_negative_cache is True
+        assert len(seen_calls) == 1
+
+        # 2. Lookup on www.newark.com is NOT poisoned and fetches successfully.
+        us_details = newark.get_part("STM32U575RIT6")
+        assert us_details.part.mpn_display == "STM32U575RIT6"
+        assert us_details.offers[0].price_breaks[0].currency == "USD"
+        assert seen_calls[-1][0] == "www.newark.com"
+        assert len(seen_calls) == 2
+
+    db.close()

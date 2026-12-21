@@ -20,7 +20,7 @@ from epf.bom.audit import audit_bom
 from epf.bom.models import BomDocument, BomLine, RiskFlagCode, save_bom_yaml
 from epf.cli.collateral_cmd import register_collateral_commands
 from epf.cli.main import app as root_app
-from epf.core.blobs import BlobStore
+from epf.core.blobs import BlobError, BlobStore
 from epf.core.db import Database
 from epf.core.models import (
     CanonicalPart,
@@ -40,10 +40,12 @@ from epf.silicon_truth.collateral import (
     CollateralType,
     DesignCollateral,
     add_collateral,
+    delete_collateral,
     get_collateral,
     list_collateral,
     load_unacknowledged_errata,
 )
+from epf.silicon_truth.curves import CURVE_TYPE_DEFAULTS, CurveType, get_curve
 from epf.silicon_truth.pinmap_models import (
     PinDirection,
     PinMap,
@@ -57,6 +59,7 @@ from epf.silicon_truth.spec_pack import (
     SPEC_PACK_SCHEMA_VERSION,
     NdaPackExportError,
     PackIntegrityError,
+    SpecPackError,
     ToSViolationError,
     assert_pack_tos_and_nda_safe,
     export_spec_pack,
@@ -463,13 +466,13 @@ def test_spec_pack_round_trip_and_skips_distributor_api(tmp_path: Path, fmt: str
             "global",
             base_key,
             "LQFP-64",
-            "efficiency_vs_load",
-            "iout_a",
+            "efficiency_vs_iout",
+            "i_out_a",
             "A",
-            "efficiency",
-            "1",
+            "efficiency_pct",
+            "pct",
             "{}",
-            "[[0.1,0.85],[0.5,0.92]]",
+            "[[0.1,85.0],[0.5,92.0]]",
             "datasheet_verified",
             "STMicro",
             None,
@@ -1337,8 +1340,8 @@ def test_f3_nda_ownership_preflight_cross_scope_collisions_and_get_collateral(
             x_key, x_unit, y_key, y_unit, conditions_json, points_json,
             source_tier, source_vendor, source_blob_sha256, metadata_json,
             created_at, updated_at
-        ) VALUES ('curve-collision-1', 'project', ?, '', 'efficiency_vs_load',
-                  'iout_a', 'A', 'eff', '1', '{}', '[[0.1,0.9]]',
+        ) VALUES ('curve-collision-1', 'project', ?, '', 'efficiency_vs_iout',
+                  'i_out_a', 'A', 'efficiency_pct', 'pct', '{}', '[[0.1,85.0],[0.5,92.0]]',
                   'datasheet_verified', 'Acme', NULL, '{}',
                   '2026-12-20T00:00:00+00:00', '2026-12-20T00:00:00+00:00')
         """,
@@ -1354,13 +1357,13 @@ def test_f3_nda_ownership_preflight_cross_scope_collisions_and_get_collateral(
                     "scope": "global",
                     "base_electrical_key": pub_part.base_electrical_key,
                     "package_code": "",
-                    "curve_type": "efficiency_vs_load",
-                    "x_key": "iout_a",
+                    "curve_type": "efficiency_vs_iout",
+                    "x_key": "i_out_a",
                     "x_unit": "A",
-                    "y_key": "eff",
-                    "y_unit": "1",
+                    "y_key": "efficiency_pct",
+                    "y_unit": "pct",
                     "conditions_json": {},
-                    "points_json": [[0.1, 0.9]],
+                    "points_json": [[0.1, 85.0], [0.5, 92.0]],
                     "source_tier": "datasheet_verified",
                     "source_vendor": "Acme",
                     "source_blob_sha256": None,
@@ -1408,13 +1411,13 @@ def test_f4_atomic_import_rollback_and_dry_run_parity(
         "scope": "global",
         "base_electrical_key": base_key,
         "package_code": "LQFP-64",
-        "curve_type": "efficiency_vs_load",
-        "x_key": "iout_a",
+        "curve_type": "efficiency_vs_iout",
+        "x_key": "i_out_a",
         "x_unit": "A",
-        "y_key": "efficiency",
-        "y_unit": "1",
+        "y_key": "efficiency_pct",
+        "y_unit": "pct",
         "conditions_json": {"vin_v": 3.3},
-        "points_json": [[0.1, 0.85], [0.5, 0.92]],
+        "points_json": [[0.1, 85.0], [0.5, 92.0]],
         "source_tier": "datasheet_verified",
         "source_vendor": "STMicro",
         "source_blob_sha256": None,
@@ -2335,3 +2338,498 @@ def test_f9_r2_canonical_key_with_manufacturer_and_collateral_list_strict(
         )
         assert not any(f.code == RiskFlagCode.ERRATA_UNACKNOWLEDGED for f in post_ack.all_flags)
         assert post_ack.ok
+
+
+# =============================================================================
+# FU-024 Polish & Hardening Tests
+# =============================================================================
+
+
+def test_fu024_portable_behavioral_curve_canonical_axes_and_custom(tmp_path: Path) -> None:
+    """FU-024: Built-in curves enforce CURVE_TYPE_DEFAULTS axes/units; custom stays flexible."""
+    base_key = "stmicroelectronics:STM32U575RIT6"
+    dst_db = _new_db(tmp_path / "dst_curves.sqlite")
+
+    def _curve_payload(
+        cid: str,
+        curve_type: str,
+        x_key: str,
+        x_unit: str,
+        y_key: str,
+        y_unit: str,
+        points: list[list[float]],
+    ) -> dict[str, Any]:
+        return {
+            "curve_id": cid,
+            "scope": "global",
+            "base_electrical_key": base_key,
+            "package_code": "LQFP-64",
+            "curve_type": curve_type,
+            "x_key": x_key,
+            "x_unit": x_unit,
+            "y_key": y_key,
+            "y_unit": y_unit,
+            "conditions_json": {},
+            "points_json": points,
+            "source_tier": "datasheet_verified",
+            "source_vendor": "Vendor",
+            "source_blob_sha256": None,
+            "metadata_json": {},
+            "created_at": "2026-12-20T00:00:00+00:00",
+            "updated_at": "2026-12-20T00:00:00+00:00",
+        }
+
+    # 1. All 4 built-in curve types with canonical axes + 1 custom curve round-trip cleanly
+    #    and hydrate via epf.silicon_truth.curves.get_curve().
+    valid_curves: list[dict[str, Any]] = []
+    for ct in (
+        CurveType.DC_BIAS_CAP_VS_V,
+        CurveType.INDUCTOR_L_VS_I,
+        CurveType.EFFICIENCY_VS_IOUT,
+        CurveType.PSRR_VS_FREQ,
+    ):
+        xk, xu, _xd, yk, yu, _yd, _mode = CURVE_TYPE_DEFAULTS[ct]
+        valid_curves.append(
+            _curve_payload(
+                f"curve-{ct.value}", ct.value, xk, xu, yk, yu, [[1.0, 10.0], [10.0, 5.0]]
+            )
+        )
+    valid_curves.append(
+        _curve_payload(
+            "curve-custom-1",
+            "custom",
+            "temp_c",
+            "C",
+            "gain_db",
+            "dB",
+            [[-40.0, 1.2], [85.0, 0.8]],
+        )
+    )
+    ok_pack = _write_json_pack(
+        tmp_path / "canonical_curves.json",
+        {"schema_version": SPEC_PACK_SCHEMA_VERSION, "behavioral_curves": valid_curves},
+    )
+    assert verify_spec_pack(ok_pack).ok is True
+    imp = import_spec_pack(ok_pack, dst_db)
+    assert imp.imported["behavioral_curves"] == 5
+    for curve_obj in valid_curves:
+        hydrated = get_curve(dst_db, curve_obj["curve_id"])
+        assert hydrated is not None
+        assert hydrated.curve_type.value == curve_obj["curve_type"]
+        assert len(hydrated.points) == 2
+
+    # 2. Mismatched axis/unit on each built-in curve type fails with PackIntegrityError.
+    bad_cases = [
+        ("dc_bias_cap_vs_v", "voltage", "V", "capacitance_eff_f", "F", [[0.0, 1e-6], [5.0, 5e-7]]),
+        ("dc_bias_cap_vs_v", "vdc_v", "mV", "capacitance_eff_f", "F", [[0.0, 1e-6], [5.0, 5e-7]]),
+        ("inductor_l_vs_i", "i_dc_a", "A", "inductance_uh", "H", [[0.0, 1e-6], [2.0, 8e-7]]),
+        ("efficiency_vs_iout", "i_out_a", "A", "efficiency_pct", "1", [[0.1, 0.85], [0.5, 0.92]]),
+        ("psrr_vs_freq", "freq_hz", "kHz", "psrr_db", "dB", [[100.0, 60.0], [1000.0, 40.0]]),
+        ("psrr_vs_freq", "freq_hz", "Hz", "psrr_db", "dB", [[0.0, 60.0], [1000.0, 40.0]]),
+        ("unknown_curve_type", "x", "V", "y", "A", [[0.0, 1.0], [1.0, 2.0]]),
+    ]
+    for idx, (ct_str, xk, xu, yk, yu, pts) in enumerate(bad_cases):
+        bad_pack = _write_json_pack(
+            tmp_path / f"bad_curve_{idx}.json",
+            {
+                "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                "behavioral_curves": [_curve_payload(f"bad-{idx}", ct_str, xk, xu, yk, yu, pts)],
+            },
+        )
+        with pytest.raises(PackIntegrityError):
+            verify_spec_pack(bad_pack)
+        with pytest.raises(PackIntegrityError):
+            import_spec_pack(bad_pack, dst_db)
+
+    dst_db.close()
+
+
+def test_fu024_tar_payload_sha256_mismatch_and_non_ascii_checksums(tmp_path: Path) -> None:
+    """FU-024: Tar payload_sha256 mismatch and non-ASCII checksums raise PackIntegrityError."""
+    payload = {"schema_version": SPEC_PACK_SCHEMA_VERSION}
+    payload_bytes = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
+    good_sha = hashlib.sha256(payload_bytes).hexdigest()
+
+    # 1. Tar pack where files["pack.json"] is right, but manifest.payload_sha256 is wrong.
+    bad_tar = tmp_path / "tar_payload_sha_mismatch.tar.gz"
+    bad_manifest = orjson.dumps(
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "files": {"pack.json": good_sha},
+            "payload_sha256": "0" * 64,
+        },
+        option=orjson.OPT_SORT_KEYS,
+    )
+    with (
+        gzip.GzipFile(filename="", mode="wb", fileobj=bad_tar.open("wb"), mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
+        for name, data in (("manifest.json", bad_manifest), ("pack.json", payload_bytes)):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    with pytest.raises(PackIntegrityError, match="payload_sha256"):
+        verify_spec_pack(bad_tar)
+
+    # 2. JSON pack where payload_sha256 matches, but manifest.files["pack.json"] mismatches.
+    bad_json_files = tmp_path / "json_files_mismatch.json"
+    bad_json_files.write_bytes(
+        orjson.dumps(
+            {
+                "manifest": {
+                    "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                    "payload_sha256": good_sha,
+                    "files": {"pack.json": "f" * 64},
+                },
+                "payload": payload,
+            }
+        )
+    )
+    with pytest.raises(PackIntegrityError, match=r"pack\.json"):
+        verify_spec_pack(bad_json_files)
+
+    # 3. Non-ASCII checksums in JSON and tar.gz manifests raise PackIntegrityError cleanly.
+    non_ascii_sha = "é" * 64
+    bad_json_non_ascii = tmp_path / "non_ascii.json"
+    bad_json_non_ascii.write_bytes(
+        orjson.dumps(
+            {
+                "manifest": {
+                    "schema_version": SPEC_PACK_SCHEMA_VERSION,
+                    "payload_sha256": non_ascii_sha,
+                },
+                "payload": payload,
+            }
+        )
+    )
+    with pytest.raises(PackIntegrityError, match="non-ASCII"):
+        verify_spec_pack(bad_json_non_ascii)
+
+    bad_tar_non_ascii = tmp_path / "non_ascii.tar.gz"
+    bad_tar_manifest = orjson.dumps(
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "files": {"pack.json": non_ascii_sha},
+            "payload_sha256": good_sha,
+        }
+    )
+    with (
+        gzip.GzipFile(filename="", mode="wb", fileobj=bad_tar_non_ascii.open("wb"), mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
+        for name, data in (("manifest.json", bad_tar_manifest), ("pack.json", payload_bytes)):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    with pytest.raises(PackIntegrityError, match="non-ASCII"):
+        verify_spec_pack(bad_tar_non_ascii)
+
+
+def test_fu024_second_commit_openness_failure_contextual_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FU-024: Openness commit failure after KB commit emits clear contextual SpecPackError."""
+    from epf.silicon_truth import spec_pack as sp_mod
+
+    base_key = "stmicroelectronics:STM32U575RIT6"
+    claim = _make_claim(base_key, "idd_run_a", 0.012, "A")
+    pack_path = _write_json_pack(
+        tmp_path / "two_db_pack.json",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "claims": [claim.model_dump(mode="json")],
+            "openness_overrides": [
+                OpennessOverride(
+                    identifier="STM32U575RIT6",
+                    openness_class=OpennessClass.OPEN_NO_BLOB,
+                    evidence_url_or_ref="https://example.invalid/mainline",
+                ).model_dump(mode="json")
+            ],
+        },
+    )
+
+    dst_db = _new_db(tmp_path / "dst_two_db.sqlite")
+    openness_path = tmp_path / "openness_two_db.sqlite"
+
+    class _FailingCommitConn:
+        def __init__(self, real: sqlite3.Connection) -> None:
+            self._real = real
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._real.in_transaction
+
+        def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
+            if sql.strip().upper() == "COMMIT":
+                raise sqlite3.OperationalError("simulated disk full on openness commit")
+            return self._real.execute(sql, params)
+
+    class _FailingOpennessStore(OpennessStore):
+        def __init__(self, path: Path | None = None, *, read_only: bool = False) -> None:
+            super().__init__(path, read_only=read_only)
+            self._real_conn = self._conn
+            self._conn = _FailingCommitConn(self._real_conn)  # type: ignore[assignment]
+
+        def close(self) -> None:
+            self._conn = self._real_conn
+            super().close()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sp_mod, "OpennessStore", _FailingOpennessStore)
+        with pytest.raises(SpecPackError) as exc_info:
+            import_spec_pack(pack_path, dst_db, openness_db_path=openness_path, dry_run=False)
+
+    err_msg = str(exc_info.value)
+    assert "knowledge base commit succeeded" in err_msg.lower()
+    assert "openness database commit failed" in err_msg.lower()
+    assert "idempotent" in err_msg.lower()
+    # KB commit succeeded while openness override was rolled back.
+    assert dst_db.get_claim(claim.claim_id) is not None
+    with OpennessStore(openness_path, read_only=True) as ostore:
+        assert ostore.get_override("STM32U575RIT6") is None
+
+    # Idempotent retry completes openness import cleanly.
+    retry = import_spec_pack(pack_path, dst_db, openness_db_path=openness_path, dry_run=False)
+    assert retry.skipped["claims"] == 1
+    assert retry.imported["openness_overrides"] == 1
+    with OpennessStore(openness_path, read_only=True) as ostore:
+        assert ostore.get_override("STM32U575RIT6") is not None
+
+    dst_db.close()
+
+
+def test_fu024_delete_collateral_strict_scope_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FU-024: delete_collateral and `epf collateral delete` enforce strict scope isolation."""
+    epf_home = tmp_path / "epf_home"
+    proj_root = tmp_path / "proj"
+    gdb = _new_db(epf_home / "kb.sqlite")
+    pdb = _new_db(proj_root / ".epf" / "local.sqlite")
+    base_key = "stmicroelectronics:STM32U575RIT6"
+
+    add_collateral(
+        gdb,
+        DesignCollateral(
+            collateral_id="col-del-global",
+            scope=Scope.GLOBAL,
+            base_electrical_key=base_key,
+            collateral_type=CollateralType.ERRATA,
+            title="Global erratum",
+        ),
+    )
+    add_collateral(
+        pdb,
+        DesignCollateral(
+            collateral_id="col-del-proj",
+            scope=Scope.PROJECT,
+            base_electrical_key=base_key,
+            collateral_type=CollateralType.ERRATA,
+            title="Project erratum",
+        ),
+    )
+    # Plant a rogue scope='project' row inside global DB to verify strict SQL scope check.
+    gdb.connection.execute(
+        """
+        INSERT INTO design_collateral (
+            collateral_id, scope, base_electrical_key, package_code, collateral_type,
+            doc_code, title, summary, severity, affected_pins_json,
+            affected_revisions_json, source_url, blob_sha256, published_at,
+            acknowledged_default, metadata_json, created_at, updated_at
+        ) VALUES ('col-rogue-proj', 'project', ?, '', 'errata', NULL, 'Rogue', NULL, 'warning',
+                  '[]', '[]', NULL, NULL, NULL, 0, '{}',
+                  '2026-12-20T00:00:00+00:00', '2026-12-20T00:00:00+00:00')
+        """,
+        (base_key,),
+    )
+
+    # Global call CANNOT delete project rows (neither in pdb nor rogue row in gdb).
+    assert delete_collateral(gdb, "col-del-proj", scope=Scope.GLOBAL, project_db=pdb) is False
+    assert delete_collateral(gdb, "col-rogue-proj", scope=Scope.GLOBAL) is False
+    assert delete_collateral(gdb, "col-rogue-proj") is False
+    # Project call CANNOT delete global rows.
+    assert delete_collateral(gdb, "col-del-global", scope=Scope.PROJECT, project_db=pdb) is False
+    assert get_collateral(gdb, "col-del-global", scope=Scope.GLOBAL) is not None
+    assert get_collateral(gdb, "col-del-proj", scope=Scope.PROJECT, project_db=pdb) is not None
+
+    gdb.close()
+    pdb.close()
+
+    # CLI tests for `epf collateral delete`.
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no_config.toml"))
+    cli_app = typer.Typer()
+    register_collateral_commands(cli_app)
+    runner = CliRunner()
+
+    # Wrong scope fails with USAGE_ERROR and preserves the row.
+    res_wrong = runner.invoke(
+        cli_app,
+        [
+            "collateral",
+            "delete",
+            "col-del-proj",
+            "--scope",
+            "global",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_wrong.exit_code == int(ExitCode.USAGE_ERROR), res_wrong.stdout
+
+    # Correct project scope deletes project row, leaves global row intact.
+    res_del_proj = runner.invoke(
+        cli_app,
+        [
+            "collateral",
+            "delete",
+            "col-del-proj",
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_del_proj.exit_code == 0, res_del_proj.stdout
+    assert orjson.loads(res_del_proj.stdout)["data"]["deleted"] is True
+
+    # Correct global scope deletes global row; second delete returns USAGE_ERROR.
+    res_del_glob = runner.invoke(
+        cli_app,
+        [
+            "collateral",
+            "delete",
+            "col-del-global",
+            "--scope",
+            "global",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_del_glob.exit_code == 0, res_del_glob.stdout
+    res_del_again = runner.invoke(
+        cli_app,
+        ["collateral", "delete", "col-del-global", "--scope", "global", "--json"],
+    )
+    assert res_del_again.exit_code == int(ExitCode.USAGE_ERROR)
+
+    # Deleting against a non-existent EPF_HOME does NOT create kb.sqlite.
+    fresh_home = tmp_path / "fresh_del_home"
+    monkeypatch.setenv("EPF_HOME", str(fresh_home))
+    res_missing = runner.invoke(cli_app, ["collateral", "delete", "nope", "--json"])
+    assert res_missing.exit_code == int(ExitCode.USAGE_ERROR)
+    assert not (fresh_home / "kb.sqlite").exists()
+
+
+def test_fu024_pack_import_dry_run_no_empty_db_and_blob_error_envelope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FU-024: `pack import --dry-run` creates no empty kb.sqlite; BlobError returns CLI JSON."""
+    from epf.cli import collateral_cmd as cmd_mod
+
+    base_key = "stmicroelectronics:STM32U575RIT6"
+    pack_path = _write_json_pack(
+        tmp_path / "dry_pack.json",
+        {
+            "schema_version": SPEC_PACK_SCHEMA_VERSION,
+            "claims": [_make_claim(base_key, "idd_run_a", 0.012, "A").model_dump(mode="json")],
+            "design_collateral": [
+                DesignCollateral(
+                    collateral_id="col-dry-1",
+                    scope=Scope.GLOBAL,
+                    base_electrical_key=base_key,
+                    collateral_type=CollateralType.ERRATA,
+                    title="Dry run erratum",
+                ).model_dump(mode="json")
+            ],
+        },
+    )
+
+    fresh_home = tmp_path / "never_created_home"
+    proj_root = tmp_path / "dry_proj"
+    monkeypatch.setenv("EPF_HOME", str(fresh_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no_config.toml"))
+
+    cli_app = typer.Typer()
+    register_collateral_commands(cli_app)
+    runner = CliRunner()
+
+    res_dry = runner.invoke(
+        cli_app,
+        [
+            "pack",
+            "import",
+            str(pack_path),
+            "--dry-run",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_dry.exit_code == 0, res_dry.stdout
+    dry_payload = orjson.loads(res_dry.stdout)
+    assert dry_payload["ok"] is True
+    assert dry_payload["data"]["dry_run"] is True
+    assert dry_payload["data"]["counts"]["claims"] == 1
+    assert dry_payload["data"]["counts"]["design_collateral"] == 1
+    assert dry_payload["warnings"] == []
+    assert not (fresh_home / "kb.sqlite").exists()
+    assert not fresh_home.exists()
+
+    # Dry-run still enforces project NDA checks when project DB owns the target part.
+    pdb = _new_db(proj_root / ".epf" / "local.sqlite")
+    pdb.upsert_part(
+        _make_part(
+            "STM32U575RIT6",
+            scope=Scope.PROJECT,
+            is_custom_nda=True,
+        )
+    )
+    pdb.close()
+    res_nda_dry = runner.invoke(
+        cli_app,
+        [
+            "pack",
+            "import",
+            str(pack_path),
+            "--dry-run",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert res_nda_dry.exit_code == int(ExitCode.GATE_FAIL), res_nda_dry.stdout
+    assert not (fresh_home / "kb.sqlite").exists()
+
+    # BlobError translates to clean JSON CLI envelopes (never raw tracebacks).
+    def _raise_blob_error(*_args: Any, **_kwargs: Any) -> Any:
+        raise BlobError("simulated corrupt blob digest")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cmd_mod, "verify_spec_pack", _raise_blob_error)
+        res_ver_blob = runner.invoke(cli_app, ["pack", "verify", str(pack_path), "--json"])
+        assert res_ver_blob.exit_code == int(ExitCode.GATE_FAIL)
+        ver_env = orjson.loads(res_ver_blob.stdout)
+        assert ver_env["ok"] is False
+        assert "simulated corrupt blob digest" in ver_env["data"]["error"]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cmd_mod, "import_spec_pack", _raise_blob_error)
+        res_imp_blob = runner.invoke(
+            cli_app, ["pack", "import", str(pack_path), "--dry-run", "--json"]
+        )
+        assert res_imp_blob.exit_code == int(ExitCode.GATE_FAIL)
+        imp_env = orjson.loads(res_imp_blob.stdout)
+        assert imp_env["ok"] is False
+        assert "simulated corrupt blob digest" in imp_env["data"]["error"]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cmd_mod, "get_collateral", _raise_blob_error)
+        res_get_blob = runner.invoke(cli_app, ["collateral", "get", "any-id", "--json"])
+        assert res_get_blob.exit_code == int(ExitCode.USAGE_ERROR)
+        get_env = orjson.loads(res_get_blob.stdout)
+        assert get_env["ok"] is False
+        assert "simulated corrupt blob digest" in get_env["data"]["error"]

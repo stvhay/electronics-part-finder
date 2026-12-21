@@ -513,6 +513,17 @@ class NexarAdapter:
                 ),
             ) from None
 
+        if resp.status_code == 429:
+            quota, _post_warnings, retry_after_s = self.budgeter.record_response(
+                NEXAR_PROVIDER, resp.status_code, resp.headers
+            )
+            raise QuotaExhaustedError(
+                NEXAR_PROVIDER,
+                quota=quota,
+                retry_after_seconds=retry_after_s,
+                reason=WARN_RATE_LIMIT_EXHAUSTED,
+                message="Nexar OAuth2 token endpoint returned HTTP 429 Too Many Requests.",
+            )
         if resp.status_code in (401, 403):
             raise MissingCredentialsError(
                 NEXAR_PROVIDER,
@@ -658,6 +669,17 @@ class NexarAdapter:
                 reason=WARN_RATE_LIMIT_EXHAUSTED,
                 message="Nexar GraphQL API returned HTTP 429 Too Many Requests.",
             )
+        if resp.status_code == 429:
+            quota, _post_warnings, retry_after_s = self.budgeter.record_response(
+                NEXAR_PROVIDER, resp.status_code, resp.headers
+            )
+            raise QuotaExhaustedError(
+                NEXAR_PROVIDER,
+                quota=quota,
+                retry_after_seconds=retry_after_s,
+                reason=WARN_RATE_LIMIT_EXHAUSTED,
+                message="Nexar OAuth2 token endpoint returned HTTP 429 Too Many Requests.",
+            )
         if resp.status_code in (401, 403):
             raise MissingCredentialsError(
                 NEXAR_PROVIDER,
@@ -692,9 +714,26 @@ class NexarAdapter:
             )
             low = messages.lower()
             if any(k in low for k in ("limit", "quota", "too many", "rate")):
+                gql_quota, _gql_warnings, gql_retry_after = self.budgeter.record_response(
+                    NEXAR_PROVIDER, 429, resp.headers
+                )
+                if (gql_quota.remaining_day is None or gql_quota.remaining_day > 0) and (
+                    gql_quota.remaining_minute is None or gql_quota.remaining_minute > 0
+                ):
+                    if gql_retry_after is not None and gql_retry_after < 3600:
+                        gql_quota = self.budgeter.set_quota(
+                            NEXAR_PROVIDER,
+                            gql_quota.model_copy(update={"remaining_minute": 0}),
+                        )
+                    else:
+                        gql_quota = self.budgeter.set_quota(
+                            NEXAR_PROVIDER,
+                            gql_quota.model_copy(update={"remaining_day": 0}),
+                        )
                 raise QuotaExhaustedError(
                     NEXAR_PROVIDER,
-                    quota=quota,
+                    quota=gql_quota,
+                    retry_after_seconds=gql_retry_after,
                     reason=WARN_RATE_LIMIT_EXHAUSTED,
                     message=_sanitize_text(f"Nexar quota/rate limit error: {messages}", secrets),
                 )

@@ -595,6 +595,43 @@ def get_collateral(
     return _fetch(db, Scope.GLOBAL)
 
 
+def delete_collateral(
+    db: Database | None,
+    collateral_id: str,
+    *,
+    scope: Scope | None = None,
+    project_db: Database | None = None,
+) -> bool:
+    """Delete a ``DesignCollateral`` record by ID with strict scope matching.
+
+    Returns ``True`` if a matching row was deleted, else ``False``. A global-scoped
+    deletion never deletes ``scope='project'`` rows and a project-scoped deletion
+    never deletes ``scope='global'`` rows.
+    """
+    cid = collateral_id.strip()
+    if not cid:
+        return False
+
+    def _delete_one(target: Database | None, required_scope: Scope) -> bool:
+        if target is None or not _table_exists(target, "design_collateral"):
+            return False
+        with _tx(target) as conn:
+            cur = conn.execute(
+                "DELETE FROM design_collateral WHERE collateral_id = ? AND scope = ?",
+                (cid, required_scope.value),
+            )
+            return cur.rowcount > 0
+
+    if scope == Scope.PROJECT:
+        return _delete_one(project_db if project_db is not None else db, Scope.PROJECT)
+    if scope == Scope.GLOBAL:
+        return _delete_one(db, Scope.GLOBAL)
+
+    if _delete_one(project_db, Scope.PROJECT):
+        return True
+    return _delete_one(db, Scope.GLOBAL)
+
+
 def list_collateral(
     db: Database | None,
     *,
@@ -726,6 +763,7 @@ __all__ = [
     "CollateralType",
     "DesignCollateral",
     "add_collateral",
+    "delete_collateral",
     "get_collateral",
     "list_collateral",
     "load_unacknowledged_errata",
