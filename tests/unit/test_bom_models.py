@@ -193,4 +193,13 @@ def test_case_insensitive_private_paths_and_intraline_duplicate_refdes() -> None
 def test_private_path_regex_avoids_https_and_embedded_substring_false_positives() -> None:
     assert contains_private_path("https://docs.example.com/.EPF/BLOBS/item") is False
     assert contains_private_path("VENDOR/PROFILE:/ABC") is False
+    assert contains_private_path('=HYPERLINK("http://evil.example","click")') is False
     assert contains_private_path("see https://example.com and /Users/alice/secret") is True
+    for leaked in (
+        "<file:///Users/alice/nda/drawing.pdf>",
+        "source:file:///Users/alice/nda/drawing.pdf",
+        "[file:///Users/alice/nda/drawing.pdf]",
+        "https://docs.example.com,/Users/alice/nda/drawing.pdf",
+        "https://docs.example.com|.epf/blobs/private",
+    ):
+        assert contains_private_path(leaked) is True, leaked

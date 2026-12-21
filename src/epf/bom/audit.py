@@ -217,12 +217,20 @@ def _resolve_line_artifacts(
         and jlcpcb_catalog.status().exists
     ):
         jlc_hits = []
+        line_mpn_norm = normalize_mpn(line.mpn)
         lcsc_pref = line.preferred_skus.get("lcsc") or line.preferred_skus.get("jlcpcb")
         if lcsc_pref:
             by_sku = jlcpcb_catalog.get_by_lcsc(lcsc_pref)
-            if by_sku is not None and (
-                explicit_mfr_norm is None
-                or by_sku.part.manufacturer_norm in (explicit_mfr_norm, "unknown")
+            if (
+                by_sku is not None
+                and (
+                    explicit_mfr_norm is None
+                    or by_sku.part.manufacturer_norm in (explicit_mfr_norm, "unknown")
+                )
+                and (
+                    normalize_mpn(by_sku.part.mpn_norm) == line_mpn_norm
+                    or normalize_mpn(by_sku.part.mpn_display) == line_mpn_norm
+                )
             ):
                 jlc_hits.append(by_sku)
         if not jlc_hits:
@@ -1572,11 +1580,19 @@ def audit_bom(
 
             # ECAD readiness check (read-only).
             ecad_pkg = (line.package_code or part.package_code or "").strip()
-            ecad_lookup_id = (
-                part.base_electrical_key
-                if (found_in_store or (line.manufacturer and line.manufacturer.strip()))
-                else line.mpn
-            )
+            line_mpn_norm = normalize_mpn(line.mpn)
+            if normalize_mpn(part.mpn_norm) == line_mpn_norm and (
+                found_in_store or (line.manufacturer and line.manufacturer.strip())
+            ):
+                ecad_lookup_id = part.base_electrical_key
+            elif line.manufacturer and line.manufacturer.strip():
+                ecad_lookup_id = derive_base_electrical_key(
+                    canonicalize_manufacturer(line.manufacturer),
+                    line_mpn_norm,
+                    line.category,
+                )
+            else:
+                ecad_lookup_id = line.mpn
             ecad_report = check_ecad_readiness(
                 ecad_lookup_id,
                 package_code=ecad_pkg or None,

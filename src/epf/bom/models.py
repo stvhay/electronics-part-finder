@@ -30,16 +30,16 @@ from epf.silicon_truth.pinmap_models import PinCompatibilityClass
 _I2C_HEX_RE = re.compile(r"^(?:0[xX])?([0-9A-Fa-f]{1,2})[hH]?(?:\s*\([^)]*\))?$")
 _I2C_DEC_RE = re.compile(r"^([0-9]{1,3})(?:\s*\([^)]*\))?$")
 
-_HTTP_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_HTTP_URL_RE = re.compile(r"https?://[^\s'\"<>,|;\]\)\[]+", re.IGNORECASE)
 
 # Pattern matching private local paths (POSIX/Windows absolute, ~/, ../, UNC, file:/, .epf).
 _PRIVATE_PATH_RE = re.compile(
-    r"(?:(?:^|[\s'\"(,=])file:/+[^\s'\"<>]+|"
-    r"(?:^|[\s'\"(,=])~[/\\][^\s'\"<>]+|"
-    r"(?:^|[\s'\"(,=])\.\.[/\\][^\s'\"<>]+|"
+    r"(?:(?<![A-Za-z0-9_])file:/+[^\s'\"<>]+|"
+    r"(?:^|[\s'\"(,=|;\[<:])~[/\\][^\s'\"<>]+|"
+    r"(?:^|[\s'\"(,=|;\[<:])\.\.[/\\][^\s'\"<>]+|"
     r"\\\\[^\s'\"<>\\]+\\[^\s'\"<>]+|"
-    r"(?:^|[\s'\"(,=])(?:/[A-Za-z0-9._-]+){2,}|"
-    r"(?:^|[\s'\"(,=])[A-Za-z]:[/\\][^\s'\"<>]+|"
+    r"(?:^|[\s'\"(,=|;\[<])(?:/[A-Za-z0-9._-]+){2,}|"
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[/\\][^\s'\"<>]+|"
     r"\.epf[/\\](?:blobs|local\.sqlite)[^\s'\"<>]*)",
     re.IGNORECASE,
 )

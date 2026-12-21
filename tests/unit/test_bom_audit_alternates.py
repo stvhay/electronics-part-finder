@@ -1873,3 +1873,88 @@ def test_audit_r3_ecad_lookup_respects_explicit_manufacturer(tmp_path: Path) -> 
         assert RiskFlagCode.MISSING_ECAD in codes
     finally:
         gdb.close()
+
+
+def test_audit_r4_stale_preferred_lcsc_cannot_bypass_required_ecad(tmp_path: Path) -> None:
+    gdb = _new_db(tmp_path / "kb.sqlite")
+    jlc_cat = _build_jlcpcb_catalog(
+        tmp_path,
+        [
+            (
+                9101,
+                "Power Management (PMIC)",
+                "DC-DC Converters",
+                "CC106",
+                "QFN-4",
+                4,
+                "Acme",
+                1,
+                0,
+                "Acme buck",
+                "",
+                500,
+                "1-99:0.42",
+                1766200000,
+                "{}",
+                "base",
+                "{}",
+                "{}",
+            )
+        ],
+    )
+    try:
+        acme_cc106 = _make_part(
+            mfr_norm="acme",
+            mfr_display="Acme",
+            mpn="CC106",
+            package_code="QFN-4",
+        )
+        gdb.upsert_part(acme_cc106)
+        upsert_pinmap(
+            gdb,
+            _make_pinmap(
+                acme_cc106.base_electrical_key,
+                package_code="QFN-4",
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+                verification_status=VerificationStatus.HUMAN_VERIFIED,
+            ),
+        )
+        for sym_pins in (4, 3):
+            upsert_ecad_ref(
+                gdb,
+                EcadRef(
+                    base_electrical_key=acme_cc106.base_electrical_key,
+                    package_code="QFN-4",
+                    kicad_symbol_ref="Lib:CC106",
+                    kicad_pin_count=sym_pins,
+                    kicad_footprint_ref="Lib:QFN-4",
+                    kicad_pad_count=4,
+                    step_source_url="https://example.invalid/cc106.step",
+                ),
+            )
+            bom = BomDocument(
+                project_name="r4-stale-lcsc",
+                lines=[
+                    BomLine(
+                        refdes=["U1"],
+                        mpn="CC107",
+                        manufacturer="Acme",
+                        package_code="SOD-123",
+                        preferred_skus={"lcsc": "C9101"},
+                    )
+                ],
+            )
+            res = audit_bom(
+                bom,
+                constraints=ConstraintsDocument(require_ecad=True),
+                global_db=gdb,
+                jlcpcb_catalog=jlc_cat,
+                now=_NOW,
+            )
+            codes = {f.code for f in res.all_flags}
+            assert res.ok is False, sym_pins
+            assert RiskFlagCode.MISSING_ECAD in codes, sym_pins
+            assert RiskFlagCode.SYMBOL_PIN_MISMATCH not in codes, sym_pins
+    finally:
+        jlc_cat.close()
+        gdb.close()

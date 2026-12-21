@@ -1443,3 +1443,20 @@ def test_io_r3_warning_redaction_mfr_pref_sku_tier_summary_and_list_refdes(
     dup_list_json.write_text('[{"refdes": ["U1,U1"], "mpn": "DUPE"}]', encoding="utf-8")
     with pytest.raises(BomSchemaError, match="Duplicate reference designator"):
         import_bom_json(dup_list_json)
+
+
+def test_io_r4_delimited_file_uri_mpn_redacted_everywhere() -> None:
+    bom = BomDocument(
+        project_name="r4-uri",
+        lines=[
+            BomLine(
+                refdes=["U1"],
+                mpn="<file:///Users/alice/nda/drawing.pdf>",
+                scope=Scope.PROJECT,
+            )
+        ],
+    )
+    for fmt in BomExportFormat:
+        res = export_bom(bom, fmt, build_qty=1)
+        assert "drawing.pdf" not in res.content, fmt.value
+        assert all("drawing.pdf" not in w for w in res.warnings), fmt.value
