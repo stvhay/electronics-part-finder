@@ -22,6 +22,7 @@ from epf.core.models import (
     OpennessClass,
     PcbaTier,
     QuotaEntry,
+    Scope,
     SourceTier,
     SpecClaim,
     ValueType,
@@ -52,6 +53,7 @@ from epf.sourcing.quota import (
 )
 
 if TYPE_CHECKING:
+    from epf.silicon_truth.curves import BehavioralCurve
     from epf.sourcing.jlcpcb import JlcpcbCatalog
 
 VALID_SOURCES: frozenset[str] = frozenset({"auto", "local", "jlcpcb", "lcsc", "digikey", "mouser"})
@@ -68,6 +70,7 @@ _CONSTRAINT_RE = re.compile(
     r"\s*(?P<op><=|>=|==|!=|<|>)\s*"
     r"(?P<rhs>.+?)\s*$"
 )
+_PCT_WORD_RE = re.compile(r"(?i)(?:(?<=\d)|(?<=\s)|^)pct\b")
 
 # Shorthand condition names -> canonical SI condition keys (SPEC.md §5.1 & §6.2).
 _CONDITION_KEY_ALIASES: dict[str, str] = {
@@ -75,6 +78,8 @@ _CONDITION_KEY_ALIASES: dict[str, str] = {
     "vds": "vds_v",
     "vdc": "vdc_v",
     "id": "id_a",
+    "i_dc": "i_dc_a",
+    "idc": "i_dc_a",
     "if": "if_a",
     "ipp": "ipp_a",
     "iout": "i_out_a",
@@ -133,6 +138,15 @@ for _prof in CATEGORY_PROFILES.values():
 for _ckey, (_cunit, _cdim, _is_eng) in _CORE_ATTR_META.items():
     if _is_eng and _cdim:
         _ATTR_EXPECTED_DIMENSION[_ckey] = _cdim
+_ATTR_EXPECTED_DIMENSION.setdefault("efficiency_pct", "ratio")
+
+# Mapping from parametric constraint attribute to Layer-C curve type value & x condition keys.
+_CONSTRAINT_CURVE_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "capacitance_eff_f": ("dc_bias_cap_vs_v", ("vdc_v",)),
+    "inductance_h": ("inductor_l_vs_i", ("i_dc_a", "id_a")),
+    "efficiency_pct": ("efficiency_vs_iout", ("i_out_a",)),
+    "psrr_db": ("psrr_vs_freq", ("freq_hz",)),
+}
 
 
 class ConstraintParseError(ValueError):
@@ -172,6 +186,10 @@ class ConstraintCheckResult(EpfModel):
     has_conflict: bool = False
     conflicting_values: list[dict[str, Any]] = Field(default_factory=list)
     reason: str | None = None
+    curve_id: str | None = None
+    extrapolated: bool = False
+    uncertainty_low: float | None = None
+    uncertainty_high: float | None = None
 
 
 class EvaluatedCandidate(EpfModel):
@@ -255,6 +273,23 @@ def _parse_condition_list(raw_conds: str) -> dict[str, Any]:
     return normalized
 
 
+def _parse_constraint_quantity(rhs_raw: str, *, attr_key: str) -> tuple[float, str, str]:
+    """Parse a constraint RHS quantity and normalize ratio scales (``ppm`` <-> ``pct``)."""
+    cleaned = _PCT_WORD_RE.sub("%", rhs_raw) if _PCT_WORD_RE.search(rhs_raw) else rhs_raw
+    qty = parse_quantity(cleaned)
+    val = qty.value
+    unit = qty.unit
+    dim = qty.dimension
+    if dim == "ratio":
+        if attr_key.endswith("_pct") and unit == "ppm":
+            val = val / 10_000.0
+            unit = "pct"
+        elif attr_key.endswith("_ppm") and unit == "pct":
+            val = val * 10_000.0
+            unit = "ppm"
+    return val, unit, dim
+
+
 def parse_constraint(expr: str) -> ParsedConstraint:
     """Parse a typed SI constraint expression such as ``'rds_on_ohm@vgs=1.8 <= 0.025'``."""
     match = _CONSTRAINT_RE.match(expr)
@@ -275,28 +310,24 @@ def parse_constraint(expr: str) -> ParsedConstraint:
 
     if op in ("<", "<=", ">", ">="):
         try:
-            qty = parse_quantity(rhs_raw)
+            q_val, q_unit, q_dim = _parse_constraint_quantity(rhs_raw, attr_key=attr_key)
         except UnitParseError as exc:
             raise ConstraintParseError(
                 f"Ordering operator '{op}' requires a numeric/SI value in {expr!r}: {exc}"
             ) from None
-        if (
-            expected_dim is not None
-            and qty.dimension != "dimensionless"
-            and qty.dimension != expected_dim
-        ):
+        if expected_dim is not None and q_dim != "dimensionless" and q_dim != expected_dim:
             raise ConstraintParseError(
                 f"Unit dimension mismatch for {attr_key!r}: expected {expected_dim!r}, "
-                f"got {qty.dimension!r} from {rhs_raw!r}."
+                f"got {q_dim!r} from {rhs_raw!r}."
             )
         return ParsedConstraint(
             raw=expr.strip(),
             attr_key=attr_key,
             conditions=conditions,
             operator=op,
-            target_num=qty.value,
-            target_unit=qty.unit,
-            target_dimension=qty.dimension,
+            target_num=q_val,
+            target_unit=q_unit,
+            target_dimension=q_dim,
         )
 
     # Equality / inequality: support bool, numeric/SI, or string/enum.
@@ -311,7 +342,7 @@ def parse_constraint(expr: str) -> ParsedConstraint:
         )
 
     try:
-        qty = parse_quantity(rhs_raw)
+        q_val, q_unit, q_dim = _parse_constraint_quantity(rhs_raw, attr_key=attr_key)
     except UnitParseError:
         return ParsedConstraint(
             raw=expr.strip(),
@@ -321,23 +352,19 @@ def parse_constraint(expr: str) -> ParsedConstraint:
             target_str=rhs_raw,
         )
 
-    if (
-        expected_dim is not None
-        and qty.dimension != "dimensionless"
-        and qty.dimension != expected_dim
-    ):
+    if expected_dim is not None and q_dim != "dimensionless" and q_dim != expected_dim:
         raise ConstraintParseError(
             f"Unit dimension mismatch for {attr_key!r}: expected {expected_dim!r}, "
-            f"got {qty.dimension!r} from {rhs_raw!r}."
+            f"got {q_dim!r} from {rhs_raw!r}."
         )
     return ParsedConstraint(
         raw=expr.strip(),
         attr_key=attr_key,
         conditions=conditions,
         operator=op,
-        target_num=qty.value,
-        target_unit=qty.unit,
-        target_dimension=qty.dimension,
+        target_num=q_val,
+        target_unit=q_unit,
+        target_dimension=q_dim,
     )
 
 
@@ -505,12 +532,94 @@ def _coerce_openness_verdict(raw_verdict: str) -> ConstraintVerdict:
     return ConstraintVerdict.UNKNOWN_OPENNESS
 
 
+def _resolve_curve_constraint(
+    constraint: ParsedConstraint,
+) -> tuple[str, str, float, dict[str, Any]] | None:
+    """Map a conditional constraint to ``(curve_type_str, x_key, x_val, extra_conds)``."""
+    spec = _CONSTRAINT_CURVE_SPECS.get(constraint.attr_key)
+    if spec is None or constraint.target_num is None:
+        return None
+    curve_type_str, x_keys = spec
+    for x_key in x_keys:
+        if x_key in constraint.conditions:
+            raw_x = constraint.conditions[x_key]
+            if isinstance(raw_x, (int, float)) and not isinstance(raw_x, bool):
+                extra = {k: v for k, v in constraint.conditions.items() if k != x_key}
+                return (curve_type_str, x_key, float(raw_x), extra)
+    return None
+
+
+def _extract_mlcc_analytical_inputs(
+    part: CanonicalPart,
+    active_claims: Sequence[SpecClaim],
+) -> tuple[float, float, str, str, float] | None:
+    """Extract (nominal_cap_f, voltage_rated_v, dielectric, package_code, tol_pct) if present."""
+    from epf.silicon_truth.curves import normalize_package_code, package_matches_candidate
+
+    part_claims = [c for c in active_claims if c.subject_key == part.base_electrical_key]
+    pkg = normalize_package_code(part.package_code)
+    if not pkg:
+        pkg_claims = [
+            c
+            for c in part_claims
+            if c.attr_key == "package_code"
+            and c.value_type == ValueType.ENUM
+            and not normalize_package_code(c.package_code)
+        ]
+        pkg_claims.sort(key=lambda c: c.trust_sort_key())
+        if pkg_claims:
+            raw_pkg = pkg_claims[0].value_json.get("value")
+            if isinstance(raw_pkg, str):
+                pkg = normalize_package_code(raw_pkg)
+    if not pkg:
+        return None
+
+    by_attr: dict[str, list[SpecClaim]] = {}
+    for c in part_claims:
+        if package_matches_candidate(c.package_code, pkg):
+            by_attr.setdefault(c.attr_key, []).append(c)
+
+    def _best_scalar(attr: str) -> float | None:
+        items = [c for c in by_attr.get(attr, []) if c.value_type == ValueType.SCALAR]
+        if not items:
+            return None
+        items.sort(key=lambda c: c.trust_sort_key())
+        raw = items[0].value_json.get("value")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+        return None
+
+    def _best_enum(attr: str) -> str | None:
+        items = [c for c in by_attr.get(attr, []) if c.value_type == ValueType.ENUM]
+        if not items:
+            return None
+        items.sort(key=lambda c: c.trust_sort_key())
+        raw = items[0].value_json.get("value")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
+
+    nom_cap = _best_scalar("capacitance_f")
+    v_rated = _best_scalar("voltage_rated_v")
+    dielectric = _best_enum("dielectric")
+    tol_pct = _best_scalar("tolerance_pct")
+
+    if nom_cap is None or nom_cap <= 0.0:
+        return None
+    if v_rated is None or v_rated <= 0.0:
+        return None
+    if not dielectric:
+        return None
+    return (nom_cap, v_rated, dielectric, pkg, tol_pct if tol_pct is not None else 20.0)
+
+
 def evaluate_part(
     part: CanonicalPart,
     claims: Sequence[SpecClaim],
     constraints: Sequence[ParsedConstraint],
     *,
     offers: Sequence[DistributorOffer] = (),
+    curves: Sequence[BehavioralCurve] = (),
     min_trust: SourceTier | None = None,
     openness_policy: str | None = None,
     openness_checker: OpennessChecker | None = None,
@@ -608,6 +717,282 @@ def evaluate_part(
                     missing_attrs.append(label)
             continue
 
+        # Layer-C BehavioralCurve evaluation (precedence: direct SpecClaim -> Curve -> Analytical).
+        curve_spec = _resolve_curve_constraint(constraint)
+        matched_curve_below_trust = False
+        if curve_spec is not None:
+            from epf.silicon_truth.curves import (
+                CURVE_TYPE_DEFAULTS,
+                CurveError,
+                CurveType,
+                estimate_mlcc_dc_bias,
+                evaluate_curve,
+                normalize_package_code,
+                package_matches_candidate,
+                validate_canonical_curve_axes,
+            )
+
+            target_ct_str, _x_key, x_val, extra_conds = curve_spec
+            target_ct = CurveType(target_ct_str)
+            part_pkg = normalize_package_code(part.package_code)
+            matching_curves = [
+                c
+                for c in curves
+                if c.base_electrical_key == part.base_electrical_key
+                and c.curve_type == target_ct
+                and package_matches_candidate(c.package_code, part.package_code)
+                and (not extra_conds or _conditions_match(c.conditions_json, extra_conds))
+            ]
+            # Separate measured curves from stored analytical estimates so analytical curves
+            # ALWAYS route through the uncertain UNKNOWN_SPEC contract even when min_trust=None.
+            measured_curves = [
+                c for c in matching_curves if c.source_tier != SourceTier.ANALYTICAL_ESTIMATE
+            ]
+            analytical_curves = [
+                c for c in matching_curves if c.source_tier == SourceTier.ANALYTICAL_ESTIMATE
+            ]
+            qualifying_measured = (
+                [c for c in measured_curves if c.source_tier.meets_min_trust(min_trust)]
+                if min_trust is not None
+                else measured_curves
+            )
+            matched_curve_below_trust = bool(measured_curves) and not bool(qualifying_measured)
+            if qualifying_measured:
+                qualifying_measured.sort(
+                    key=lambda c: (
+                        0 if c.scope == Scope.PROJECT else 1,
+                        0 if (c.domain_min <= x_val <= c.domain_max) else 1,
+                        0
+                        if (part_pkg and normalize_package_code(c.package_code) == part_pkg)
+                        else 1,
+                        c.source_tier.rank,
+                        -c.updated_at.timestamp(),
+                    )
+                )
+                best_curve = qualifying_measured[0]
+                try:
+                    validate_canonical_curve_axes(
+                        best_curve.curve_type,
+                        best_curve.x_key,
+                        best_curve.x_unit,
+                        best_curve.y_key,
+                        best_curve.y_unit,
+                    )
+                    eval_res = evaluate_curve(best_curve, x_val)
+                    exp_y_unit = CURVE_TYPE_DEFAULTS[target_ct][4]
+                    if exp_y_unit and eval_res.unit != exp_y_unit:
+                        raise CurveError(
+                            f"Curve {best_curve.curve_id!r} returned non-canonical unit "
+                            f"{eval_res.unit!r}; expected {exp_y_unit!r}."
+                        )
+                except (CurveError, ValueError) as exc:
+                    label = constraint.label()
+                    results.append(
+                        ConstraintCheckResult(
+                            expression=constraint.raw,
+                            attr_key=constraint.attr_key,
+                            conditions=constraint.conditions,
+                            verdict=ConstraintVerdict.UNKNOWN_SPEC,
+                            source_tier=best_curve.source_tier,
+                            curve_id=best_curve.curve_id,
+                            reason=str(exc),
+                        )
+                    )
+                    if label not in missing_attrs:
+                        missing_attrs.append(label)
+                    continue
+
+                if eval_res.extrapolated:
+                    label = constraint.label()
+                    x_unit_lbl = f" {best_curve.x_unit}" if best_curve.x_unit else ""
+                    reason = (
+                        f"Requested point {x_val:g}{x_unit_lbl} is outside measured curve domain "
+                        f"[{eval_res.domain_min:g}, {eval_res.domain_max:g}]{x_unit_lbl} "
+                        f"(extrapolated); cannot certify '{label}'."
+                    )
+                    results.append(
+                        ConstraintCheckResult(
+                            expression=constraint.raw,
+                            attr_key=constraint.attr_key,
+                            conditions=constraint.conditions,
+                            verdict=ConstraintVerdict.UNKNOWN_SPEC,
+                            actual_value=eval_res.value,
+                            source_tier=eval_res.source_tier,
+                            curve_id=eval_res.curve_id,
+                            extrapolated=True,
+                            reason=reason,
+                        )
+                    )
+                    if label not in missing_attrs:
+                        missing_attrs.append(label)
+                    hint = (
+                        f"Curve '{best_curve.curve_id}' does not cover {x_val:g}{x_unit_lbl}; "
+                        f"import a wider curve via `epf curve import {part.mpn_display} "
+                        f"--type {target_ct.value} --file <csv>`"
+                    )
+                    if hint not in enrich_hints:
+                        enrich_hints.append(hint)
+                    continue
+
+                assert constraint.target_num is not None
+                ok = _compare_numeric(eval_res.value, constraint.operator, constraint.target_num)
+                verdict = ConstraintVerdict.PASS if ok else ConstraintVerdict.FAIL
+                results.append(
+                    ConstraintCheckResult(
+                        expression=constraint.raw,
+                        attr_key=constraint.attr_key,
+                        conditions=constraint.conditions,
+                        verdict=verdict,
+                        actual_value=eval_res.value,
+                        source_tier=eval_res.source_tier,
+                        curve_id=eval_res.curve_id,
+                        extrapolated=False,
+                    )
+                )
+                continue
+
+            # Stored ANALYTICAL_ESTIMATE curves ALWAYS route through UNKNOWN_SPEC (never PASS).
+            if analytical_curves and not matched_curve_below_trust and not matching:
+                analytical_curves.sort(
+                    key=lambda c: (
+                        0 if c.scope == Scope.PROJECT else 1,
+                        0 if (c.domain_min <= x_val <= c.domain_max) else 1,
+                        0
+                        if (part_pkg and normalize_package_code(c.package_code) == part_pkg)
+                        else 1,
+                        -c.updated_at.timestamp(),
+                    )
+                )
+                best_analytical = analytical_curves[0]
+                label = constraint.label()
+                actual_analytical: float | None = None
+                extrap_analytical = False
+                eval_err: str | None = None
+                try:
+                    validate_canonical_curve_axes(
+                        best_analytical.curve_type,
+                        best_analytical.x_key,
+                        best_analytical.x_unit,
+                        best_analytical.y_key,
+                        best_analytical.y_unit,
+                    )
+                    a_res = evaluate_curve(best_analytical, x_val)
+                    actual_analytical = a_res.value
+                    extrap_analytical = a_res.extrapolated
+                except (CurveError, ValueError) as exc:
+                    eval_err = str(exc)
+
+                if eval_err is not None:
+                    reason = eval_err
+                elif min_trust is not None and not SourceTier.ANALYTICAL_ESTIMATE.meets_min_trust(
+                    min_trust
+                ):
+                    reason = (
+                        f"Only stored analytical_estimate curve '{best_analytical.curve_id}' "
+                        f"is available for '{label}', which does not meet --min-trust "
+                        f"{min_trust.value}; import measured vendor CSV to certify."
+                    )
+                elif extrap_analytical:
+                    reason = (
+                        f"Stored analytical_estimate curve '{best_analytical.curve_id}' is "
+                        f"extrapolated and unmeasured for '{label}'; import measured vendor "
+                        "CSV to certify."
+                    )
+                else:
+                    reason = (
+                        f"Only stored analytical_estimate curve '{best_analytical.curve_id}' "
+                        f"is available for '{label}'; unmeasured estimates cannot certify "
+                        "compliance — import measured vendor CSV."
+                    )
+                results.append(
+                    ConstraintCheckResult(
+                        expression=constraint.raw,
+                        attr_key=constraint.attr_key,
+                        conditions=constraint.conditions,
+                        verdict=ConstraintVerdict.UNKNOWN_SPEC,
+                        actual_value=actual_analytical,
+                        source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+                        curve_id=best_analytical.curve_id,
+                        extrapolated=extrap_analytical,
+                        reason=reason,
+                    )
+                )
+                if label not in missing_attrs:
+                    missing_attrs.append(label)
+                hint = (
+                    f"Analytical estimate curve '{best_analytical.curve_id}' only; "
+                    f"import measured vendor CSV via `epf curve import {part.mpn_display} "
+                    f"--type {target_ct.value} --file <csv>`"
+                )
+                if hint not in enrich_hints:
+                    enrich_hints.append(hint)
+                continue
+
+            # Analytical MLCC DC-bias fallback (ONLY for capacitance_eff_f@vdc_v=...).
+            if (
+                target_ct == CurveType.DC_BIAS_CAP_VS_V
+                and not matched_curve_below_trust
+                and not matching
+            ):
+                mlcc_inputs = _extract_mlcc_analytical_inputs(part, active_claims)
+                if mlcc_inputs is not None:
+                    nom_cap, v_rated, dielectric, pkg_code, tol_pct = mlcc_inputs
+                    try:
+                        est = estimate_mlcc_dc_bias(
+                            nom_cap,
+                            v_rated,
+                            x_val,
+                            dielectric,
+                            pkg_code,
+                            tolerance_pct=tol_pct,
+                        )
+                    except CurveError:
+                        est = None
+                    if est is not None:
+                        label = constraint.label()
+                        if (
+                            min_trust is not None
+                            and not SourceTier.ANALYTICAL_ESTIMATE.meets_min_trust(min_trust)
+                        ):
+                            reason = (
+                                f"Only analytical_estimate available for '{label}' "
+                                f"({est.estimated_eff_cap_f * 1e6:.2f} uF, bounds "
+                                f"[{est.low_f * 1e6:.2f}, {est.high_f * 1e6:.2f}] uF), "
+                                f"which does not meet --min-trust {min_trust.value}."
+                            )
+                        else:
+                            reason = (
+                                f"Unmeasured MLCC DC-bias analytical_estimate for '{label}': "
+                                f"{est.estimated_eff_cap_f * 1e6:.2f} uF "
+                                f"(bounds [{est.low_f * 1e6:.2f}, {est.high_f * 1e6:.2f}] uF); "
+                                "import measured vendor CSV to certify."
+                            )
+                        results.append(
+                            ConstraintCheckResult(
+                                expression=constraint.raw,
+                                attr_key=constraint.attr_key,
+                                conditions=constraint.conditions,
+                                verdict=ConstraintVerdict.UNKNOWN_SPEC,
+                                actual_value=est.estimated_eff_cap_f,
+                                source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+                                uncertainty_low=est.low_f,
+                                uncertainty_high=est.high_f,
+                                reason=reason,
+                            )
+                        )
+                        if label not in missing_attrs:
+                            missing_attrs.append(label)
+                        hint = (
+                            f"Analytical MLCC DC-bias estimate only "
+                            f"({est.estimated_eff_cap_f * 1e6:.2f} uF, bounds "
+                            f"[{est.low_f * 1e6:.2f}, {est.high_f * 1e6:.2f}] uF); "
+                            f"import vendor CSV via `epf curve import {part.mpn_display} "
+                            "--type dc_bias_cap_vs_v --file <csv>`"
+                        )
+                        if hint not in enrich_hints:
+                            enrich_hints.append(hint)
+                        continue
+
         # Fallback to Layer-1 CanonicalPart fields when no conditions are required.
         if not constraint.conditions:
             core_val, is_eng = _core_part_value(part, constraint.attr_key)
@@ -653,8 +1038,8 @@ def evaluate_part(
         # No qualifying claim exists -> UNKNOWN_SPEC + actionable enrich_hint.
         label = constraint.label()
         reason = (
-            f"No claim for '{label}' meeting --min-trust {min_trust.value}."
-            if (matching and min_trust is not None)
+            f"No claim or curve for '{label}' meeting --min-trust {min_trust.value}."
+            if ((matching or matched_curve_below_trust) and min_trust is not None)
             else f"No spec claim recorded for '{label}'."
         )
         results.append(
@@ -1319,11 +1704,20 @@ def search_parts(
             continue
         if offers and any(o.check_stale(now_utc) for o in offers):
             stale = True
+        from epf.silicon_truth.curves import list_curves
+
+        part_curves = list_curves(
+            global_db,
+            part.base_electrical_key,
+            project_db=project_db,
+            package_code=part.package_code,
+        )
         ev = evaluate_part(
             part,
             claims,
             parsed_constraints,
             offers=offers,
+            curves=part_curves,
             min_trust=min_trust,
             openness_policy=openness_policy,
             openness_checker=openness_checker,
