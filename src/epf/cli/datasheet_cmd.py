@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import sqlite3
 import sys
@@ -30,6 +31,7 @@ from epf.core.models import (
 )
 from epf.silicon_truth.docling_backend import DoclingNotAvailableError
 from epf.silicon_truth.enricher import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MODELS,
     DEFAULT_RATES_PER_1M,
     EnrichBudget,
@@ -51,6 +53,7 @@ from epf.silicon_truth.pdf_indexer import (
     index_datasheet,
     locate_in_datasheet,
     parse_page_spec,
+    render_pages_png_bytes,
     slice_datasheet,
 )
 from epf.silicon_truth.service import (
@@ -1248,7 +1251,14 @@ def spec_enrich_cmd(
     ] = None,
     endpoint: Annotated[
         str | None,
-        typer.Option("--endpoint", help="Custom HTTP(S) endpoint URL override."),
+        typer.Option(
+            "--endpoint",
+            help=(
+                "Custom HTTP(S) endpoint URL override. Loopback NDA checks allow strictly "
+                "'127.0.0.1', 'localhost', or '::1' (trailing-dot hostnames such as "
+                "'localhost.' are rejected as non-loopback)."
+            ),
+        ),
     ] = None,
     max_cost_usd: Annotated[
         float,
@@ -1258,6 +1268,30 @@ def spec_enrich_cmd(
         int,
         typer.Option("--max-tokens", min=0, help="Hard total token cap for this batch."),
     ] = 100_000,
+    max_output_tokens: Annotated[
+        int,
+        typer.Option(
+            "--max-output-tokens",
+            min=1,
+            help=(f"Maximum output tokens per LLM call (default: {DEFAULT_MAX_OUTPUT_TOKENS})."),
+        ),
+    ] = DEFAULT_MAX_OUTPUT_TOKENS,
+    include_png: Annotated[
+        bool,
+        typer.Option(
+            "--include-png/--no-include-png",
+            help="Render selected datasheet pages to PNG and attach them to VLM requests.",
+        ),
+    ] = False,
+    dpi: Annotated[
+        int,
+        typer.Option(
+            "--dpi",
+            min=72,
+            max=600,
+            help="PNG render DPI when --include-png is enabled (72-600).",
+        ),
+    ] = 200,
     input_cost_per_1m: Annotated[
         float | None,
         typer.Option(
@@ -1443,10 +1477,17 @@ def spec_enrich_cmd(
                 )
             )
 
-        # Enforce NDA remote-send guard across the entire batch before any other error.
+        # Build per-scope store map from opened stores, then enforce NDA guard across ALL
+        # items BEFORE any further store error, PNG rendering, or dispatch.
+        stores_by_scope: dict[Scope, tuple[Database, BlobStore]] = {}
+        if global_db is not None and global_blobs is not None:
+            stores_by_scope[Scope.GLOBAL] = (global_db, global_blobs)
+        if project_db is not None and project_blobs is not None:
+            stores_by_scope[Scope.PROJECT] = (project_db, project_blobs)
+
         eff_url, eff_host = resolve_endpoint(
             eff_provider,
-            (model or "").strip() or "default",
+            (model or "").strip() or DEFAULT_MODELS[eff_provider],
             endpoint,
         )
         _ = eff_url
@@ -1455,19 +1496,45 @@ def spec_enrich_cmd(
             provider=eff_provider,
             host=eff_host,
             allow_remote_nda=allow_remote_nda,
+            stores_by_scope=stores_by_scope or None,
         )
 
-        if len(target_stores) > 1:
-            raise ValueError(
-                "Mixed global and project targets in one enrich batch; run separately with "
-                "--scope project or --scope global."
-            )
-
-        use_project = Scope.PROJECT in target_stores
-        eff_db = project_db if use_project else global_db
-        eff_blobs = project_blobs if use_project else global_blobs
-        if eff_db is None or eff_blobs is None:
+        active_stores: dict[Scope, tuple[Database, BlobStore]] = {}
+        if Scope.GLOBAL in target_stores:
+            if Scope.GLOBAL not in stores_by_scope:
+                raise ValueError("Global database/BlobStore is not initialized.")
+            active_stores[Scope.GLOBAL] = stores_by_scope[Scope.GLOBAL]
+        if Scope.PROJECT in target_stores:
+            if Scope.PROJECT not in stores_by_scope:
+                raise ValueError("Project-local database/BlobStore is not initialized.")
+            active_stores[Scope.PROJECT] = stores_by_scope[Scope.PROJECT]
+        if not active_stores:
             raise ValueError("Target database/BlobStore is not initialized.")
+
+        if include_png:
+            attached_items: list[EnrichRequestItem] = []
+            for item in items:
+                if item.doc_sha256 and item.page_nums:
+                    _item_db, item_blobs = active_stores[item.scope]
+                    png_by_page = render_pages_png_bytes(
+                        item_blobs,
+                        item.doc_sha256,
+                        item.page_nums,
+                        dpi=dpi,
+                    )
+                    item = item.model_copy(
+                        update={
+                            "page_png_b64": {
+                                pnum: base64.b64encode(raw).decode("ascii")
+                                for pnum, raw in sorted(png_by_page.items())
+                            }
+                        }
+                    )
+                attached_items.append(item)
+            items = attached_items
+
+        default_scope = Scope.PROJECT if Scope.PROJECT in active_stores else Scope.GLOBAL
+        eff_db, eff_blobs = active_stores[default_scope]
 
         default_in_rate, default_out_rate = DEFAULT_RATES_PER_1M[eff_provider]
         if eff_provider == EnricherProvider.LOCAL:
@@ -1478,6 +1545,7 @@ def spec_enrich_cmd(
         budget = EnrichBudget(
             max_cost_usd=max_cost_usd,
             max_tokens=max_tokens,
+            max_output_tokens_per_call=max_output_tokens,
             estimated_input_cost_per_1m=in_rate,
             estimated_output_cost_per_1m=out_rate,
         )
@@ -1485,6 +1553,7 @@ def spec_enrich_cmd(
             items,
             db=eff_db,
             blobs=eff_blobs,
+            stores_by_scope=active_stores,
             provider=eff_provider,
             model=model,
             endpoint=endpoint,

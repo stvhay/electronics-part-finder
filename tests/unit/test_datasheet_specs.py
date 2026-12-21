@@ -25,7 +25,12 @@ from epf.core.models import (
 )
 from epf.silicon_truth.pdf_indexer import fetch_datasheet, index_datasheet
 from epf.silicon_truth.pdf_normalize import CORRUPTED_PDF_CMAP_FLAG
-from epf.silicon_truth.specs import SpecService, SpecVerificationError
+from epf.silicon_truth.specs import (
+    SpecService,
+    SpecVerificationError,
+    _infer_db_scope,
+    infer_db_scope,
+)
 
 
 def _new_pdf() -> Any:
@@ -813,3 +818,160 @@ def test_analytical_estimate_quote_citation_promotion_contract(
     assert res_bad.items[0].downgraded is True
     assert res_bad.items[0].claim.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
     assert res_bad.items[0].claim.verification_status == VerificationStatus.UNVERIFIED
+
+
+def test_fu022_infer_db_scope_public_and_prevalidate_claim_parity(
+    tmp_path: Path, tmp_db: Database, tmp_blobs: BlobStore
+) -> None:
+    """FU-022: Public infer_db_scope + alias, and SpecService.prevalidate_claim parity."""
+    assert _infer_db_scope is infer_db_scope
+
+    proj_dir = tmp_path / "proj" / ".epf"
+    proj_dir.mkdir(parents=True)
+    with (
+        Database(proj_dir / "local.sqlite") as proj_db,
+        Database(tmp_path / "global_dir" / "kb.sqlite") as glob_db,
+        Database(tmp_path / "custom.sqlite") as custom_db,
+    ):
+        assert infer_db_scope(proj_db) == Scope.PROJECT
+        assert infer_db_scope(glob_db) == Scope.GLOBAL
+        assert infer_db_scope(custom_db) is None
+
+    # Valid claim normalizes SI unit, conditions, lowercase attr_key, and strips HUMAN_VERIFIED
+    # without touching any database.
+    valid = SpecClaim(
+        scope=Scope.GLOBAL,
+        subject_key="vishay:SI2302",
+        attr_key="  RDS_ON_OHM  ",
+        value_type=ValueType.SCALAR,
+        value_json={"value": 18, "unit": "mohm"},
+        conditions_json={"vgs_v": "1800 mV"},
+        source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+        source_ref=SourceRef(provider="test"),
+        verification_status=VerificationStatus.HUMAN_VERIFIED,
+        extractor_id="test",
+    )
+    prevalidated = SpecService.prevalidate_claim(valid, expected_scope=Scope.GLOBAL)
+    assert prevalidated.attr_key == "rds_on_ohm"
+    assert prevalidated.value_json == {"value": pytest.approx(0.018), "unit": "ohm"}
+    assert prevalidated.conditions_json == {"vgs_v": 1.8}
+    assert prevalidated.verification_status == VerificationStatus.UNVERIFIED
+
+    # Parity cases: every pre-physics SpecVerificationError code raised by put_specs
+    # must be caught with the exact same code by SpecService.prevalidate_claim.
+    invalid_cases: list[tuple[str, SpecClaim, Scope | None]] = [
+        (
+            "DISALLOWED_SOURCE_TIER",
+            SpecClaim(
+                subject_key="vishay:P1",
+                attr_key="rds_on_ohm",
+                value_type=ValueType.SCALAR,
+                value_json={"value": 0.02, "unit": "ohm"},
+                source_tier=SourceTier.DISTRIBUTOR_API,
+                source_ref=SourceRef(provider="digikey"),
+                extractor_id="test",
+            ),
+            Scope.GLOBAL,
+        ),
+        (
+            "SCOPE_MISMATCH",
+            SpecClaim(
+                scope=Scope.PROJECT,
+                subject_key="nda:P2",
+                attr_key="rds_on_ohm",
+                value_type=ValueType.SCALAR,
+                value_json={"value": 0.02, "unit": "ohm"},
+                source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+                source_ref=SourceRef(provider="estimate"),
+                extractor_id="test",
+            ),
+            Scope.GLOBAL,
+        ),
+        (
+            "INVALID_ATTR_KEY",
+            SpecClaim.model_construct(
+                scope=Scope.GLOBAL,
+                subject_key="vishay:P3",
+                attr_key="   ",
+                value_type=ValueType.SCALAR,
+                value_json={"value": 0.02, "unit": "ohm"},
+                conditions_json={},
+                source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+                source_ref=SourceRef(provider="estimate"),
+                extractor_id="test",
+                verification_status=VerificationStatus.UNVERIFIED,
+                confidence=0.5,
+            ),
+            Scope.GLOBAL,
+        ),
+        (
+            "INVALID_PAYLOAD",
+            SpecClaim.model_construct(
+                scope=Scope.GLOBAL,
+                subject_key="vishay:P4",
+                attr_key="rds_on_ohm",
+                value_type=ValueType.SCALAR,
+                value_json={"unit": "ohm"},
+                conditions_json={},
+                source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+                source_ref=SourceRef(provider="estimate"),
+                extractor_id="test",
+                verification_status=VerificationStatus.UNVERIFIED,
+                confidence=0.5,
+            ),
+            Scope.GLOBAL,
+        ),
+        (
+            "INVALID_CONDITION",
+            SpecClaim(
+                subject_key="vishay:P5",
+                attr_key="rds_on_ohm",
+                value_type=ValueType.SCALAR,
+                value_json={"value": 0.02, "unit": "ohm"},
+                conditions_json={"vgs_v": "10 MHz"},
+                source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+                source_ref=SourceRef(provider="estimate"),
+                extractor_id="test",
+            ),
+            Scope.GLOBAL,
+        ),
+        (
+            "INVALID_UNIT",
+            SpecClaim(
+                subject_key="vishay:P6",
+                attr_key="rds_on_ohm",
+                value_type=ValueType.SCALAR,
+                value_json={"value": 10.0, "unit": "furlongs"},
+                source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+                source_ref=SourceRef(provider="estimate"),
+                extractor_id="test",
+            ),
+            Scope.GLOBAL,
+        ),
+        (
+            "INVALID_UNIT",
+            SpecClaim(
+                subject_key="vishay:P7",
+                attr_key="vgs_th_v",
+                value_type=ValueType.RANGE,
+                value_json={"min": 0.5, "max": 1.2, "unit": "cubits"},
+                source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+                source_ref=SourceRef(provider="estimate"),
+                extractor_id="test",
+            ),
+            Scope.GLOBAL,
+        ),
+    ]
+
+    for expected_code, bad_claim, expected_scope in invalid_cases:
+        with pytest.raises(SpecVerificationError) as put_exc:
+            SpecService.put_specs(
+                [bad_claim],
+                db=tmp_db,
+                blobs=tmp_blobs,
+                target_scope=expected_scope,
+            )
+        with pytest.raises(SpecVerificationError) as pre_exc:
+            SpecService.prevalidate_claim(bad_claim, expected_scope=expected_scope)
+        assert put_exc.value.code == expected_code
+        assert pre_exc.value.code == put_exc.value.code
