@@ -31,7 +31,7 @@ from epf.silicon_truth.parsers.kicad_sym import (
     KicadSymParseError,
     SExpr,
     list_kicad_symbols,
-    parse_kicad_sym_file,
+    parse_kicad_sym_text,
     parse_sexpr,
 )
 from epf.silicon_truth.pinmap_models import PinMap
@@ -1197,27 +1197,45 @@ def check_ecad_readiness(
         )
 
     # Pin-count parity checks:
-    # 1. Symbol pins vs PinMap.pin_count
-    if (
-        symbol_pin_count is not None
-        and pinmap_pin_count is not None
-        and symbol_pin_count != pinmap_pin_count
-    ):
-        findings.append(
-            EcadCheckFinding(
-                code=EcadFindingCode.SYMBOL_PIN_MISMATCH,
-                severity="error",
-                message=(
-                    f"Symbol pin count ({symbol_pin_count}) does not match "
-                    f"PinMap pin count ({pinmap_pin_count})."
-                ),
-                details={
-                    "check": "symbol_vs_pinmap",
-                    "symbol_pin_count": symbol_pin_count,
-                    "pinmap_pin_count": pinmap_pin_count,
-                },
+    # 1. Symbol pins vs PinMap.pin_count (with +1 exposed thermal pad tolerance)
+    if symbol_pin_count is not None and pinmap_pin_count is not None:
+        if symbol_pin_count == pinmap_pin_count:
+            pass
+        elif has_exposed_pad and symbol_pin_count == pinmap_pin_count + 1:
+            findings.append(
+                EcadCheckFinding(
+                    code=EcadFindingCode.EXPOSED_PAD_TOLERANCE,
+                    severity="warning",
+                    message=(
+                        f"Symbol pin count ({symbol_pin_count}) exceeds PinMap pin count "
+                        f"({pinmap_pin_count}) by 1 due to unlisted exposed thermal pad; "
+                        "allowed with warning."
+                    ),
+                    details={
+                        "check": "symbol_vs_pinmap",
+                        "symbol_pin_count": symbol_pin_count,
+                        "pinmap_pin_count": pinmap_pin_count,
+                        "has_exposed_pad": True,
+                    },
+                )
             )
-        )
+        else:
+            findings.append(
+                EcadCheckFinding(
+                    code=EcadFindingCode.SYMBOL_PIN_MISMATCH,
+                    severity="error",
+                    message=(
+                        f"Symbol pin count ({symbol_pin_count}) does not match "
+                        f"PinMap pin count ({pinmap_pin_count})."
+                    ),
+                    details={
+                        "check": "symbol_vs_pinmap",
+                        "symbol_pin_count": symbol_pin_count,
+                        "pinmap_pin_count": pinmap_pin_count,
+                        "has_exposed_pad": has_exposed_pad,
+                    },
+                )
+            )
 
     # 2. Footprint pads vs PinMap.pin_count (with +1 exposed thermal pad tolerance)
     ep_warned_against_pinmap = False
@@ -1360,6 +1378,68 @@ def _update_parts_ecad_summary(
     return int(cur.rowcount)
 
 
+def _resolve_multi_symbol_selection(
+    sym_text: str,
+    avail_symbols: Sequence[str],
+    *,
+    mpn_or_key: str,
+    sym_path: Path,
+) -> str:
+    """Resolve a unique symbol name from a multi-symbol ``.kicad_sym`` or raise ``EcadError``."""
+    raw_target = mpn_or_key.strip()
+    mpn_part = raw_target.split(":", 1)[1].strip() if ":" in raw_target else raw_target
+    candidates_raw = {c for c in (mpn_part, raw_target) if c}
+    candidates_lower = {c.lower() for c in candidates_raw}
+    norm_mpn = normalize_mpn(mpn_part) if mpn_part else ""
+
+    # 1. Exact symbol name match
+    exact = [s for s in avail_symbols if s in candidates_raw]
+    if len(exact) == 1:
+        return exact[0]
+
+    # 2. Case-insensitive symbol name match
+    if not exact:
+        ci = [s for s in avail_symbols if s.lower() in candidates_lower]
+        if len(ci) == 1:
+            return ci[0]
+        if len(ci) > 1:
+            raise EcadError(
+                f"Ambiguous symbol match for {mpn_or_key!r} in multi-symbol KiCad library "
+                f"{sym_path}; specify ':SymbolName' or --symbol-name. "
+                f"Available symbols: {', '.join(avail_symbols)}"
+            )
+
+        # 3. Normalized MPN match against symbol names
+        if norm_mpn:
+            norm_hits = [s for s in avail_symbols if normalize_mpn(s) == norm_mpn]
+            if len(norm_hits) == 1:
+                return norm_hits[0]
+            if len(norm_hits) > 1:
+                raise EcadError(
+                    f"Ambiguous symbol match for {mpn_or_key!r} in multi-symbol KiCad library "
+                    f"{sym_path}; specify ':SymbolName' or --symbol-name. "
+                    f"Available symbols: {', '.join(avail_symbols)}"
+                )
+
+            # 4. Fallback: unique match against symbol MPN/Value property
+            prop_hits: list[str] = []
+            for sym_name in avail_symbols:
+                try:
+                    parsed = parse_kicad_sym_text(sym_text, symbol_name=sym_name)
+                except KicadSymParseError:
+                    continue
+                if parsed.mpn.lower() in candidates_lower or normalize_mpn(parsed.mpn) == norm_mpn:
+                    prop_hits.append(sym_name)
+            if len(prop_hits) == 1:
+                return prop_hits[0]
+
+    raise EcadError(
+        f"Multi-symbol KiCad library {sym_path} contains {len(avail_symbols)} symbols and no "
+        f"unique match was found for {mpn_or_key!r}; specify '{sym_path}:SymbolName' or "
+        f"--symbol-name. Available symbols: {', '.join(avail_symbols)}"
+    )
+
+
 def link_ecad(
     mpn_or_key: str,
     *,
@@ -1446,7 +1526,26 @@ def link_ecad(
         if not parsed_sym_path.is_file():
             raise EcadError(f"KiCad symbol file does not exist: {parsed_sym_path}")
         try:
-            open_sym = parse_kicad_sym_file(parsed_sym_path, symbol_name=parsed_sym_name)
+            sym_text = parsed_sym_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise EcadError(f"Unable to read KiCad symbol file {parsed_sym_path}: {exc}") from exc
+
+        selected_sym_name = parsed_sym_name
+        if selected_sym_name is None:
+            try:
+                avail_symbols = list_kicad_symbols(sym_text)
+            except KicadSymParseError as exc:
+                raise EcadError(f"Failed to parse KiCad symbol {parsed_sym_path}: {exc}") from exc
+            if len(avail_symbols) > 1:
+                selected_sym_name = _resolve_multi_symbol_selection(
+                    sym_text,
+                    avail_symbols,
+                    mpn_or_key=mpn_or_key,
+                    sym_path=parsed_sym_path,
+                )
+
+        try:
+            open_sym = parse_kicad_sym_text(sym_text, symbol_name=selected_sym_name)
         except KicadSymParseError as exc:
             raise EcadError(f"Failed to parse KiCad symbol {parsed_sym_path}: {exc}") from exc
         parsed_pin_count = len({p.pin_number for p in open_sym.pins})

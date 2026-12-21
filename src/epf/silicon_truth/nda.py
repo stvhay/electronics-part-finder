@@ -6,6 +6,7 @@ and SpecClaims never leak into the global KB unless promoted with ``confirm_publ
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import orjson
@@ -52,6 +53,18 @@ class PromotePartResult(EpfModel):
     copied_docs: list[str] = Field(default_factory=list)
     copied_tables: int = 0
     copied_claims: int = 0
+    copied_curves: int = 0
+    copied_models: int = 0
+
+
+def _has_table(db: Database, table_name: str) -> bool:
+    return (
+        db.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        is not None
+    )
 
 
 def _find_part_in_db(db: Database, mpn_or_key: str) -> CanonicalPart | None:
@@ -291,8 +304,32 @@ def promote_part(
         (src_part.base_electrical_key, src_part.mpn_norm),
     ).fetchall()
 
-    # Gather every referenced blob SHA-256 (primary datasheet, indexed docs, claim refs).
+    curve_rows: list[sqlite3.Row] = []
+    if _has_table(project_db, "behavioral_curves"):
+        curve_rows = project_db.connection.execute(
+            """
+            SELECT * FROM behavioral_curves
+            WHERE base_electrical_key IN (?, ?)
+            ORDER BY created_at ASC
+            """,
+            (src_part.base_electrical_key, src_part.mpn_norm),
+        ).fetchall()
+
+    model_rows: list[sqlite3.Row] = []
+    if _has_table(project_db, "simulation_models"):
+        model_rows = project_db.connection.execute(
+            """
+            SELECT * FROM simulation_models
+            WHERE base_electrical_key IN (?, ?)
+            ORDER BY created_at ASC
+            """,
+            (src_part.base_electrical_key, src_part.mpn_norm),
+        ).fetchall()
+
+    # Gather every referenced blob SHA-256 (primary datasheet, indexed docs, claim refs,
+    # behavioral curves, and simulation models).
     blob_shas: set[str] = set()
+    default_media_types: dict[str, str] = {}
     if src_part.primary_datasheet_sha256:
         blob_shas.add(src_part.primary_datasheet_sha256)
     for drow in doc_rows:
@@ -302,6 +339,19 @@ def promote_part(
         ref_sha = ref_data.get("source_doc_sha256")
         if isinstance(ref_sha, str) and ref_sha:
             blob_shas.add(ref_sha)
+    for cvrow in curve_rows:
+        curve_sha = cvrow["source_blob_sha256"]
+        if isinstance(curve_sha, str) and curve_sha:
+            blob_shas.add(curve_sha)
+            default_media_types.setdefault(curve_sha, "text/csv")
+    for mrow in model_rows:
+        model_sha = mrow["blob_sha256"]
+        if isinstance(model_sha, str) and model_sha:
+            blob_shas.add(model_sha)
+            default_media_types.setdefault(
+                model_sha,
+                "application/octet-stream" if mrow["model_type"] == "other" else "text/plain",
+            )
 
     copied_blobs: list[str] = []
     for sha in sorted(blob_shas):
@@ -319,7 +369,7 @@ def promote_part(
             rel_path=rec.rel_path,
             media_type=str(blob_meta["media_type"])
             if blob_meta is not None and blob_meta["media_type"] is not None
-            else "application/pdf",
+            else default_media_types.get(sha, "application/pdf"),
             source_url=str(blob_meta["source_url"])
             if blob_meta is not None and blob_meta["source_url"] is not None
             else None,
@@ -330,6 +380,8 @@ def promote_part(
     copied_docs: list[str] = []
     copied_tables = 0
     copied_claims = 0
+    copied_curves = 0
+    copied_models = 0
 
     gconn = global_db.connection
     gconn.execute("BEGIN IMMEDIATE")
@@ -496,6 +548,67 @@ def promote_part(
                     [int(group_conflict), *active_ids],
                 )
 
+        # 3. Copy Layer-C behavioral curves and simulation models.
+        if curve_rows and _has_table(global_db, "behavioral_curves"):
+            for cvrow in curve_rows:
+                cur = gconn.execute(
+                    """
+                    INSERT OR IGNORE INTO behavioral_curves (
+                        curve_id, scope, base_electrical_key, package_code, curve_type,
+                        x_key, x_unit, y_key, y_unit, conditions_json, points_json,
+                        source_tier, source_vendor, source_blob_sha256, metadata_json,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cvrow["curve_id"],
+                        Scope.GLOBAL.value,
+                        cvrow["base_electrical_key"],
+                        cvrow["package_code"],
+                        cvrow["curve_type"],
+                        cvrow["x_key"],
+                        cvrow["x_unit"],
+                        cvrow["y_key"],
+                        cvrow["y_unit"],
+                        cvrow["conditions_json"],
+                        cvrow["points_json"],
+                        cvrow["source_tier"],
+                        cvrow["source_vendor"],
+                        cvrow["source_blob_sha256"],
+                        cvrow["metadata_json"],
+                        cvrow["created_at"],
+                        cvrow["updated_at"],
+                    ),
+                )
+                copied_curves += cur.rowcount
+
+        if model_rows and _has_table(global_db, "simulation_models"):
+            for mrow in model_rows:
+                cur = gconn.execute(
+                    """
+                    INSERT OR IGNORE INTO simulation_models (
+                        model_id, scope, base_electrical_key, package_code, model_type,
+                        blob_sha256, filename, source_url, source_tier, conditions_json,
+                        metadata_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mrow["model_id"],
+                        Scope.GLOBAL.value,
+                        mrow["base_electrical_key"],
+                        mrow["package_code"],
+                        mrow["model_type"],
+                        mrow["blob_sha256"],
+                        mrow["filename"],
+                        mrow["source_url"],
+                        mrow["source_tier"],
+                        mrow["conditions_json"],
+                        mrow["metadata_json"],
+                        mrow["created_at"],
+                    ),
+                )
+                copied_models += cur.rowcount
+
         gconn.execute("COMMIT")
     except BaseException:
         if gconn.in_transaction:
@@ -508,4 +621,6 @@ def promote_part(
         copied_docs=copied_docs,
         copied_tables=copied_tables,
         copied_claims=copied_claims,
+        copied_curves=copied_curves,
+        copied_models=copied_models,
     )

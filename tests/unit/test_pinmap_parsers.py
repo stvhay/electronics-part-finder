@@ -376,3 +376,116 @@ def test_parse_kicad_sym_diff_polarity_normalization_and_invalid_raises() -> Non
 """
     with pytest.raises(KicadSymParseError, match="Invalid diff_polarity"):
         parse_kicad_sym_text(kicad_invalid)
+
+
+def test_parse_kicad_sym_extends_single_and_multilevel_inheritance_with_overrides() -> None:
+    """FU-011: KiCad (extends ...) inherits pins, units, and properties with child overrides."""
+    base_meta = (
+        '{\\"1\\": {\\"power_domain\\": \\"VIN_5V\\"}, '
+        '\\"2\\": {\\"power_domain\\": \\"VIO_1V8\\"}}'
+    )
+    child_meta = '{\\"2\\": {\\"strapping_role\\": \\"Pull high to enable\\"}}'
+    kicad_src = f"""
+(kicad_symbol_lib (version 20231120) (generator "kicad_symbol_editor")
+  (symbol "REG_BASE"
+    (property "Reference" "U" (at 0 0 0))
+    (property "Value" "REG_BASE" (at 0 0 0))
+    (property "Footprint" "Package_SO:SOIC-8_3.9x4.9mm" (at 0 0 0))
+    (property "epf_power_sequencing_groups" "SEQ_VIN,SEQ_VOUT" (at 0 0 0))
+    (property "epf_pin_metadata" "{base_meta}" (at 0 0 0))
+    (symbol "REG_BASE_1_1"
+      (pin power_in line (at -10 2.54 0) (length 2.54) (name "VIN") (number "1"))
+      (pin input line (at -10 0 0) (length 2.54) (name "EN") (number "2"))
+    )
+    (symbol "REG_BASE_2_1"
+      (pin power_out line (at 10 2.54 180) (length 2.54) (name "VOUT") (number "3"))
+      (pin power_in line (at 0 -10 90) (length 2.54) (name "GND") (number "4"))
+    )
+  )
+  (symbol "REG_CHILD"
+    (extends "REG_BASE")
+    (property "Value" "REG_CHILD_3V3" (at 0 0 0))
+    (property "Footprint" "Package_DFN_QFN:DFN-8_3x3mm" (at 0 0 0))
+    (property "epf_pin_metadata" "{child_meta}" (at 0 0 0))
+  )
+  (symbol "REG_GRANDCHILD"
+    (extends "REG_CHILD")
+    (property "Value" "REG_GRANDCHILD_1V8" (at 0 0 0))
+    (symbol "REG_GRANDCHILD_1_1"
+      (pin bidirectional line (at -10 0 0) (length 2.54) (name "EN_PG") (number "2"))
+    )
+    (symbol "REG_GRANDCHILD_3_1"
+      (pin power_in line (at 0 -12.7 90) (length 2.54) (name "EP") (number "5"))
+    )
+  )
+)
+"""
+    assert list_kicad_symbols(kicad_src) == ["REG_BASE", "REG_CHILD", "REG_GRANDCHILD"]
+
+    # Direct child inherits all 4 pins across units 1 & 2, overrides Value/Footprint,
+    # merges epf_pin_metadata without losing parent's pin 1 power_domain.
+    child = parse_kicad_sym_text(kicad_src, symbol_name="REG_CHILD")
+    assert child.mpn == "REG_CHILD_3V3"
+    assert child.package == "DFN-8_3x3mm"
+    assert child.power_sequencing_groups == ["SEQ_VIN", "SEQ_VOUT"]
+    assert child.metadata["units"] == [1, 2]
+    assert child.metadata["extends_chain"] == ["REG_BASE"]
+    assert len(child.pins) == 4
+    c_by_num = {p.pin_number: p for p in child.pins}
+    assert c_by_num["1"].name == "VIN"
+    assert c_by_num["1"].power_domain == "VIN_5V"
+    assert c_by_num["2"].name == "EN"
+    assert c_by_num["2"].power_domain == "VIO_1V8"
+    assert c_by_num["2"].strapping_role == "Pull high to enable"
+    assert c_by_num["3"].unit == 2
+    assert c_by_num["4"].unit == 2
+
+    # Multi-level grandchild inherits REG_BASE -> REG_CHILD, overrides pin 2, adds unit 3 pin 5.
+    grandchild = parse_kicad_sym_text(kicad_src, symbol_name="REG_GRANDCHILD")
+    assert grandchild.mpn == "REG_GRANDCHILD_1V8"
+    assert grandchild.package == "DFN-8_3x3mm"
+    assert grandchild.metadata["units"] == [1, 2, 3]
+    assert grandchild.metadata["extends_chain"] == ["REG_BASE", "REG_CHILD"]
+    assert len(grandchild.pins) == 5
+    gc_by_num = {p.pin_number: p for p in grandchild.pins}
+    assert gc_by_num["1"].name == "VIN"
+    assert gc_by_num["2"].name == "EN_PG"
+    assert gc_by_num["2"].direction == PinDirection.BIDIR
+    assert gc_by_num["2"].strapping_role == "Pull high to enable"
+    assert gc_by_num["5"].name == "EP"
+    assert gc_by_num["5"].unit == 3
+
+
+def test_parse_kicad_sym_extends_rejects_missing_parent_and_cycles() -> None:
+    """FU-011: missing parents and circular (extends ...) chains raise KicadSymParseError."""
+    missing_parent = """
+(kicad_symbol_lib (version 20231120)
+  (symbol "ORPHAN"
+    (extends "DOES_NOT_EXIST")
+    (property "Value" "ORPHAN" (at 0 0 0))
+  )
+)
+"""
+    with pytest.raises(KicadSymParseError, match="missing parent"):
+        parse_kicad_sym_text(missing_parent, symbol_name="ORPHAN")
+
+    self_cycle = """
+(kicad_symbol_lib (version 20231120)
+  (symbol "SELF_LOOP"
+    (extends "SELF_LOOP")
+    (property "Value" "SELF_LOOP" (at 0 0 0))
+  )
+)
+"""
+    with pytest.raises(KicadSymParseError, match="Circular"):
+        parse_kicad_sym_text(self_cycle, symbol_name="SELF_LOOP")
+
+    three_cycle = """
+(kicad_symbol_lib (version 20231120)
+  (symbol "A" (extends "B") (property "Value" "A" (at 0 0 0)))
+  (symbol "B" (extends "C") (property "Value" "B" (at 0 0 0)))
+  (symbol "C" (extends "A") (property "Value" "C" (at 0 0 0)))
+)
+"""
+    with pytest.raises(KicadSymParseError, match="Circular"):
+        parse_kicad_sym_text(three_cycle, symbol_name="A")

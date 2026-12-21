@@ -322,3 +322,126 @@ def test_cli_part_add_custom_and_promote_guards(
     assert ok_data["part"]["scope"] == "global"
     assert ok_data["part"]["is_custom_nda"] is False
     assert (epf_home / "kb.sqlite").is_file()
+
+
+def test_promote_part_copies_curves_sim_models_and_blobs(tmp_path: Path) -> None:
+    """FU-021: promote_part copies behavioral_curves, simulation_models, and linked blobs."""
+    from epf.silicon_truth.curves import (
+        CurveType,
+        SimulationModelType,
+        evaluate_curve,
+        import_curve_csv,
+        link_simulation_model,
+        list_curves,
+        list_simulation_models,
+    )
+
+    global_db = Database(tmp_path / "global" / "kb.sqlite")
+    global_db.migrate()
+    global_blobs = BlobStore(tmp_path / "global" / "blobs")
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    nda_pdf = _make_nda_pdf(tmp_path / "nda_pmic.pdf")
+
+    curve_csv = tmp_path / "nda_psrr.csv"
+    curve_csv.write_text("Freq [Hz],PSRR [dB]\n100,82.0\n10000,62.0\n", encoding="utf-8")
+    spice_file = tmp_path / "nda_pmic.lib"
+    spice_file.write_text(".SUBCKT ACME_PMIC 1 2\nR1 1 2 10\n.ENDS\n", encoding="utf-8")
+
+    try:
+        added = add_custom_part(
+            project_root,
+            manufacturer="Acme Silicon",
+            mpn="ACME-PMIC-42",
+            datasheet_path=nda_pdf,
+            category="power_ics",
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        proj_db = Database(resolve_project_db_path(project_root))
+        proj_blobs = BlobStore(resolve_project_blobs_dir(project_root))
+        try:
+            p_curve = import_curve_csv(
+                proj_db,
+                proj_blobs,
+                added.part.base_electrical_key,
+                curve_csv,
+                curve_type=CurveType.PSRR_VS_FREQ,
+                package_code="QFN-24",
+                source_vendor="acme",
+                scope=Scope.PROJECT,
+            )
+            p_model = link_simulation_model(
+                proj_db,
+                proj_blobs,
+                added.part.base_electrical_key,
+                SimulationModelType.SPICE,
+                spice_file,
+                package_code="QFN-24",
+                scope=Scope.PROJECT,
+            )
+            assert p_curve.source_blob_sha256 is not None
+
+            # Refused without confirm_public=True -> zero leakage to global KB/blobs
+            with pytest.raises(PermissionError, match="confirm_public"):
+                promote_part(
+                    "ACME-PMIC-42",
+                    project_db=proj_db,
+                    project_blobs=proj_blobs,
+                    global_db=global_db,
+                    global_blobs=global_blobs,
+                    confirm_public=False,
+                )
+            assert _count_rows(global_db, "behavioral_curves") == 0
+            assert _count_rows(global_db, "simulation_models") == 0
+            assert not global_blobs.exists(p_curve.source_blob_sha256)
+            assert not global_blobs.exists(p_model.blob_sha256)
+
+            # Promoted with confirm_public=True -> copies curves, models, and all blobs
+            promoted = promote_part(
+                "ACME-PMIC-42",
+                project_db=proj_db,
+                project_blobs=proj_blobs,
+                global_db=global_db,
+                global_blobs=global_blobs,
+                confirm_public=True,
+            )
+            assert promoted.copied_curves == 1
+            assert promoted.copied_models == 1
+            assert p_curve.source_blob_sha256 in promoted.copied_blobs
+            assert p_model.blob_sha256 in promoted.copied_blobs
+            assert global_blobs.verify_blob(p_curve.source_blob_sha256) is True
+            assert global_blobs.verify_blob(p_model.blob_sha256) is True
+
+            g_curves = list_curves(global_db, added.part.base_electrical_key, scope=Scope.GLOBAL)
+            assert len(g_curves) == 1
+            assert g_curves[0].curve_id == p_curve.curve_id
+            assert g_curves[0].scope == Scope.GLOBAL
+            assert evaluate_curve(g_curves[0], 1000.0).value == pytest.approx(72.0)
+
+            g_models = list_simulation_models(
+                global_db, added.part.base_electrical_key, scope=Scope.GLOBAL
+            )
+            assert len(g_models) == 1
+            assert g_models[0].model_id == p_model.model_id
+            assert g_models[0].scope == Scope.GLOBAL
+            assert g_models[0].blob_sha256 == p_model.blob_sha256
+
+            # Re-promoting is idempotent
+            repromoted = promote_part(
+                "ACME-PMIC-42",
+                project_db=proj_db,
+                project_blobs=proj_blobs,
+                global_db=global_db,
+                global_blobs=global_blobs,
+                confirm_public=True,
+            )
+            assert repromoted.copied_curves == 0
+            assert repromoted.copied_models == 0
+            assert _count_rows(global_db, "behavioral_curves") == 1
+            assert _count_rows(global_db, "simulation_models") == 1
+        finally:
+            proj_db.close()
+    finally:
+        global_db.close()

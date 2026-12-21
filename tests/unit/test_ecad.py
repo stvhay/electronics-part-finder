@@ -953,3 +953,171 @@ def test_cli_ecad_nda_project_isolation_never_touches_epf_home(
     assert "epf ecad check" in table_res.stdout
     assert not epf_home.exists()
     assert os.listdir(project_root / ".epf")
+
+
+# ---------------------------------------------------------------------------
+# 6. FU-016 tests: symbol-vs-PinMap EP +1 tolerance & multi-symbol selection
+# ---------------------------------------------------------------------------
+
+
+def test_fu016_symbol_vs_pinmap_exposed_pad_tolerance(tmp_path: Path) -> None:
+    """FU-016: +1 EP tolerance applies to symbol-vs-PinMap when has_exposed_pad is True."""
+    db = Database(tmp_path / "kb.sqlite")
+    db.migrate()
+    blobs = BlobStore(tmp_path / "blobs")
+
+    key = "texas_instruments:QFN24EP"
+    upsert_pinmap(db, _make_pinmap(key=key, pkg="QFN-24", pin_count=24))
+
+    sym_25 = tmp_path / "qfn24_ep_sym.kicad_sym"
+    sym_25.write_text(_build_kicad_sym(symbol_name="QFN24EP", pin_count=25), encoding="utf-8")
+    sym_26 = tmp_path / "qfn24_26pin.kicad_sym"
+    sym_26.write_text(_build_kicad_sym(symbol_name="QFN24EP", pin_count=26), encoding="utf-8")
+    mod_24_ep = tmp_path / "QFN-24-1EP.kicad_mod"
+    mod_24_ep.write_text(
+        _build_qfn_mod(name="QFN-24-1EP_4x4mm_P0.5mm", perimeter_pins=24, include_ep=True),
+        encoding="utf-8",
+    )
+    step_file = tmp_path / "qfn24.step"
+    step_file.write_text(VALID_STEP_CONTENT, encoding="utf-8")
+
+    try:
+        # 1. 25-pin symbol (incl. EP) + 25-pad footprint (has_exposed_pad=True) vs 24-pin PinMap
+        #    -> EXPOSED_PAD_TOLERANCE warning, NO SYMBOL_PIN_MISMATCH error, ready=True!
+        res_ok = link_ecad(
+            key,
+            package_code="QFN-24",
+            symbol_path=sym_25,
+            footprint=mod_24_ep,
+            step_path=step_file,
+            global_db=db,
+            global_blobs=blobs,
+        )
+        rep = res_ok.readiness
+        assert rep.ready is True
+        assert ecad_gate_passed(rep, strict=True) is True
+        assert not any(f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH for f in rep.findings)
+        assert any(
+            f.code == EcadFindingCode.EXPOSED_PAD_TOLERANCE
+            and f.details.get("check") == "symbol_vs_pinmap"
+            for f in rep.findings
+        )
+
+        # 2. 25-pin symbol vs 24-pin PinMap WITHOUT exposed pad -> SYMBOL_PIN_MISMATCH error!
+        upsert_ecad_ref(
+            db,
+            EcadRef(
+                scope=Scope.GLOBAL,
+                base_electrical_key=key,
+                package_code="QFN-24",
+                kicad_symbol_ref="Lib:QFN24EP",
+                kicad_footprint_ref="Lib:QFN25",
+                kicad_pin_count=25,
+                kicad_pad_count=25,
+                has_exposed_pad=False,
+                step_blob_sha256=res_ok.step_blob_sha256,
+            ),
+        )
+        rep_no_ep = check_ecad_readiness(key, package_code="QFN-24", global_db=db)
+        assert rep_no_ep.ready is False
+        assert ecad_gate_passed(rep_no_ep, strict=False) is False
+        assert any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH
+            and f.details.get("check") == "symbol_vs_pinmap"
+            for f in rep_no_ep.findings
+        )
+
+        # 3. 26-pin symbol vs 24-pin PinMap EVEN WITH exposed pad -> SYMBOL_PIN_MISMATCH error!
+        res_26 = link_ecad(
+            key,
+            package_code="QFN-24",
+            symbol_path=sym_26,
+            footprint=mod_24_ep,
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert res_26.readiness.ready is False
+        assert any(
+            f.code == EcadFindingCode.SYMBOL_PIN_MISMATCH
+            and f.details.get("check") == "symbol_vs_pinmap"
+            for f in res_26.readiness.findings
+        )
+    finally:
+        db.close()
+
+
+def test_fu016_multi_symbol_kicad_lib_matches_unique_or_errors_with_available_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FU-016: multi-symbol --kicad-lib without :SymbolName matches MPN uniquely or errors."""
+    db = Database(tmp_path / "kb.sqlite")
+    db.migrate()
+    blobs = BlobStore(tmp_path / "blobs")
+
+    multi_sym = tmp_path / "Regulators.kicad_sym"
+    multi_sym.write_text(
+        _build_kicad_sym(
+            symbol_name="TPS62840",
+            pin_count=8,
+            extra_symbols=[("TPS62842", 10), ("TPS62843", 12)],
+        ),
+        encoding="utf-8",
+    )
+
+    try:
+        # 1. Target MPN uniquely matches second symbol (TPS62842 -> 10 pins, NOT symbol 0!)
+        res_match = link_ecad(
+            "texas_instruments:TPS62842",
+            package_code="WLCSP-10",
+            kicad_lib=str(multi_sym),
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert res_match.ecad_ref.kicad_symbol_ref == "Regulators:TPS62842"
+        assert res_match.ecad_ref.kicad_pin_count == 10
+
+        # 2. Target MPN not matching any symbol -> EcadError listing all available symbol names
+        with pytest.raises(EcadError) as exc_info:
+            link_ecad(
+                "texas_instruments:UNKNOWN_PART",
+                package_code="QFN-16",
+                kicad_lib=str(multi_sym),
+                global_db=db,
+                global_blobs=blobs,
+            )
+        err_msg = str(exc_info.value)
+        assert "TPS62840" in err_msg
+        assert "TPS62842" in err_msg
+        assert "TPS62843" in err_msg
+        assert get_ecad_ref(db, "texas_instruments:UNKNOWN_PART", "QFN-16") is None
+
+        # 3. Explicit :SymbolName still selects any requested symbol cleanly
+        res_explicit = link_ecad(
+            "texas_instruments:UNKNOWN_PART",
+            package_code="QFN-12",
+            kicad_lib=f"{multi_sym}:TPS62843",
+            global_db=db,
+            global_blobs=blobs,
+        )
+        assert res_explicit.ecad_ref.kicad_symbol_ref == "Regulators:TPS62843"
+        assert res_explicit.ecad_ref.kicad_pin_count == 12
+    finally:
+        db.close()
+
+    # 4. CLI `epf ecad link --kicad-lib path/to/multi.kicad_sym` returns USAGE_ERROR (2) on no match
+    epf_home = tmp_path / "cli-epf-home"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(tmp_path / "no-config.toml"))
+    runner = CliRunner()
+    app = _make_cli_app()
+    cli_err = runner.invoke(
+        app,
+        ["ecad", "link", "UNMATCHED_MPN", "--kicad-lib", str(multi_sym), "--json"],
+    )
+    assert cli_err.exit_code == int(ExitCode.USAGE_ERROR)
+    payload = orjson.loads(cli_err.stdout)
+    assert payload["ok"] is False
+    assert "TPS62840" in payload["data"]["error"]
+    assert "TPS62842" in payload["data"]["error"]
+    assert not epf_home.exists()
