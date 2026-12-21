@@ -301,3 +301,15 @@ def test_claim_group_detects_non_head_pairwise_conflict(
         claims=[c_mid, c_lo, c_hi],
     )
     assert group.has_conflict is True
+
+
+def test_spec_claim_rejects_float_overflowing_large_int(
+    make_claim: Callable[..., SpecClaim],
+) -> None:
+    with pytest.raises(ValidationError):
+        make_claim(value_json={"value": 10**400, "unit": "F"})
+    with pytest.raises(ValidationError):
+        make_claim(
+            value_type="range",
+            value_json={"min": -(10**400), "max": 10**400, "unit": "ohm"},
+        )

@@ -682,8 +682,8 @@ class Database:
 
             candidate = claim.model_copy(update={"conditions_json": norm_cond})
             active_claims = [*existing, candidate] if candidate.is_active else list(existing)
-            group_has_conflict = any_pair_disagrees(active_claims, rel_tol, abs_tol) or bool(
-                candidate.is_active and candidate.has_conflict
+            group_has_conflict = any_pair_disagrees(active_claims, rel_tol, abs_tol) or any(
+                c.has_conflict for c in active_claims
             )
             stored_conflict = group_has_conflict if candidate.is_active else candidate.has_conflict
             stored = candidate.model_copy(update={"has_conflict": stored_conflict})

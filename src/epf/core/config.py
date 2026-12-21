@@ -17,6 +17,14 @@ class ConfigError(RuntimeError):
     """Raised when configuration file or environment overrides are invalid."""
 
 
+def expand_user_path(raw: str | Path) -> Path:
+    """Expand ``~`` / ``~user`` safely, raising ``ConfigError`` on unknown usernames."""
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        raise ConfigError("Unable to expand home directory path in configuration") from None
+
+
 class SecretHookConfig(EpfModel):
     """Command hook definition for resolving a credential without plaintext storage."""
 
@@ -51,7 +59,12 @@ class EpfConfig(EpfModel):
     @field_validator("epf_home", mode="after")
     @classmethod
     def _expand_epf_home(cls, value: Path | None) -> Path | None:
-        return value.expanduser() if value is not None else None
+        if value is None:
+            return None
+        try:
+            return value.expanduser()
+        except RuntimeError:
+            raise ValueError("Unable to expand home directory path") from None
 
 
 _SECRET_HOOK_FIELDS: frozenset[str] = frozenset(SecretHookConfig.model_fields)
@@ -85,9 +98,9 @@ def resolve_config_path(environ: Mapping[str, str] | None = None) -> Path:
     """Resolve config path: $EPF_CONFIG -> $XDG_CONFIG_HOME/epf/config.toml -> default."""
     env = os.environ if environ is None else environ
     if env.get("EPF_CONFIG"):
-        return Path(env["EPF_CONFIG"]).expanduser()
+        return expand_user_path(env["EPF_CONFIG"])
     if env.get("XDG_CONFIG_HOME"):
-        return Path(env["XDG_CONFIG_HOME"]).expanduser() / "epf" / "config.toml"
+        return expand_user_path(env["XDG_CONFIG_HOME"]) / "epf" / "config.toml"
     return Path.home() / ".config" / "epf" / "config.toml"
 
 
@@ -133,7 +146,7 @@ def load_config(
 ) -> EpfConfig:
     """Load TOML config (if present) and apply ``EPF_*`` environment variable overrides."""
     env = os.environ if environ is None else environ
-    cfg_path = (resolve_config_path(env) if path is None else path).expanduser()
+    cfg_path = expand_user_path(resolve_config_path(env) if path is None else path)
 
     raw: dict[str, Any] = {}
     if cfg_path.is_file():
@@ -154,7 +167,7 @@ def load_config(
 
     # Apply EPF_* environment variable overrides.
     if env.get("EPF_HOME"):
-        raw["epf_home"] = str(Path(env["EPF_HOME"]).expanduser())
+        raw["epf_home"] = str(expand_user_path(env["EPF_HOME"]))
     if env.get("EPF_DEFAULT_LIMIT"):
         raw["default_limit"] = _parse_int_env("EPF_DEFAULT_LIMIT", env["EPF_DEFAULT_LIMIT"])
     if env.get("EPF_OFFER_TTL_SECONDS"):
@@ -178,7 +191,7 @@ def load_config(
 
 def write_default_config(path: Path | None = None, *, force: bool = False) -> Path:
     """Write the default commented config TOML without overwriting unless ``force=True``."""
-    cfg_path = (resolve_config_path() if path is None else path).expanduser()
+    cfg_path = expand_user_path(resolve_config_path() if path is None else path)
     if cfg_path.exists() and not force:
         return cfg_path
     cfg_path.parent.mkdir(parents=True, exist_ok=True)

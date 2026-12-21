@@ -13,7 +13,13 @@ import typer
 
 from epf import __version__
 from epf.cli.output import emit_envelope, should_emit_json
-from epf.core.config import ConfigError, load_config, resolve_config_path, write_default_config
+from epf.core.config import (
+    ConfigError,
+    expand_user_path,
+    load_config,
+    resolve_config_path,
+    write_default_config,
+)
 from epf.core.db import (
     Database,
     resolve_epf_home,
@@ -94,7 +100,20 @@ def config_init(
     json_out = _resolve_json_output(
         json_flag=json_flag, fmt=fmt, started=started, title="epf config init"
     )
-    cfg_path = resolve_config_path().expanduser()
+    try:
+        cfg_path = expand_user_path(resolve_config_path())
+    except ConfigError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        emit_envelope(
+            {"config_valid": False, "error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_out,
+            title="epf config init",
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+        return
     existed = cfg_path.exists()
 
     if existed and not force:
@@ -138,7 +157,23 @@ def config_init(
             )
             return
 
-    epf_home = (cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()).expanduser()
+    try:
+        epf_home = expand_user_path(
+            cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()
+        )
+    except (ConfigError, RuntimeError) as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        msg = str(exc) if isinstance(exc, ConfigError) else "Unable to expand home directory path"
+        emit_envelope(
+            {"config_path": str(written_path), "config_valid": False, "error": msg},
+            ok=False,
+            warnings=[msg],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_out,
+            title="epf config init",
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+        return
     db_path = epf_home / "kb.sqlite"
     try:
         with Database(db_path) as db:
@@ -200,7 +235,20 @@ def config_doctor(
     json_out = _resolve_json_output(
         json_flag=json_flag, fmt=fmt, started=started, title="epf config doctor"
     )
-    cfg_path = resolve_config_path().expanduser()
+    try:
+        cfg_path = expand_user_path(resolve_config_path())
+    except ConfigError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        emit_envelope(
+            {"config_valid": False, "error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_out,
+            title="epf config doctor",
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+        return
     warnings: list[str] = []
 
     try:
@@ -222,7 +270,23 @@ def config_doctor(
         )
         return
 
-    epf_home = (cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()).expanduser()
+    try:
+        epf_home = expand_user_path(
+            cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()
+        )
+    except (ConfigError, RuntimeError) as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        msg = str(exc) if isinstance(exc, ConfigError) else "Unable to expand home directory path"
+        emit_envelope(
+            {"config_path": str(cfg_path), "config_valid": False, "error": msg},
+            ok=False,
+            warnings=[msg],
+            meta=EnvelopeMeta(timing_ms=elapsed_ms),
+            json_output=json_out,
+            title="epf config doctor",
+            exit_code=ExitCode.CONFIG_ERROR,
+        )
+        return
     global_db_path = epf_home / "kb.sqlite"
     global_db_exists = global_db_path.is_file()
     global_schema_version = 0

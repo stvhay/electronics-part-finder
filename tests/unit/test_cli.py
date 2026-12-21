@@ -301,3 +301,21 @@ def test_config_init_and_doctor_expand_tilde_epf_home(
     doc_payload = orjson.loads(doc_res.output)
     assert doc_payload["data"]["epf_home"] == str(expected_home)
     assert doc_payload["data"]["global_db_exists"] is True
+
+
+def test_config_init_and_doctor_reject_unknown_home_username(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('epf_home = "~epf-nonexistent-r3/dir"\n', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("EPF_CONFIG", str(cfg_path))
+    monkeypatch.delenv("EPF_HOME", raising=False)
+
+    for subcmd in ("init", "doctor"):
+        res = runner.invoke(app, ["config", subcmd, "--json"])
+        assert res.exit_code == int(ExitCode.CONFIG_ERROR)
+        payload = orjson.loads(res.output)
+        assert payload["ok"] is False
+        assert payload["data"]["config_valid"] is False
+        assert "home directory" in payload["data"]["error"].lower()

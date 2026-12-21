@@ -525,3 +525,26 @@ def test_schema_version_rejects_corrupt_values(
         pytest.raises(sqlite3.DatabaseError, match="Corrupt schema_migrations version"),
     ):
         db.schema_version()
+
+
+def test_insert_claim_preserves_existing_explicit_conflict_flag(
+    tmp_path: Path, make_claim: Callable[..., SpecClaim]
+) -> None:
+    db_path = tmp_path / "kb.sqlite"
+    with Database(db_path) as db:
+        db.migrate()
+        first = make_claim().model_copy(update={"has_conflict": True})
+        second = make_claim()
+        db.insert_claim(first)
+        db.insert_claim(second)
+        rows = db.connection.execute(
+            "SELECT has_conflict FROM spec_claims ORDER BY rowid"
+        ).fetchall()
+        assert [row[0] for row in rows] == [1, 1]
+        group = db.get_claim_group(
+            first.subject_key,
+            first.attr_key,
+            conditions_json=first.conditions_json,
+            package_code=first.package_code,
+        )
+        assert group.has_conflict is True
