@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -40,6 +41,7 @@ from epf.silicon_truth.pinmap_store import (
     get_pinmap_by_id,
     merge_pinmap_overlay,
     resolve_base_electrical_key,
+    sanitize_pinmap_put,
     upsert_pinmap,
     verify_pinmap,
 )
@@ -54,6 +56,15 @@ pinmap_app = typer.Typer(
     help="Import, inspect, update, verify, and diff structured PinMaps & PowerSequencing.",
     no_args_is_help=True,
 )
+
+PinmapQuoteVerifier = Callable[[Database, BlobStore, str, int, str], bool]
+_PINMAP_QUOTE_VERIFIER: PinmapQuoteVerifier | None = None
+
+
+def set_pinmap_quote_verifier(verifier: PinmapQuoteVerifier | None) -> None:
+    """Register an optional quote-verification hook for ``epf pinmap put``."""
+    global _PINMAP_QUOTE_VERIFIER
+    _PINMAP_QUOTE_VERIFIER = verifier
 
 
 def _elapsed_ms(started: float) -> int:
@@ -77,13 +88,20 @@ def _resolve_json_output(*, json_flag: bool, fmt: str | None, started: float, ti
 
 
 def _resolve_storage_paths(
-    *, started: float, json_out: bool, title: str
+    *,
+    project_root: Path | None = None,
+    started: float,
+    json_out: bool,
+    title: str,
 ) -> tuple[Path, Path, Path, Path]:
     """Return (global_db_path, global_blobs_dir, project_db_path, project_blobs_dir)."""
     try:
         cfg = load_config()
         epf_home = expand_user_path(
             cfg.epf_home if cfg.epf_home is not None else resolve_epf_home()
+        )
+        resolved_project_root = (
+            expand_user_path(project_root) if project_root is not None else None
         )
     except (ConfigError, RuntimeError) as exc:
         msg = str(exc) if isinstance(exc, ConfigError) else "Unable to resolve EPF home path"
@@ -101,8 +119,8 @@ def _resolve_storage_paths(
     return (
         epf_home / "kb.sqlite",
         epf_home / "blobs",
-        resolve_project_db_path(),
-        resolve_project_blobs_dir(),
+        resolve_project_db_path(resolved_project_root),
+        resolve_project_blobs_dir(resolved_project_root),
     )
 
 
@@ -225,6 +243,13 @@ def pinmap_import(
         str,
         typer.Option("--scope", help="Storage scope: global or project (NDA overlay)."),
     ] = "global",
+    project_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--project-root",
+            help="Optional project root directory containing .epf/ local overlay.",
+        ),
+    ] = None,
     merge: Annotated[
         bool,
         typer.Option("--merge", help="Merge imported pins over an existing PinMap if present."),
@@ -286,7 +311,7 @@ def pinmap_import(
         return
 
     global_db_path, global_blobs_dir, project_db_path, project_blobs_dir = _resolve_storage_paths(
-        started=started, json_out=json_out, title=title
+        project_root=project_root, started=started, json_out=json_out, title=title
     )
     target_db_path = project_db_path if resolved_scope == Scope.PROJECT else global_db_path
     target_blobs_dir = project_blobs_dir if resolved_scope == Scope.PROJECT else global_blobs_dir
@@ -390,6 +415,13 @@ def pinmap_get(
         str | None,
         typer.Option("--scope", help="Optional storage scope filter: global or project."),
     ] = None,
+    project_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--project-root",
+            help="Optional project root directory containing .epf/ local overlay.",
+        ),
+    ] = None,
     json_flag: Annotated[
         bool,
         typer.Option("--json", help="Emit structured JSON envelope."),
@@ -405,7 +437,7 @@ def pinmap_get(
     json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
     resolved_scope = _parse_scope(scope, started=started, json_out=json_out, title=title)
     global_db_path, _, project_db_path, _ = _resolve_storage_paths(
-        started=started, json_out=json_out, title=title
+        project_root=project_root, started=started, json_out=json_out, title=title
     )
 
     global_db: Database | None = None
@@ -475,6 +507,13 @@ def pinmap_put(
         str,
         typer.Option("--scope", help="Storage scope: global or project (NDA overlay)."),
     ] = "global",
+    project_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--project-root",
+            help="Optional project root directory containing .epf/ local overlay.",
+        ),
+    ] = None,
     merge: Annotated[
         bool,
         typer.Option("--merge", help="Merge overlay fields onto an existing PinMap if present."),
@@ -524,11 +563,13 @@ def pinmap_put(
         )
         return
 
-    global_db_path, _, project_db_path, _ = _resolve_storage_paths(
-        started=started, json_out=json_out, title=title
+    global_db_path, global_blobs_dir, project_db_path, project_blobs_dir = _resolve_storage_paths(
+        project_root=project_root, started=started, json_out=json_out, title=title
     )
     target_db_path = project_db_path if resolved_scope == Scope.PROJECT else global_db_path
+    target_blobs_dir = project_blobs_dir if resolved_scope == Scope.PROJECT else global_blobs_dir
 
+    put_warnings: list[str] = []
     try:
         with Database(target_db_path) as db:
             db.migrate()
@@ -539,17 +580,29 @@ def pinmap_put(
             payload["scope"] = resolved_scope.value
             candidate = PinMap.model_validate(payload)
 
-            to_store = candidate
+            quote_fn: Callable[[str, int, str], bool] | None = None
+            if _PINMAP_QUOTE_VERIFIER is not None:
+                blobs = BlobStore(target_blobs_dir)
+                hook = _PINMAP_QUOTE_VERIFIER
+
+                def _verify_quote(doc_sha256: str, page: int, quote: str) -> bool:
+                    return bool(hook(db, blobs, doc_sha256, page, quote))
+
+                quote_fn = _verify_quote
+
+            sanitized, put_warnings = sanitize_pinmap_put(candidate, quote_verifier=quote_fn)
+
+            to_store = sanitized
             merged_flag = False
             if merge:
                 existing = get_pinmap(
                     db,
-                    candidate.base_electrical_key,
-                    candidate.package_code,
+                    sanitized.base_electrical_key,
+                    sanitized.package_code,
                     scope=resolved_scope,
                 )
                 if existing is not None:
-                    to_store = merge_pinmap_overlay(existing, candidate)
+                    to_store = merge_pinmap_overlay(existing, sanitized)
                     merged_flag = True
 
             stored = upsert_pinmap(db, to_store)
@@ -579,6 +632,7 @@ def pinmap_put(
     emit_envelope(
         {"pinmap": stored.model_dump(mode="json"), "merged": merged_flag},
         ok=True,
+        warnings=put_warnings,
         meta=EnvelopeMeta(timing_ms=_elapsed_ms(started)),
         json_output=json_out,
         title=title,
@@ -602,6 +656,13 @@ def pinmap_verify(
         str | None,
         typer.Option("--scope", help="Optional storage scope: global or project."),
     ] = None,
+    project_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--project-root",
+            help="Optional project root directory containing .epf/ local overlay.",
+        ),
+    ] = None,
     json_flag: Annotated[
         bool,
         typer.Option("--json", help="Emit structured JSON envelope."),
@@ -620,7 +681,7 @@ def pinmap_verify(
         status, started=started, json_out=json_out, title=title
     )
     global_db_path, _, project_db_path, _ = _resolve_storage_paths(
-        started=started, json_out=json_out, title=title
+        project_root=project_root, started=started, json_out=json_out, title=title
     )
 
     candidate_paths: list[Path] = []
@@ -700,6 +761,13 @@ def pinmap_diff(
         str | None,
         typer.Option("--scope", help="Optional storage scope filter: global or project."),
     ] = None,
+    project_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--project-root",
+            help="Optional project root directory containing .epf/ local overlay.",
+        ),
+    ] = None,
     json_flag: Annotated[
         bool,
         typer.Option("--json", help="Emit structured JSON envelope."),
@@ -731,7 +799,7 @@ def pinmap_diff(
         return
 
     global_db_path, _, project_db_path, _ = _resolve_storage_paths(
-        started=started, json_out=json_out, title=title
+        project_root=project_root, started=started, json_out=json_out, title=title
     )
     global_db: Database | None = None
     project_db: Database | None = None
@@ -820,6 +888,13 @@ def verify_symbol_command(
         str | None,
         typer.Option("--scope", help="Optional storage scope filter: global or project."),
     ] = None,
+    project_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--project-root",
+            help="Optional project root directory containing .epf/ local overlay.",
+        ),
+    ] = None,
     json_flag: Annotated[
         bool,
         typer.Option("--json", help="Emit structured JSON envelope."),
@@ -838,7 +913,7 @@ def verify_symbol_command(
         min_trust, started=started, json_out=json_out, title=title
     )
     global_db_path, _, project_db_path, _ = _resolve_storage_paths(
-        started=started, json_out=json_out, title=title
+        project_root=project_root, started=started, json_out=json_out, title=title
     )
 
     global_db: Database | None = None

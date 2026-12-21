@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import orjson
+from pydantic import ValidationError
 
 from epf.silicon_truth.pinmap_models import DiffPolarity, OpenSymbolV1, PinDirection, SymbolPin
 
@@ -153,6 +154,30 @@ def list_kicad_symbols(text: str) -> list[str]:
     return names
 
 
+def _parse_diff_polarity(raw: Any, *, pin_number: str) -> DiffPolarity:
+    if raw is None:
+        return DiffPolarity.NA
+    if not isinstance(raw, str):
+        raise KicadSymParseError(
+            f"Invalid diff_polarity on KiCad pin {pin_number!r}: {raw!r}; "
+            "expected 'P', 'N', '+', '-', 'na', or empty"
+        )
+    cleaned = raw.strip()
+    if not cleaned:
+        return DiffPolarity.NA
+    upper = cleaned.upper()
+    if upper in ("P", "+"):
+        return DiffPolarity.P
+    if upper in ("N", "-"):
+        return DiffPolarity.N
+    if upper == "NA":
+        return DiffPolarity.NA
+    raise KicadSymParseError(
+        f"Invalid diff_polarity on KiCad pin {pin_number!r}: {raw!r}; "
+        "expected 'P', 'N', '+', '-', 'na', or empty"
+    )
+
+
 def _parse_pin_node(
     pin_node: list[SExpr],
     *,
@@ -197,24 +222,26 @@ def _parse_pin_node(
     if isinstance(extra.get("ball_coord"), str) and extra["ball_coord"].strip():
         ball_coord = extra["ball_coord"].strip().upper()
 
-    diff_pol_raw = extra.get("diff_polarity")
-    diff_pol = DiffPolarity.NA
-    if isinstance(diff_pol_raw, str) and diff_pol_raw.strip():
-        diff_pol = DiffPolarity(diff_pol_raw.strip().upper())
+    diff_pol = _parse_diff_polarity(extra.get("diff_polarity"), pin_number=pin_number)
 
-    return SymbolPin(
-        pin_number=pin_number,
-        ball_coord=ball_coord,
-        name=name_val,
-        direction=direction,
-        power_domain=extra.get("power_domain"),
-        diff_pair_group=extra.get("diff_pair_group"),
-        diff_polarity=diff_pol,
-        strapping_role=extra.get("strapping_role"),
-        power_sequence_group=extra.get("power_sequence_group"),
-        alt_names=alt_names,
-        unit=unit,
-    )
+    try:
+        return SymbolPin(
+            pin_number=pin_number,
+            ball_coord=ball_coord,
+            name=name_val,
+            direction=direction,
+            power_domain=extra.get("power_domain"),
+            diff_pair_group=extra.get("diff_pair_group"),
+            diff_polarity=diff_pol,
+            strapping_role=extra.get("strapping_role"),
+            power_sequence_group=extra.get("power_sequence_group"),
+            alt_names=alt_names,
+            unit=unit,
+        )
+    except ValidationError as exc:
+        raise KicadSymParseError(
+            f"Invalid pin metadata on KiCad pin {pin_number!r}: {exc}"
+        ) from exc
 
 
 def _extract_package_from_footprint(footprint: str | None) -> str | None:

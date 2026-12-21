@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
@@ -397,6 +397,167 @@ def _dedup_ordered(items_a: list[str], items_b: list[str]) -> list[str]:
     return out
 
 
+def _pin_fields_differ(a: PinRecord, b: PinRecord) -> bool:
+    """Return True if any engineering field differs between two PinRecords."""
+    return (
+        a.pin_name != b.pin_name
+        or a.ball_coord != b.ball_coord
+        or a.alt_functions != b.alt_functions
+        or a.power_domain != b.power_domain
+        or a.abs_max_min_v != b.abs_max_min_v
+        or a.abs_max_max_v != b.abs_max_max_v
+        or a.direction != b.direction
+        or a.active_polarity != b.active_polarity
+        or a.diff_pair_group != b.diff_pair_group
+        or a.diff_polarity != b.diff_polarity
+        or a.strapping_role != b.strapping_role
+        or a.power_sequence_group != b.power_sequence_group
+        or a.errata_notes != b.errata_notes
+    )
+
+
+def _has_complete_citation(
+    source_doc_sha256: str | None,
+    pdf_page: int | None,
+    verbatim_quote: str | None,
+) -> bool:
+    return (
+        source_doc_sha256 is not None
+        and bool(source_doc_sha256.strip())
+        and pdf_page is not None
+        and verbatim_quote is not None
+        and bool(verbatim_quote.strip())
+    )
+
+
+def sanitize_pinmap_put(
+    pinmap: PinMap,
+    *,
+    quote_verifier: Callable[[str, int, str], bool] | None = None,
+) -> tuple[PinMap, list[str]]:
+    """Enforce trust-tier caps and optional quote verification on ``pinmap put`` payloads.
+
+    Never trusts caller-supplied ``primary_source_tier``, per-pin ``source_tier``, or
+    ``verification_status``.
+    """
+    warnings: list[str] = []
+
+    if pinmap.verification_status != VerificationStatus.UNVERIFIED:
+        warnings.append(
+            f"Stripped caller-supplied verification_status {pinmap.verification_status.value!r} "
+            "to 'unverified'; use `epf pinmap verify` or quote verification to promote."
+        )
+
+    sanitized_pins: list[PinRecord] = []
+    all_pins_verified = bool(pinmap.pins)
+    clamped_pin_ids: list[str] = []
+
+    for pin in pinmap.pins:
+        if quote_verifier is not None and _has_complete_citation(
+            pin.source_doc_sha256, pin.pdf_page, pin.verbatim_quote
+        ):
+            assert pin.source_doc_sha256 is not None
+            assert pin.pdf_page is not None
+            assert pin.verbatim_quote is not None
+            if bool(quote_verifier(pin.source_doc_sha256, pin.pdf_page, pin.verbatim_quote)):
+                new_tier = SourceTier.DATASHEET_VERIFIED
+                if pin.source_tier.rank < SourceTier.DATASHEET_VERIFIED.rank:
+                    clamped_pin_ids.append(pin.pin_number)
+            else:
+                all_pins_verified = False
+                new_tier = (
+                    pin.source_tier
+                    if pin.source_tier.rank > SourceTier.DATASHEET_LLM_UNVERIFIED.rank
+                    else SourceTier.DATASHEET_LLM_UNVERIFIED
+                )
+                warnings.append(
+                    f"Quote verification failed for pin {pin.pin_number!r} "
+                    f"(page {pin.pdf_page}); clamped source_tier to {new_tier.value!r}."
+                )
+        else:
+            all_pins_verified = False
+            if pin.source_tier.rank < SourceTier.DATASHEET_LLM_UNVERIFIED.rank:
+                new_tier = SourceTier.DATASHEET_LLM_UNVERIFIED
+                clamped_pin_ids.append(pin.pin_number)
+            else:
+                new_tier = pin.source_tier
+            if quote_verifier is not None:
+                warnings.append(
+                    f"Pin {pin.pin_number!r} lacks complete citation "
+                    "(source_doc_sha256, pdf_page, verbatim_quote); "
+                    f"kept source_tier at {new_tier.value!r}."
+                )
+
+        sanitized_pins.append(pin.model_copy(update={"source_tier": new_tier}))
+
+    if clamped_pin_ids:
+        listed = ", ".join(clamped_pin_ids[:10])
+        if len(clamped_pin_ids) > 10:
+            listed += f", ... (+{len(clamped_pin_ids) - 10} more)"
+        warnings.append(
+            f"Clamped caller-supplied source_tier on {len(clamped_pin_ids)} pin(s): {listed}."
+        )
+
+    all_seq_verified = True
+    if quote_verifier is not None:
+        for rule in pinmap.power_sequencing:
+            if _has_complete_citation(
+                rule.source_doc_sha256, rule.pdf_page, rule.verbatim_quote
+            ):
+                assert rule.source_doc_sha256 is not None
+                assert rule.pdf_page is not None
+                assert rule.verbatim_quote is not None
+                if not bool(
+                    quote_verifier(rule.source_doc_sha256, rule.pdf_page, rule.verbatim_quote)
+                ):
+                    all_seq_verified = False
+                    warnings.append(
+                        f"Quote verification failed for power_sequencing rail "
+                        f"{rule.rail_name!r} (page {rule.pdf_page}); keeping PinMap unverified."
+                    )
+            else:
+                all_seq_verified = False
+                warnings.append(
+                    f"Power sequencing rail {rule.rail_name!r} lacks complete citation "
+                    "(source_doc_sha256, pdf_page, verbatim_quote); keeping PinMap unverified."
+                )
+
+    if (
+        quote_verifier is not None
+        and bool(sanitized_pins)
+        and all_pins_verified
+        and all_seq_verified
+    ):
+        new_primary_tier = SourceTier.DATASHEET_VERIFIED
+        new_status = VerificationStatus.CROSS_CHECKED
+        if pinmap.primary_source_tier.rank < SourceTier.DATASHEET_VERIFIED.rank:
+            warnings.append(
+                f"Clamped caller-supplied primary_source_tier "
+                f"{pinmap.primary_source_tier.value!r} to 'datasheet_verified'."
+            )
+    else:
+        new_status = VerificationStatus.UNVERIFIED
+        if pinmap.primary_source_tier.rank < SourceTier.DATASHEET_LLM_UNVERIFIED.rank:
+            new_primary_tier = SourceTier.DATASHEET_LLM_UNVERIFIED
+            warnings.append(
+                f"Clamped caller-supplied primary_source_tier "
+                f"{pinmap.primary_source_tier.value!r} to 'datasheet_llm_unverified'."
+            )
+        else:
+            new_primary_tier = pinmap.primary_source_tier
+
+    sanitized = pinmap.model_copy(
+        update={
+            "primary_source_tier": new_primary_tier,
+            "verification_status": new_status,
+            "pins": sanitized_pins,
+            "content_hash": "",
+        }
+    )
+    sanitized = sanitized.model_copy(update={"content_hash": sanitized.compute_content_hash()})
+    return sanitized, warnings
+
+
 def _merge_pin_record(base: PinRecord, overlay: PinRecord) -> PinRecord:
     """Merge two PinRecords representing the same physical pin/ball across mixed sources."""
     overlay_outranks = overlay.source_tier.rank <= base.source_tier.rank
@@ -446,32 +607,45 @@ def _merge_pin_record(base: PinRecord, overlay: PinRecord) -> PinRecord:
         abs_min = base.abs_max_min_v if base.abs_max_min_v is not None else overlay.abs_max_min_v
         abs_max = base.abs_max_max_v if base.abs_max_max_v is not None else overlay.abs_max_max_v
 
-    best_tier = (
-        overlay.source_tier
-        if overlay.source_tier.rank < base.source_tier.rank
-        else base.source_tier
-    )
+    ball_coord = _pick_opt(base.ball_coord, overlay.ball_coord)
+    alt_functions = _dedup_ordered(base.alt_functions, overlay.alt_functions)
+    power_domain = _pick_opt(base.power_domain, overlay.power_domain)
+    strapping_role = _pick_opt(base.strapping_role, overlay.strapping_role)
+    power_sequence_group = _pick_opt(base.power_sequence_group, overlay.power_sequence_group)
+    errata_notes = _dedup_ordered(base.errata_notes, overlay.errata_notes)
 
-    return PinRecord(
+    candidate = PinRecord(
         pin_number=base.pin_number,
-        ball_coord=_pick_opt(base.ball_coord, overlay.ball_coord),
+        ball_coord=ball_coord,
         pin_name=pin_name,
-        alt_functions=_dedup_ordered(base.alt_functions, overlay.alt_functions),
-        power_domain=_pick_opt(base.power_domain, overlay.power_domain),
+        alt_functions=alt_functions,
+        power_domain=power_domain,
         abs_max_min_v=abs_min,
         abs_max_max_v=abs_max,
         direction=direction,
         active_polarity=active_polarity,
         diff_pair_group=diff_pair_group,
         diff_polarity=diff_polarity,
-        strapping_role=_pick_opt(base.strapping_role, overlay.strapping_role),
-        power_sequence_group=_pick_opt(base.power_sequence_group, overlay.power_sequence_group),
-        errata_notes=_dedup_ordered(base.errata_notes, overlay.errata_notes),
-        source_tier=best_tier,
+        strapping_role=strapping_role,
+        power_sequence_group=power_sequence_group,
+        errata_notes=errata_notes,
+        source_tier=base.source_tier,
         source_doc_sha256=base.source_doc_sha256 or overlay.source_doc_sha256,
         pdf_page=base.pdf_page if base.pdf_page is not None else overlay.pdf_page,
         verbatim_quote=base.verbatim_quote or overlay.verbatim_quote,
     )
+
+    overlay_contributed = _pin_fields_differ(base, candidate)
+    base_contributed = _pin_fields_differ(overlay, candidate)
+
+    if overlay.source_tier.rank > base.source_tier.rank:
+        merged_tier = overlay.source_tier if overlay_contributed else base.source_tier
+    elif overlay.source_tier.rank < base.source_tier.rank:
+        merged_tier = base.source_tier if base_contributed else overlay.source_tier
+    else:
+        merged_tier = base.source_tier
+
+    return candidate.model_copy(update={"source_tier": merged_tier})
 
 
 def merge_pinmap_overlay(base: PinMap, overlay: PinMap) -> PinMap:
@@ -491,6 +665,7 @@ def merge_pinmap_overlay(base: PinMap, overlay: PinMap) -> PinMap:
     ball_to_pin: dict[str, str] = {
         p.ball_coord.upper(): p.pin_number for p in base.pins if p.ball_coord is not None
     }
+    overlay_contributed_any = False
 
     for op in overlay.pins:
         match_key: str | None = None
@@ -502,39 +677,59 @@ def merge_pinmap_overlay(base: PinMap, overlay: PinMap) -> PinMap:
             match_key = ball_to_pin[op.pin_number.upper()]
 
         if match_key is not None:
-            merged_pin = _merge_pin_record(merged_by_pin[match_key], op)
+            prior_pin = merged_by_pin[match_key]
+            merged_pin = _merge_pin_record(prior_pin, op)
+            if _pin_fields_differ(prior_pin, merged_pin):
+                overlay_contributed_any = True
             merged_by_pin[match_key] = merged_pin
             if merged_pin.ball_coord is not None:
                 ball_to_pin[merged_pin.ball_coord.upper()] = match_key
         else:
             merged_by_pin[op.pin_number] = op
+            overlay_contributed_any = True
             if op.ball_coord is not None:
                 ball_to_pin[op.ball_coord.upper()] = op.pin_number
 
     seq_by_key: dict[tuple[PowerPhase, int, str], PowerSequenceRule] = {
         (r.direction_phase, r.order_index, r.rail_name.upper()): r for r in base.power_sequencing
     }
+    overlay_changed_seq = False
     for rule in overlay.power_sequencing:
-        seq_by_key[(rule.direction_phase, rule.order_index, rule.rail_name.upper())] = rule
+        seq_key = (rule.direction_phase, rule.order_index, rule.rail_name.upper())
+        prior_rule = seq_by_key.get(seq_key)
+        if prior_rule is None or rule.model_dump(
+            mode="json", exclude={"seq_id"}
+        ) != prior_rule.model_dump(mode="json", exclude={"seq_id"}):
+            overlay_changed_seq = True
+            overlay_contributed_any = True
+        seq_by_key[seq_key] = rule
 
     merged_seq = sorted(
         seq_by_key.values(),
         key=lambda r: (r.direction_phase.value, r.order_index, r.rail_name),
     )
 
-    best_tier = (
-        overlay.primary_source_tier
-        if overlay.primary_source_tier.rank < base.primary_source_tier.rank
-        else base.primary_source_tier
-    )
-    best_verification = (
-        overlay.verification_status
-        if overlay.verification_status.rank < base.verification_status.rank
-        else base.verification_status
-    )
+    merged_pins = list(merged_by_pin.values())
+    tier_candidates: list[SourceTier] = [p.source_tier for p in merged_pins]
+    if base.power_sequencing:
+        tier_candidates.append(base.primary_source_tier)
+    if overlay_changed_seq:
+        tier_candidates.append(overlay.primary_source_tier)
+    if not tier_candidates:
+        tier_candidates.append(base.primary_source_tier)
+        if overlay_contributed_any:
+            tier_candidates.append(overlay.primary_source_tier)
+    merged_tier = max(tier_candidates, key=lambda t: t.rank)
+
+    if overlay_contributed_any:
+        merged_verification = max(
+            (base.verification_status, overlay.verification_status),
+            key=lambda s: s.rank,
+        )
+    else:
+        merged_verification = base.verification_status
 
     merged_metadata = {**base.metadata, **overlay.metadata}
-    merged_pins = list(merged_by_pin.values())
     pin_count = max(base.pin_count, overlay.pin_count, len(merged_pins))
 
     merged = PinMap(
@@ -543,9 +738,9 @@ def merge_pinmap_overlay(base: PinMap, overlay: PinMap) -> PinMap:
         base_electrical_key=base.base_electrical_key,
         package_code=base.package_code,
         pin_count=pin_count,
-        primary_source_tier=best_tier,
+        primary_source_tier=merged_tier,
         source_doc_sha256=base.source_doc_sha256 or overlay.source_doc_sha256,
-        verification_status=best_verification,
+        verification_status=merged_verification,
         pins=merged_pins,
         power_sequencing=merged_seq,
         metadata=merged_metadata,
@@ -562,7 +757,7 @@ def verify_pinmap(
     status: VerificationStatus = VerificationStatus.HUMAN_VERIFIED,
     note: str | None = None,
 ) -> PinMap:
-    """Update a PinMap's verification_status, recompute content_hash, and persist."""
+    """Update a PinMap's verification_status, promote LLM-unverified tiers, and persist."""
     existing = get_pinmap_by_id(db, pinmap_id)
     if existing is None:
         raise ValueError(f"PinMap not found: {pinmap_id!r}")
@@ -571,9 +766,25 @@ def verify_pinmap(
     if note is not None and note.strip():
         metadata["verification_note"] = note.strip()
 
+    promoted_primary = existing.primary_source_tier
+    promoted_pins = existing.pins
+    if status in (VerificationStatus.HUMAN_VERIFIED, VerificationStatus.CROSS_CHECKED):
+        if promoted_primary == SourceTier.DATASHEET_LLM_UNVERIFIED:
+            promoted_primary = SourceTier.DATASHEET_VERIFIED
+        promoted_pins = [
+            (
+                pin.model_copy(update={"source_tier": SourceTier.DATASHEET_VERIFIED})
+                if pin.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+                else pin
+            )
+            for pin in existing.pins
+        ]
+
     updated = existing.model_copy(
         update={
             "verification_status": status,
+            "primary_source_tier": promoted_primary,
+            "pins": promoted_pins,
             "metadata": metadata,
             "content_hash": "",
         }

@@ -23,7 +23,9 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from epf.cli.pinmap_cmd import register_pinmap_commands
+from epf.cli.pinmap_cmd import register_pinmap_commands, set_pinmap_quote_verifier
+from epf.core.blobs import BlobStore
+from epf.core.db import Database
 from epf.core.models import ExitCode
 from epf.silicon_truth.pinmap_models import SymbolDefectCode
 
@@ -323,7 +325,8 @@ def test_scenario5_end_to_end_pinmap_and_verify_symbol(
     assert imp_data["data"]["pinmap"]["pin_count"] == 12
     assert len(imp_data["data"]["blob_sha256"]) == 64
 
-    # 2. Merge quote-verified PDF pin table metadata (strapping + power sequencing + errata)
+    # 2. Merge PDF pin table metadata (strapping + power sequencing + errata)
+    # Without a quote verifier, pinmap put MUST clamp caller trust to datasheet_llm_unverified.
     overlay_path = tmp_path / "pdf_overlay.json"
     _write_pdf_overlay_json(overlay_path)
     res_put = runner.invoke(
@@ -344,10 +347,34 @@ def test_scenario5_end_to_end_pinmap_and_verify_symbol(
     put_data = orjson.loads(res_put.output)
     assert put_data["ok"] is True
     assert put_data["data"]["merged"] is True
+    assert put_data["data"]["pinmap"]["primary_source_tier"] == "datasheet_llm_unverified"
+    assert put_data["data"]["pinmap"]["verification_status"] == "unverified"
+    assert put_data["warnings"]
     pinmap_id = put_data["data"]["pinmap"]["pinmap_id"]
     assert len(put_data["data"]["pinmap"]["power_sequencing"]) == 3
 
-    # 3. Human-verify PinMap via CLI
+    # 2b. BEFORE pinmap verify, verify-symbol MUST fail with UNVERIFIED_PINMAP_GROUND_TRUTH.
+    good_json_sym = tmp_path / "sculta_good.symbol.json"
+    good_json_sym.write_bytes(orjson.dumps(_sculta_symbol_payload(inject_defects=False)))
+    res_pre_verify = runner.invoke(
+        app,
+        [
+            "verify-symbol",
+            "texas_instruments:AM6254",
+            "--package",
+            "FBGA-425",
+            "--symbol",
+            str(good_json_sym),
+            "--json",
+        ],
+    )
+    assert res_pre_verify.exit_code == int(ExitCode.GATE_FAIL), res_pre_verify.output
+    pre_verify_env = orjson.loads(res_pre_verify.output)
+    assert pre_verify_env["ok"] is False
+    pre_verify_codes = {d["code"] for d in pre_verify_env["data"]["defects"]}
+    assert SymbolDefectCode.UNVERIFIED_PINMAP_GROUND_TRUTH.value in pre_verify_codes
+
+    # 3. Human-verify PinMap via CLI -> promotes LLM-unverified tiers to datasheet_verified
     res_ver = runner.invoke(
         app,
         [
@@ -364,6 +391,7 @@ def test_scenario5_end_to_end_pinmap_and_verify_symbol(
     assert res_ver.exit_code == 0, res_ver.output
     ver_data = orjson.loads(res_ver.output)
     assert ver_data["data"]["verification_status"] == "human_verified"
+    assert ver_data["data"]["primary_source_tier"] == "datasheet_verified"
 
     # 4. Inspect stored PinMap via `epf pinmap get`
     res_get = runner.invoke(
@@ -429,9 +457,6 @@ def test_scenario5_end_to_end_pinmap_and_verify_symbol(
     assert SymbolDefectCode.MISSING_POWER_SEQUENCE_GROUP.value in bad_kicad_codes
 
     # 6a. Clean sculta-variants epf.symbol.v1 JSON -> exit code 0 (and strict passes with ack)
-    good_json_sym = tmp_path / "sculta_good.symbol.json"
-    good_json_sym.write_bytes(orjson.dumps(_sculta_symbol_payload(inject_defects=False)))
-
     res_good_json = runner.invoke(
         app,
         [
@@ -562,3 +587,467 @@ def test_scenario5_end_to_end_pinmap_and_verify_symbol(
     assert res_diff.exit_code == 0, res_diff.output
     diff_env = orjson.loads(res_diff.output)
     assert diff_env["data"]["compatibility"] == "re_layout"
+
+
+def test_cli_pinmap_put_trust_cap_quote_verifier_and_verify_promotion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    epf_home = tmp_path / "epf_home"
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(cfg_path))
+    monkeypatch.chdir(tmp_path)
+    app = _make_cli_app()
+
+    # 1. Unlabelled pinmap put defaults to datasheet_llm_unverified & fails verify-symbol.
+    unlabelled_json = tmp_path / "unlabelled.json"
+    unlabelled_json.write_bytes(
+        orjson.dumps(
+            {
+                "pins": [
+                    {"pin_number": "1", "pin_name": "VIN", "direction": "power_in"},
+                    {"pin_number": "2", "pin_name": "GND", "direction": "power_in"},
+                ]
+            }
+        )
+    )
+    res_unlab = runner.invoke(
+        app,
+        [
+            "pinmap",
+            "put",
+            "demo:REG1",
+            "--package",
+            "SOT-23-2",
+            "--file",
+            str(unlabelled_json),
+            "--json",
+        ],
+    )
+    assert res_unlab.exit_code == 0, res_unlab.output
+    unlab_env = orjson.loads(res_unlab.output)
+    assert unlab_env["data"]["pinmap"]["primary_source_tier"] == "datasheet_llm_unverified"
+    assert all(
+        p["source_tier"] == "datasheet_llm_unverified"
+        for p in unlab_env["data"]["pinmap"]["pins"]
+    )
+    pm_id = unlab_env["data"]["pinmap"]["pinmap_id"]
+
+    sym_path = tmp_path / "reg1.symbol.json"
+    sym_path.write_bytes(
+        orjson.dumps(
+            {
+                "schema": "epf.symbol.v1",
+                "mpn": "REG1",
+                "package": "SOT-23-2",
+                "pins": [
+                    {"pin_number": "1", "name": "VIN", "direction": "power_in"},
+                    {"pin_number": "2", "name": "GND", "direction": "power_in"},
+                ],
+            }
+        )
+    )
+
+    res_fail = runner.invoke(
+        app,
+        [
+            "verify-symbol",
+            "demo:REG1",
+            "--package",
+            "SOT-23-2",
+            "--symbol",
+            str(sym_path),
+            "--json",
+        ],
+    )
+    assert res_fail.exit_code == int(ExitCode.GATE_FAIL), res_fail.output
+    fail_env = orjson.loads(res_fail.output)
+    assert any(
+        d["code"] == SymbolDefectCode.UNVERIFIED_PINMAP_GROUND_TRUTH.value
+        for d in fail_env["data"]["defects"]
+    )
+
+    # Promoting via pinmap verify unblocks verify-symbol cleanly.
+    res_ver = runner.invoke(
+        app, ["pinmap", "verify", pm_id, "--status", "human_verified", "--json"]
+    )
+    assert res_ver.exit_code == 0, res_ver.output
+    res_pass = runner.invoke(
+        app,
+        [
+            "verify-symbol",
+            "demo:REG1",
+            "--package",
+            "SOT-23-2",
+            "--symbol",
+            str(sym_path),
+            "--json",
+        ],
+    )
+    assert res_pass.exit_code == int(ExitCode.OK), res_pass.output
+
+    # 2. Self-declared datasheet_verified + human_verified stripped with warnings.
+    spoof_json = tmp_path / "spoof.json"
+    spoof_json.write_bytes(
+        orjson.dumps(
+            {
+                "primary_source_tier": "datasheet_verified",
+                "verification_status": "human_verified",
+                "pins": [
+                    {
+                        "pin_number": "1",
+                        "pin_name": "VIN",
+                        "direction": "power_in",
+                        "source_tier": "datasheet_verified",
+                        "source_doc_sha256": "c" * 64,
+                        "pdf_page": 3,
+                        "verbatim_quote": "Pin 1 VIN",
+                    },
+                    {
+                        "pin_number": "2",
+                        "pin_name": "GND",
+                        "direction": "power_in",
+                        "source_tier": "datasheet_verified",
+                        "source_doc_sha256": "c" * 64,
+                        "pdf_page": 3,
+                        "verbatim_quote": "Pin 2 GND",
+                    },
+                ],
+            }
+        )
+    )
+    res_spoof = runner.invoke(
+        app,
+        [
+            "pinmap",
+            "put",
+            "demo:SPOOF",
+            "--package",
+            "SOT-23-2",
+            "--file",
+            str(spoof_json),
+            "--json",
+        ],
+    )
+    assert res_spoof.exit_code == 0, res_spoof.output
+    spoof_env = orjson.loads(res_spoof.output)
+    assert spoof_env["data"]["pinmap"]["primary_source_tier"] == "datasheet_llm_unverified"
+    assert spoof_env["data"]["pinmap"]["verification_status"] == "unverified"
+    assert spoof_env["warnings"]
+
+    # 3. Quote verifier hook promotes verified quotes and receives matching BlobStore root.
+    seen_blob_roots: list[Path] = []
+
+    def _hook(db: Database, blobs: BlobStore, sha: str, page: int, quote: str) -> bool:
+        assert isinstance(db, Database)
+        seen_blob_roots.append(blobs.root)
+        return sha == "c" * 64 and page == 3 and "Pin" in quote
+
+    set_pinmap_quote_verifier(_hook)
+    try:
+        res_hook = runner.invoke(
+            app,
+            [
+                "pinmap",
+                "put",
+                "demo:QUOTED",
+                "--package",
+                "SOT-23-2",
+                "--file",
+                str(spoof_json),
+                "--json",
+            ],
+        )
+    finally:
+        set_pinmap_quote_verifier(None)
+
+    assert res_hook.exit_code == 0, res_hook.output
+    hook_env = orjson.loads(res_hook.output)
+    assert hook_env["data"]["pinmap"]["primary_source_tier"] == "datasheet_verified"
+    assert hook_env["data"]["pinmap"]["verification_status"] == "cross_checked"
+    assert seen_blob_roots and all(r == epf_home / "blobs" for r in seen_blob_roots)
+
+
+def test_cli_project_root_option_outside_project_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    epf_home = tmp_path / "epf_home"
+    cfg_path = tmp_path / "config.toml"
+    proj_dir = tmp_path / "nda_project"
+    outside_cwd = tmp_path / "elsewhere"
+    proj_dir.mkdir()
+    outside_cwd.mkdir()
+
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(cfg_path))
+    monkeypatch.chdir(outside_cwd)
+    app = _make_cli_app()
+
+    # Import into project scope from outside cwd using --project-root
+    bsdl_path = FIXTURES / "snippet_stm32g4_ufbga64.bsd"
+    res_imp = runner.invoke(
+        app,
+        [
+            "pinmap",
+            "import",
+            "nda:CHIP_A",
+            "--package",
+            "UFBGA64",
+            "--format",
+            "bsdl",
+            "--file",
+            str(bsdl_path),
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_dir),
+            "--json",
+        ],
+    )
+    assert res_imp.exit_code == 0, res_imp.output
+    assert (proj_dir / ".epf" / "local.sqlite").is_file()
+    assert (proj_dir / ".epf" / "blobs").is_dir()
+    assert not (outside_cwd / ".epf").exists()
+
+    # Put a second project-scoped PinMap via --project-root and verify hook gets project blobs
+    seen_roots: list[Path] = []
+
+    def _proj_hook(_db: Database, blobs: BlobStore, _sha: str, _page: int, _quote: str) -> bool:
+        seen_roots.append(blobs.root)
+        return True
+
+    put_file = tmp_path / "chip_b.json"
+    put_file.write_bytes(
+        orjson.dumps(
+            {
+                "pins": [
+                    {
+                        "pin_number": "A1",
+                        "ball_coord": "A1",
+                        "pin_name": "VDD",
+                        "direction": "power_in",
+                        "source_doc_sha256": "d" * 64,
+                        "pdf_page": 1,
+                        "verbatim_quote": "A1 VDD",
+                    }
+                ]
+            }
+        )
+    )
+    set_pinmap_quote_verifier(_proj_hook)
+    try:
+        res_put = runner.invoke(
+            app,
+            [
+                "pinmap",
+                "put",
+                "nda:CHIP_B",
+                "--package",
+                "BGA-1",
+                "--file",
+                str(put_file),
+                "--scope",
+                "project",
+                "--project-root",
+                str(proj_dir),
+                "--json",
+            ],
+        )
+    finally:
+        set_pinmap_quote_verifier(None)
+
+    assert res_put.exit_code == 0, res_put.output
+    assert seen_roots == [proj_dir / ".epf" / "blobs"]
+    chip_b_id = orjson.loads(res_put.output)["data"]["pinmap"]["pinmap_id"]
+
+    # pinmap get with --project-root
+    res_get = runner.invoke(
+        app,
+        [
+            "pinmap",
+            "get",
+            "nda:CHIP_B",
+            "--package",
+            "BGA-1",
+            "--project-root",
+            str(proj_dir),
+            "--json",
+        ],
+    )
+    assert res_get.exit_code == 0, res_get.output
+    assert orjson.loads(res_get.output)["data"]["scope"] == "project"
+
+    # pinmap verify with --project-root
+    res_ver = runner.invoke(
+        app,
+        [
+            "pinmap",
+            "verify",
+            chip_b_id,
+            "--status",
+            "human_verified",
+            "--project-root",
+            str(proj_dir),
+            "--json",
+        ],
+    )
+    assert res_ver.exit_code == 0, res_ver.output
+    assert orjson.loads(res_ver.output)["data"]["verification_status"] == "human_verified"
+
+    # pinmap diff with --project-root
+    res_diff = runner.invoke(
+        app,
+        [
+            "pinmap",
+            "diff",
+            "nda:CHIP_A",
+            "nda:CHIP_B",
+            "--package-a",
+            "UFBGA64",
+            "--package-b",
+            "BGA-1",
+            "--project-root",
+            str(proj_dir),
+            "--json",
+        ],
+    )
+    assert res_diff.exit_code == 0, res_diff.output
+    assert orjson.loads(res_diff.output)["data"]["compatibility"] == "re_layout"
+
+    # verify-symbol with --project-root
+    sym_b = tmp_path / "chip_b.symbol.json"
+    sym_b.write_bytes(
+        orjson.dumps(
+            {
+                "schema": "epf.symbol.v1",
+                "mpn": "CHIP_B",
+                "package": "BGA-1",
+                "pins": [
+                    {"pin_number": "A1", "ball_coord": "A1", "name": "VDD", "direction": "power_in"}
+                ],
+            }
+        )
+    )
+    res_vs = runner.invoke(
+        app,
+        [
+            "verify-symbol",
+            "nda:CHIP_B",
+            "--package",
+            "BGA-1",
+            "--symbol",
+            str(sym_b),
+            "--project-root",
+            str(proj_dir),
+            "--json",
+        ],
+    )
+    assert res_vs.exit_code == int(ExitCode.OK), res_vs.output
+
+
+def test_cli_verify_symbol_kicad_diff_polarity_clean_usage_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    epf_home = tmp_path / "epf_home"
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    monkeypatch.setenv("EPF_CONFIG", str(cfg_path))
+    monkeypatch.chdir(tmp_path)
+    app = _make_cli_app()
+
+    # Import TI SysConfig CSV as manufacturer_structured ground truth
+    res_imp = runner.invoke(
+        app,
+        [
+            "pinmap",
+            "import",
+            "texas_instruments:AM6254",
+            "--package",
+            "FBGA-425",
+            "--format",
+            "pinmux_csv",
+            "--file",
+            str(FIXTURES / "snippet_pinmux_ti_sysconfig.csv"),
+            "--json",
+        ],
+    )
+    assert res_imp.exit_code == 0, res_imp.output
+
+    # Invalid diff_polarity ("bogus") in KiCad epf_pin_metadata -> exit 2 JSON, no traceback
+    bad_kicad = tmp_path / "bad_diff_pol.kicad_sym"
+    bad_kicad.write_text(
+        """(kicad_symbol_lib (version 20231120)
+  (symbol "AM6254"
+    (property "Value" "AM6254" (at 0 0 0))
+    (property "epf_pin_metadata" "{\\"A1\\": {\\"diff_polarity\\": \\"bogus\\"}}" (at 0 0 0))
+    (symbol "AM6254_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "CSI0_RXP0") (number "A1"))
+    )
+  )
+)
+""",
+        encoding="utf-8",
+    )
+    res_bad = runner.invoke(
+        app,
+        [
+            "verify-symbol",
+            "texas_instruments:AM6254",
+            "--package",
+            "FBGA-425",
+            "--symbol",
+            str(bad_kicad),
+            "--json",
+        ],
+    )
+    assert res_bad.exit_code == int(ExitCode.USAGE_ERROR), res_bad.output
+    assert "Traceback" not in res_bad.output
+    bad_env = orjson.loads(res_bad.output)
+    assert bad_env["ok"] is False
+    assert "Invalid diff_polarity" in bad_env["data"]["error"]
+
+    # Valid normalized diff_polarity ("+" / "na") in KiCad parses without error
+    norm_meta = (
+        orjson.dumps(
+            {
+                "A1": {"diff_pair_group": "MIPI_CSI0_D0", "diff_polarity": "+"},
+                "B1": {"diff_polarity": "na"},
+            }
+        )
+        .decode("utf-8")
+        .replace('"', '\\"')
+    )
+    norm_kicad = tmp_path / "norm_diff_pol.kicad_sym"
+    norm_kicad.write_text(
+        f"""(kicad_symbol_lib (version 20231120)
+  (symbol "AM6254"
+    (property "Value" "AM6254" (at 0 0 0))
+    (property "epf_pin_metadata" "{norm_meta}" (at 0 0 0))
+    (symbol "AM6254_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "CSI0_RXP0") (number "A1"))
+      (pin open_collector line (at 0 0 0) (length 2.54) (name "I2C0_SCL") (number "B1"))
+    )
+  )
+)
+""",
+        encoding="utf-8",
+    )
+    res_norm = runner.invoke(
+        app,
+        [
+            "verify-symbol",
+            "texas_instruments:AM6254",
+            "--package",
+            "FBGA-425",
+            "--symbol",
+            str(norm_kicad),
+            "--json",
+        ],
+    )
+    # Gate fail due to partial 2-pin symbol, NOT usage error
+    assert res_norm.exit_code == int(ExitCode.GATE_FAIL), res_norm.output
+    norm_env = orjson.loads(res_norm.output)
+    assert norm_env["data"]["symbol_format"] == "kicad_sym"

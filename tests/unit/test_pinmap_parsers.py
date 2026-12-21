@@ -333,3 +333,46 @@ def test_parse_kicad_sym_multi_unit_and_alternates() -> None:
 def test_parse_kicad_sym_malformed_raises() -> None:
     with pytest.raises(KicadSymParseError):
         parse_kicad_sym_text("(kicad_symbol_lib (symbol \"UNCLOSED\"")
+
+
+def test_parse_kicad_sym_diff_polarity_normalization_and_invalid_raises() -> None:
+    meta_escaped = (
+        '{\\"A1\\": {\\"diff_pair_group\\": \\"G0\\", \\"diff_polarity\\": \\"+\\"}, '
+        '\\"A2\\": {\\"diff_pair_group\\": \\"G0\\", \\"diff_polarity\\": \\"-\\"}, '
+        '\\"B1\\": {\\"diff_polarity\\": \\"na\\"}, '
+        '\\"B2\\": {\\"diff_polarity\\": \\"\\"}}'
+    )
+    kicad_norm = f"""
+(kicad_symbol_lib (version 20231120)
+  (symbol "DIFF_TEST"
+    (property "Value" "DIFF_TEST" (at 0 0 0))
+    (property "epf_pin_metadata" "{meta_escaped}" (at 0 0 0))
+    (symbol "DIFF_TEST_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "D0_P") (number "A1"))
+      (pin input line (at 0 0 0) (length 2.54) (name "D0_N") (number "A2"))
+      (pin input line (at 0 0 0) (length 2.54) (name "GPIO0") (number "B1"))
+      (pin input line (at 0 0 0) (length 2.54) (name "GPIO1") (number "B2"))
+    )
+  )
+)
+"""
+    sym = parse_kicad_sym_text(kicad_norm)
+    by_ball = {p.ball_coord: p for p in sym.pins}
+    assert by_ball["A1"].diff_polarity == DiffPolarity.P
+    assert by_ball["A2"].diff_polarity == DiffPolarity.N
+    assert by_ball["B1"].diff_polarity == DiffPolarity.NA
+    assert by_ball["B2"].diff_polarity == DiffPolarity.NA
+
+    kicad_invalid = """
+(kicad_symbol_lib (version 20231120)
+  (symbol "DIFF_BAD"
+    (property "Value" "DIFF_BAD" (at 0 0 0))
+    (property "epf_pin_metadata" "{\\"A1\\": {\\"diff_polarity\\": \\"bogus\\"}}" (at 0 0 0))
+    (symbol "DIFF_BAD_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "D0_P") (number "A1"))
+    )
+  )
+)
+"""
+    with pytest.raises(KicadSymParseError, match="Invalid diff_polarity"):
+        parse_kicad_sym_text(kicad_invalid)

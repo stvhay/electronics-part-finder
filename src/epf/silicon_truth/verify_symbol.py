@@ -129,7 +129,7 @@ def verify_symbol(
     ack_norm = {item.strip().lower() for item in (acknowledged_errata or set()) if item.strip()}
     resolved_format = symbol_format or str(symbol.metadata.get("source_format", "epf.symbol.v1"))
 
-    # 1. Ground-truth trust gate.
+    # 1. Ground-truth trust gate (header + every individual pin).
     if not pinmap.primary_source_tier.meets_min_trust(min_trust):
         defects.append(
             SymbolDefect(
@@ -141,6 +141,29 @@ def verify_symbol(
                 ),
                 expected=min_trust.value,
                 actual=pinmap.primary_source_tier.value,
+            )
+        )
+
+    untrusted_pins = [p for p in pinmap.pins if not p.source_tier.meets_min_trust(min_trust)]
+    if untrusted_pins:
+        offending = ", ".join(
+            f"{p.pin_number}({p.source_tier.value})" for p in untrusted_pins[:10]
+        )
+        if len(untrusted_pins) > 10:
+            offending += f", ... (+{len(untrusted_pins) - 10} more)"
+        weakest_pin_tier = max((p.source_tier for p in untrusted_pins), key=lambda t: t.rank)
+        defects.append(
+            SymbolDefect(
+                code=SymbolDefectCode.UNVERIFIED_PINMAP_GROUND_TRUTH,
+                severity=DefectSeverity.ERROR,
+                message=(
+                    f"{len(untrusted_pins)} PinMap pin(s) do not meet required "
+                    f"--min-trust {min_trust.value!r}: {offending}"
+                ),
+                pin_number=untrusted_pins[0].pin_number if len(untrusted_pins) == 1 else None,
+                ball_coord=untrusted_pins[0].ball_coord if len(untrusted_pins) == 1 else None,
+                expected=min_trust.value,
+                actual=weakest_pin_tier.value,
             )
         )
 

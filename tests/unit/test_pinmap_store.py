@@ -23,6 +23,7 @@ from epf.silicon_truth.pinmap_store import (
     get_pinmap_by_id,
     list_pinmaps,
     merge_pinmap_overlay,
+    sanitize_pinmap_put,
     upsert_pinmap,
     verify_pinmap,
 )
@@ -319,10 +320,12 @@ def test_mixed_source_overlay_merge_and_verify_pinmap(tmp_db: Database) -> None:
     saved = upsert_pinmap(tmp_db, merged)
 
     # Higher-trust BSDL wins for pin_name/direction on A1, while PDF fills gaps cleanly.
+    # Because PDF (datasheet_verified) contributed fields onto A1, weakest contributing tier wins.
     by_ball = {p.ball_coord: p for p in saved.pins}
     assert by_ball["A1"].pin_name == "CSI0_D0_P"
     assert by_ball["A1"].direction == PinDirection.IN
-    assert by_ball["A1"].source_tier == SourceTier.MANUFACTURER_STRUCTURED
+    assert by_ball["A1"].source_tier == SourceTier.DATASHEET_VERIFIED
+    assert saved.primary_source_tier == SourceTier.DATASHEET_VERIFIED
     assert by_ball["A1"].power_domain == "VDDA_1V8"
     assert by_ball["A1"].abs_max_max_v == 2.1
     assert by_ball["A1"].diff_pair_group == "MIPI_CSI0_D0"
@@ -397,3 +400,215 @@ def test_diff_pinmaps_classifications() -> None:
     different_pkg = _sample_pinmap(base_key="vendor:D", pkg="QFN-24")
     r_relayout = diff_pinmaps(base, different_pkg)
     assert r_relayout.compatibility == PinCompatibilityClass.RE_LAYOUT
+
+
+def test_pinmap_model_defaults_are_unverified_llm_tier() -> None:
+    pin = PinRecord(pin_number="1", pin_name="VDD")
+    pm = PinMap(base_electrical_key="demo:PART", package_code="QFN-4", pins=[pin])
+    assert pin.source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert pm.primary_source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert pm.verification_status == VerificationStatus.UNVERIFIED
+
+
+def test_sanitize_pinmap_put_strips_self_declared_trust_and_status() -> None:
+    pm = PinMap(
+        base_electrical_key="demo:PART",
+        package_code="QFN-4",
+        primary_source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        verification_status=VerificationStatus.HUMAN_VERIFIED,
+        pins=[
+            PinRecord(
+                pin_number="1",
+                pin_name="VIN",
+                direction=PinDirection.POWER_IN,
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+            ),
+            PinRecord(
+                pin_number="2",
+                pin_name="GND",
+                direction=PinDirection.POWER_IN,
+                source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+            ),
+        ],
+    )
+    sanitized, warnings = sanitize_pinmap_put(pm)
+    assert sanitized.primary_source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert sanitized.verification_status == VerificationStatus.UNVERIFIED
+    by_pin = {p.pin_number: p for p in sanitized.pins}
+    assert by_pin["1"].source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    # Weaker tier is preserved rather than promoted.
+    assert by_pin["2"].source_tier == SourceTier.ANALYTICAL_ESTIMATE
+    assert len(warnings) >= 3
+
+
+def test_sanitize_pinmap_put_with_quote_verifier_promotes_only_verified_quotes() -> None:
+    sha = "b" * 64
+    pm = PinMap(
+        base_electrical_key="demo:QUOTED",
+        package_code="BGA-4",
+        primary_source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        verification_status=VerificationStatus.HUMAN_VERIFIED,
+        pins=[
+            PinRecord(
+                pin_number="A1",
+                ball_coord="A1",
+                pin_name="VIN",
+                direction=PinDirection.POWER_IN,
+                source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+                source_doc_sha256=sha,
+                pdf_page=10,
+                verbatim_quote="A1 VIN supply",
+            ),
+            PinRecord(
+                pin_number="A2",
+                ball_coord="A2",
+                pin_name="GND",
+                direction=PinDirection.POWER_IN,
+                source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+                source_doc_sha256=sha,
+                pdf_page=10,
+                verbatim_quote="A2 GND return",
+            ),
+        ],
+        power_sequencing=[
+            PowerSequenceRule(
+                rail_name="SEQ_VIN",
+                order_index=0,
+                source_doc_sha256=sha,
+                pdf_page=12,
+                verbatim_quote="VIN ramps first",
+            )
+        ],
+    )
+
+    # All pins and sequencing quotes verify -> promoted to datasheet_verified / cross_checked.
+    verified_pm, warnings_ok = sanitize_pinmap_put(
+        pm,
+        quote_verifier=lambda _sha, _page, _q: True,
+    )
+    assert verified_pm.primary_source_tier == SourceTier.DATASHEET_VERIFIED
+    assert verified_pm.verification_status == VerificationStatus.CROSS_CHECKED
+    assert all(p.source_tier == SourceTier.DATASHEET_VERIFIED for p in verified_pm.pins)
+    assert any("verification_status" in w for w in warnings_ok)
+
+    # Partial failure (A2 fails) -> A1 promoted, A2 clamped, header stays unverified.
+    partial_pm, warnings_partial = sanitize_pinmap_put(
+        pm,
+        quote_verifier=lambda _sha, _page, quote: "A2" not in quote,
+    )
+    by_pin = {p.pin_number: p for p in partial_pm.pins}
+    assert by_pin["A1"].source_tier == SourceTier.DATASHEET_VERIFIED
+    assert by_pin["A2"].source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert partial_pm.primary_source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert partial_pm.verification_status == VerificationStatus.UNVERIFIED
+    assert any("A2" in w for w in warnings_partial)
+
+    # Uncited power_sequencing rule prevents header promotion even when all pins verify.
+    uncited_seq = pm.model_copy(
+        update={
+            "power_sequencing": [
+                PowerSequenceRule(rail_name="SEQ_UNCITED", order_index=0),
+            ]
+        }
+    )
+    seq_pm, warnings_seq = sanitize_pinmap_put(
+        uncited_seq,
+        quote_verifier=lambda _sha, _page, _q: True,
+    )
+    assert all(p.source_tier == SourceTier.DATASHEET_VERIFIED for p in seq_pm.pins)
+    assert seq_pm.primary_source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert seq_pm.verification_status == VerificationStatus.UNVERIFIED
+    assert any("SEQ_UNCITED" in w for w in warnings_seq)
+
+
+def test_merge_overlay_downgrades_weakest_contributing_tier_and_verification(
+    tmp_db: Database,
+) -> None:
+    base = PinMap(
+        base_electrical_key="soc:BSDL_BASE",
+        package_code="BGA-4",
+        primary_source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+        verification_status=VerificationStatus.HUMAN_VERIFIED,
+        pins=[
+            PinRecord(
+                pin_number="A1",
+                ball_coord="A1",
+                pin_name="BOOT0",
+                direction=PinDirection.IN,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            ),
+            PinRecord(
+                pin_number="A2",
+                ball_coord="A2",
+                pin_name="GND",
+                direction=PinDirection.POWER_IN,
+                source_tier=SourceTier.MANUFACTURER_STRUCTURED,
+            ),
+        ],
+    )
+
+    # No-op overlay does not downgrade base trust or verification status.
+    noop_overlay = PinMap(
+        base_electrical_key="soc:BSDL_BASE",
+        package_code="BGA-4",
+        primary_source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+        verification_status=VerificationStatus.UNVERIFIED,
+        pins=[
+            PinRecord(
+                pin_number="A2",
+                ball_coord="A2",
+                pin_name="GND",
+                direction=PinDirection.POWER_IN,
+                source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+            ),
+        ],
+    )
+    merged_noop = merge_pinmap_overlay(base, noop_overlay)
+    assert merged_noop.primary_source_tier == SourceTier.MANUFACTURER_STRUCTURED
+    assert merged_noop.verification_status == VerificationStatus.HUMAN_VERIFIED
+    assert all(p.source_tier == SourceTier.MANUFACTURER_STRUCTURED for p in merged_noop.pins)
+
+    # Unverified overlay adding strapping_role on A1 downgrades A1 & header & verification_status.
+    unverified_overlay = PinMap(
+        base_electrical_key="soc:BSDL_BASE",
+        package_code="BGA-4",
+        primary_source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+        verification_status=VerificationStatus.UNVERIFIED,
+        pins=[
+            PinRecord(
+                pin_number="A1",
+                ball_coord="A1",
+                pin_name="BOOT0",
+                direction=PinDirection.IN,
+                strapping_role="Pull low for SPI boot",
+                source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+            ),
+        ],
+    )
+    merged = merge_pinmap_overlay(base, unverified_overlay)
+    by_pin = {p.pin_number: p for p in merged.pins}
+    assert by_pin["A1"].source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert by_pin["A2"].source_tier == SourceTier.MANUFACTURER_STRUCTURED
+    assert merged.primary_source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert merged.verification_status == VerificationStatus.UNVERIFIED
+
+    # Persisting and running verify_pinmap promotes LLM-unverified tiers while keeping BSDL intact.
+    saved = upsert_pinmap(tmp_db, merged)
+    verified = verify_pinmap(tmp_db, saved.pinmap_id, status=VerificationStatus.HUMAN_VERIFIED)
+    v_by_pin = {p.pin_number: p for p in verified.pins}
+    assert verified.primary_source_tier == SourceTier.DATASHEET_VERIFIED
+    assert v_by_pin["A1"].source_tier == SourceTier.DATASHEET_VERIFIED
+    assert v_by_pin["A2"].source_tier == SourceTier.MANUFACTURER_STRUCTURED
+
+    # Overlay adding only power_sequencing rules also downgrades header tier & status.
+    seq_overlay = PinMap(
+        base_electrical_key="soc:BSDL_BASE",
+        package_code="BGA-4",
+        primary_source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+        verification_status=VerificationStatus.UNVERIFIED,
+        pins=[],
+        power_sequencing=[PowerSequenceRule(rail_name="VDD_CORE", order_index=0)],
+    )
+    merged_seq = merge_pinmap_overlay(base, seq_overlay)
+    assert merged_seq.primary_source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+    assert merged_seq.verification_status == VerificationStatus.UNVERIFIED

@@ -112,7 +112,7 @@ class PinRecord(EpfModel):
     strapping_role: str | None = None
     power_sequence_group: str | None = None
     errata_notes: list[str] = Field(default_factory=list)
-    source_tier: SourceTier = SourceTier.MANUFACTURER_STRUCTURED
+    source_tier: SourceTier = SourceTier.DATASHEET_LLM_UNVERIFIED
     source_doc_sha256: str | None = None
     pdf_page: int | None = Field(default=None, ge=1)
     verbatim_quote: str | None = None
@@ -230,7 +230,7 @@ class PinMap(EpfModel):
     base_electrical_key: str = Field(min_length=1)
     package_code: str = Field(min_length=1)
     pin_count: int = Field(default=0, ge=0)
-    primary_source_tier: SourceTier = SourceTier.MANUFACTURER_STRUCTURED
+    primary_source_tier: SourceTier = SourceTier.DATASHEET_LLM_UNVERIFIED
     source_doc_sha256: str | None = None
     verification_status: VerificationStatus = VerificationStatus.UNVERIFIED
     pins: list[PinRecord] = Field(default_factory=list)

@@ -16,6 +16,7 @@ from epf.silicon_truth.pinmap_models import (
     SymbolDefectCode,
     SymbolPin,
 )
+from epf.silicon_truth.pinmap_store import merge_pinmap_overlay
 from epf.silicon_truth.verify_symbol import verify_symbol
 
 
@@ -331,3 +332,54 @@ def test_defect_missing_power_sequence_group() -> None:
     ]
     assert len(missing_seq) == 1
     assert missing_seq[0].expected == "SEQ_ANALOG_1V8"
+
+
+def test_defect_unverified_per_pin_ground_truth_even_when_header_trusted() -> None:
+    pm = _ground_truth_pinmap(tier=SourceTier.MANUFACTURER_STRUCTURED)
+    degraded_pins = [
+        (
+            p.model_copy(update={"source_tier": SourceTier.DATASHEET_LLM_UNVERIFIED})
+            if p.pin_number == "B2"
+            else p
+        )
+        for p in pm.pins
+    ]
+    pm_mixed = pm.model_copy(update={"pins": degraded_pins})
+    sym = _clean_symbol()
+
+    rep = verify_symbol(pm_mixed, sym, min_trust=SourceTier.DATASHEET_VERIFIED)
+    assert rep.ok is False
+    trust_defects = [
+        d for d in rep.defects if d.code == SymbolDefectCode.UNVERIFIED_PINMAP_GROUND_TRUTH
+    ]
+    assert len(trust_defects) == 1
+    assert "B2" in trust_defects[0].message
+
+
+def test_unverified_overlay_merged_onto_bsdl_caught_by_verify_symbol() -> None:
+    base = _ground_truth_pinmap(tier=SourceTier.MANUFACTURER_STRUCTURED)
+    overlay = PinMap(
+        base_electrical_key=base.base_electrical_key,
+        package_code=base.package_code,
+        primary_source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+        pins=[
+            PinRecord(
+                pin_number="B1",
+                ball_coord="B1",
+                pin_name="I2C0_SDA",
+                direction=PinDirection.OPEN_DRAIN,
+                errata_notes=["ERR-999: unverified LLM note"],
+                source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+            )
+        ],
+    )
+    merged = merge_pinmap_overlay(base, overlay)
+    assert merged.primary_source_tier == SourceTier.DATASHEET_LLM_UNVERIFIED
+
+    rep = verify_symbol(merged, _clean_symbol(), min_trust=SourceTier.DATASHEET_VERIFIED)
+    assert rep.ok is False
+    trust_defects = [
+        d for d in rep.defects if d.code == SymbolDefectCode.UNVERIFIED_PINMAP_GROUND_TRUTH
+    ]
+    assert trust_defects
+    assert any("B1" in d.message for d in trust_defects)
