@@ -1,0 +1,3 @@
+[mcp_servers.epf]
+command = "epf-mcp"
+args = ["--profile", "full", "--transport", "stdio"]

@@ -1,0 +1,268 @@
+"""Unit tests for M6 MCP server profiles, schemas, budget enforcement, CLI & configs."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import orjson
+import pytest
+from mcp.client.session import ClientSession
+from mcp.shared.memory import create_client_server_memory_streams
+from starlette.testclient import TestClient
+from typer.testing import CliRunner
+
+from epf import __version__
+from epf.cli.main import app as epf_app
+from epf.core.models import ExitCode
+from epf.mcp.budget import (
+    DEFAULT_MAX_PAYLOAD_BYTES,
+    FORBIDDEN_RAW_KEYS,
+    enforce_payload_budget,
+)
+from epf.mcp.server import (
+    ALL_TOOLS,
+    PROFILE_TOOLS,
+    McpProfile,
+    create_mcp_server,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+runner = CliRunner()
+
+
+def test_profile_tool_counts_and_exact_names() -> None:
+    assert len(ALL_TOOLS) == 14
+    assert len(PROFILE_TOOLS[McpProfile.FULL]) == 14
+    assert len(PROFILE_TOOLS[McpProfile.SOURCING]) == 7
+    assert len(PROFILE_TOOLS[McpProfile.SILICON]) == 10
+    assert set(PROFILE_TOOLS[McpProfile.FULL]) == {
+        "parts_search",
+        "part_get",
+        "parts_compare",
+        "part_alternates",
+        "datasheet_locate",
+        "datasheet_slice",
+        "spec_put",
+        "spec_conflicts",
+        "pinmap_get",
+        "pinmap_put",
+        "symbol_verify",
+        "openness_check",
+        "bom_evaluate",
+        "system_status",
+    }
+    assert set(PROFILE_TOOLS[McpProfile.SOURCING]) == {
+        "parts_search",
+        "part_get",
+        "parts_compare",
+        "part_alternates",
+        "openness_check",
+        "bom_evaluate",
+        "system_status",
+    }
+    assert set(PROFILE_TOOLS[McpProfile.SILICON]) == {
+        "part_get",
+        "datasheet_locate",
+        "datasheet_slice",
+        "spec_put",
+        "spec_conflicts",
+        "pinmap_get",
+        "pinmap_put",
+        "symbol_verify",
+        "openness_check",
+        "system_status",
+    }
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_count", "max_footprint_bytes"),
+    [
+        (McpProfile.FULL, 14, 28_000),
+        (McpProfile.SOURCING, 7, 16_000),
+        (McpProfile.SILICON, 10, 20_000),
+    ],
+)
+def test_list_tools_schemas_annotations_and_context_budget(
+    profile: McpProfile,
+    expected_count: int,
+    max_footprint_bytes: int,
+) -> None:
+    server = create_mcp_server(profile=profile)
+    tools = asyncio.run(server.list_tools())
+    assert len(tools) == expected_count
+    assert {t.name for t in tools} == set(PROFILE_TOOLS[profile])
+
+    write_tools = {"datasheet_locate", "datasheet_slice", "spec_put", "pinmap_put"}
+    for tool in tools:
+        assert tool.description is not None
+        assert 0 < len(tool.description) <= 300, tool.name
+        assert tool.input_schema.get("type") == "object", tool.name
+        assert tool.output_schema is not None, tool.name
+        assert tool.annotations is not None, tool.name
+        expected_ro = tool.name not in write_tools
+        assert tool.annotations.read_only_hint is expected_ro, tool.name
+        assert tool.annotations.destructive_hint is False, tool.name
+        props = tool.input_schema.get("properties", {})
+        assert "project_root_override" not in props, tool.name
+        if tool.name != "openness_check":
+            assert "project_root" in props, tool.name
+
+    dumped = [t.model_dump(by_alias=True, exclude_none=True) for t in tools]
+    footprint = len(orjson.dumps(dumped))
+    assert footprint < max_footprint_bytes, f"{profile.value} footprint={footprint}"
+
+
+def test_in_memory_mcp_client_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "epf_home"
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("EPF_HOME", str(home))
+    monkeypatch.setenv("EPF_CONFIG", str(cfg))
+    monkeypatch.chdir(tmp_path)
+
+    server = create_mcp_server(profile=McpProfile.SOURCING, project_root=tmp_path)
+
+    async def _run() -> tuple[list[str], bool, dict[str, Any]]:
+        async with create_client_server_memory_streams() as (client_streams, server_streams):
+            c_read, c_write = client_streams
+            s_read, s_write = server_streams
+            ll = server._lowlevel_server
+            task = asyncio.create_task(ll.run(s_read, s_write, ll.create_initialization_options()))
+            try:
+                async with ClientSession(c_read, c_write) as session:
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    res = await session.call_tool("system_status", {})
+                    sc = res.structured_content
+                    assert isinstance(sc, dict)
+                    return ([t.name for t in listed.tools], bool(res.is_error), sc)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    tool_names, is_error, payload = asyncio.run(_run())
+    assert len(tool_names) == 7
+    assert is_error is False
+    assert payload["ok"] is True
+    assert set(payload["data"].keys()) == {"doctor", "quota", "catalog", "openness"}
+    assert not (home / "kb.sqlite").exists()
+
+
+def test_streamable_http_app_mounts_cleanly() -> None:
+    server = create_mcp_server(profile=McpProfile.SOURCING)
+    asgi_app = server.streamable_http_app()
+
+    with TestClient(asgi_app, base_url="http://127.0.0.1:8765") as client:
+        resp = client.get("/mcp")
+    # Streamable HTTP rejects bare GET without session/Accept header (400/405/406) or starts SSE.
+    # Anything other than 404/500 confirms /mcp is mounted cleanly with lifespan initialized.
+    assert resp.status_code not in (404, 500)
+
+
+def test_enforce_payload_budget_scrubs_raw_keys_and_truncates() -> None:
+    oversized = {
+        "ok": True,
+        "data": {
+            "raw_payload": {"giant": "x" * 5000},
+            "nested": {
+                "raw_json": "should be stripped",
+                "ProductVariations": [{"id": 1}],
+                "keep": "ok",
+            },
+            "results": [
+                {
+                    "mpn": f"PART-{i:03d}",
+                    "text": "A" * 600,
+                }
+                for i in range(40)
+            ],
+        },
+        "warnings": [],
+        "meta": {"schema_version": "1", "timing_ms": 1},
+    }
+    bounded = enforce_payload_budget(oversized, max_bytes=4096)
+    encoded = orjson.dumps(bounded, option=orjson.OPT_SORT_KEYS)
+    assert len(encoded) <= 4096
+    decoded = orjson.loads(encoded)
+    assert decoded["ok"] is True
+    assert decoded["data"]["truncated"] is True
+    assert decoded["data"]["truncated_fields"]
+    assert decoded["data"]["nested"] == {"keep": "ok"}
+    assert any(w.startswith("PAYLOAD_TRUNCATED:") for w in decoded["warnings"])
+    text = encoded.decode("utf-8")
+    for key in FORBIDDEN_RAW_KEYS:
+        assert f'"{key}"' not in text
+
+
+def test_enforce_payload_budget_rejects_out_of_range() -> None:
+    with pytest.raises(ValueError, match="max_bytes"):
+        enforce_payload_budget(
+            {"ok": True, "data": {}, "warnings": [], "meta": {}},
+            max_bytes=128,
+        )
+    assert DEFAULT_MAX_PAYLOAD_BYTES == 65_536
+
+
+def test_mcp_cli_and_entrypoint_validation() -> None:
+    help_res = runner.invoke(epf_app, ["mcp", "serve", "--help"])
+    assert help_res.exit_code == 0
+    assert "--profile" in help_res.output
+    assert "--transport" in help_res.output
+
+    bad_profile = runner.invoke(epf_app, ["mcp", "serve", "--profile", "bogus", "--json"])
+    assert bad_profile.exit_code == int(ExitCode.USAGE_ERROR)
+    assert orjson.loads(bad_profile.output)["ok"] is False
+
+    bad_transport = runner.invoke(epf_app, ["mcp", "serve", "--transport", "ftp", "--json"])
+    assert bad_transport.exit_code == int(ExitCode.USAGE_ERROR)
+    assert orjson.loads(bad_transport.output)["ok"] is False
+
+    bad_port = runner.invoke(epf_app, ["mcp", "serve", "--port", "99999", "--json"])
+    assert bad_port.exit_code == int(ExitCode.USAGE_ERROR)
+    assert orjson.loads(bad_port.output)["ok"] is False
+
+    bad_budget = runner.invoke(epf_app, ["mcp", "serve", "--max-payload-bytes", "100", "--json"])
+    assert bad_budget.exit_code == int(ExitCode.USAGE_ERROR)
+    assert orjson.loads(bad_budget.output)["ok"] is False
+
+    proc_ver = subprocess.run(
+        [sys.executable, "-m", "epf.mcp.server", "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc_ver.stdout.strip() == f"epf-mcp {__version__}"
+
+    proc_help = subprocess.run(
+        [sys.executable, "-m", "epf.mcp.server", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--profile" in proc_help.stdout
+    assert "--max-payload-bytes" in proc_help.stdout
+
+
+def test_mcp_client_config_snippets_parse_cleanly() -> None:
+    mcp_docs = REPO_ROOT / "docs" / "mcp"
+    t3_cfg = json.loads((mcp_docs / "t3-code.json").read_text(encoding="utf-8"))
+    claude_cfg = json.loads((mcp_docs / "claude-desktop.json").read_text(encoding="utf-8"))
+    codex_cfg = tomllib.loads((mcp_docs / "codex.toml").read_text(encoding="utf-8"))
+
+    assert t3_cfg["mcpServers"]["electronics-part-finder"]["command"] == "epf-mcp"
+    assert claude_cfg["mcpServers"]["electronics-part-finder"]["command"] == "epf-mcp"
+    assert codex_cfg["mcp_servers"]["epf"]["command"] == "epf-mcp"
+    assert "--profile" in t3_cfg["mcpServers"]["electronics-part-finder"]["args"]
+    assert (mcp_docs / "README.md").is_file()
+
+    for path in sorted(mcp_docs.iterdir()):
+        raw = path.read_text(encoding="utf-8")
+        assert "/Users/" not in raw, path.name
+        assert "/home/" not in raw, path.name

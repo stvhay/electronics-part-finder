@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "electronics-part-finder": {
+      "command": "epf-mcp",
+      "args": ["--profile", "full", "--transport", "stdio"]
+    }
+  }
+}
