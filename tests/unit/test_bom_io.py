@@ -1481,3 +1481,55 @@ def test_io_fu018_legitimate_http_urls_with_commas_and_ipv6_preserved() -> None:
     dk_by_ref = {r[4]: r[6] for r in dk_rows[1:]}
     assert dk_by_ref["U1"] == url_comma
     assert dk_by_ref["U2"] == url_ipv6
+
+
+def test_io_fu017_kicad_merge_preserves_distinct_manufacturers_and_export_mode(
+    tmp_path: Path,
+) -> None:
+    csv_path = tmp_path / "kicad_mfr.csv"
+    csv_path.write_text(
+        "Reference,MPN,Manufacturer,Footprint,Value,Qty\n"
+        "C1,CL05A106MQ5NUNC,Samsung,0402,10uF,1\n"
+        "C2,CL05A106MQ5NUNC,Murata,0402,10uF,1\n",
+        encoding="utf-8",
+    )
+    csv_doc = import_bom_kicad_csv(csv_path)
+    assert len(csv_doc.lines) == 2
+    assert {line.manufacturer for line in csv_doc.lines} == {"Samsung", "Murata"}
+
+    xml_path = tmp_path / "kicad_mfr.xml"
+    xml_path.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<export version="E">
+  <components>
+    <comp ref="C1">
+      <value>10uF</value>
+      <footprint>0402</footprint>
+      <fields>
+        <field name="MPN">CL05A106MQ5NUNC</field>
+        <field name="Manufacturer">Samsung</field>
+      </fields>
+    </comp>
+    <comp ref="C2">
+      <value>10uF</value>
+      <footprint>0402</footprint>
+      <fields>
+        <field name="MPN">CL05A106MQ5NUNC</field>
+        <field name="Manufacturer">Murata</field>
+      </fields>
+    </comp>
+  </components>
+</export>
+""",
+        encoding="utf-8",
+    )
+    xml_doc = import_bom_kicad_xml(xml_path)
+    assert len(xml_doc.lines) == 2
+    assert {line.manufacturer for line in xml_doc.lines} == {"Samsung", "Murata"}
+
+    out_csv = tmp_path / "out.csv"
+    out_json = tmp_path / "out.json"
+    export_bom_csv(csv_doc, build_qty=1, output_path=out_csv)
+    export_bom_json(csv_doc, build_qty=1, output_path=out_json)
+    assert (out_csv.stat().st_mode & 0o777) == 0o644
+    assert (out_json.stat().st_mode & 0o777) == 0o644

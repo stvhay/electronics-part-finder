@@ -24,7 +24,7 @@ from epf.core.db import Database
 from epf.core.models import (
     CanonicalPart,
     DistributorOffer,
-    PcbaTier,
+    PackagingType,
     PriceBreak,
     Scope,
     utc_now,
@@ -115,10 +115,10 @@ def solve_offer_allocation(
       ``max(1, offer.order_multiple)``.
     - Returns ``None`` if ``required_qty <= 0``, if ``not allow_partial_stock`` and
       ``offer.stock_qty < order_qty``, or if no ``PriceBreak`` has ``pb.qty <= order_qty``.
-    - ``reel_fee`` is added whenever ``offer.reel_fee`` is set and positive (including ``DKR``).
+    - ``reel_fee`` is added only when ``offer.packaging_type == PackagingType.DKR`` and
+      ``offer.reel_fee`` is set and positive.
     - ``pcba_feeder_fee`` is applied only when ``pcba_profile == PcbaProfile.JLCPCB`` and the
-      offer is from LCSC/JLCPCB or carries a non-``NONE`` ``pcba_tier`` (basic/preferred = ``$0``,
-      extended = ``$3.00`` by default).
+      offer is from LCSC/JLCPCB (basic/preferred = ``$0``, extended = ``$3.00`` by default).
     """
     if required_qty <= 0:
         return None
@@ -140,13 +140,16 @@ def solve_offer_allocation(
 
     reel_fee = (
         Decimal(offer.reel_fee)
-        if offer.reel_fee is not None and offer.reel_fee > Decimal("0")
+        if offer.packaging_type == PackagingType.DKR
+        and offer.reel_fee is not None
+        and offer.reel_fee > Decimal("0")
         else Decimal("0")
     )
 
     pcba_feeder_fee = Decimal("0")
-    if pcba_profile == PcbaProfile.JLCPCB and (
-        offer.provider.strip().lower() in _JLCPCB_PROVIDERS or offer.pcba_tier != PcbaTier.NONE
+    if (
+        pcba_profile == PcbaProfile.JLCPCB
+        and offer.provider.strip().lower() in _JLCPCB_PROVIDERS
     ):
         schedule = fee_schedule if fee_schedule is not None else PcbaFeeSchedule()
         if schedule.currency.strip().upper() == selected_break.currency.strip().upper():
@@ -601,7 +604,6 @@ def price_bom_line(
         )
 
     primary_had_any_stock = any(offer.stock_qty > 0 for offer, _, _, _ in primary_entries)
-    primary_lacked_stock = selected_alloc is None and bool(primary_entries)
     any_offer_had_stock = primary_had_any_stock
 
     # Fall back to approved alternates if no primary offer covers required_qty.
@@ -684,7 +686,7 @@ def price_bom_line(
     amortized_per_board = selected_alloc.unit_price * Decimal(line.qty_per_board)
     total_outlay = selected_alloc.total_outlay
     has_moq_penalty = _has_moq_penalty(selected_alloc, required_qty)
-    has_stock_cliff = bool(selected_alloc.used_alternate and primary_lacked_stock)
+    has_stock_cliff = bool(selected_alloc.used_alternate and primary_had_any_stock)
 
     if selected_alloc.is_stale:
         warnings.append(

@@ -591,6 +591,45 @@ def diff_bom_lockfiles(old: BomLockfile, new: BomLockfile) -> BomLockDiffReport:
 
     entries: list[BomLockDiffEntry] = []
 
+    if old.constraints_sha256 != new.constraints_sha256:
+        entries.append(
+            BomLockDiffEntry(
+                line_id="__bom__",
+                kind="metadata_changed",
+                field="constraints_sha256",
+                old_value=old.constraints_sha256,
+                new_value=new.constraints_sha256,
+                breaking=False,
+                summary="BOM constraints hash changed.",
+            )
+        )
+    if old.currency.upper() != new.currency.upper():
+        entries.append(
+            BomLockDiffEntry(
+                line_id="__bom__",
+                kind="metadata_changed",
+                field="currency",
+                old_value=old.currency.upper(),
+                new_value=new.currency.upper(),
+                breaking=True,
+                summary=f"BOM currency changed: {old.currency.upper()} -> {new.currency.upper()}.",
+            )
+        )
+    if old.pcba_profile != new.pcba_profile:
+        entries.append(
+            BomLockDiffEntry(
+                line_id="__bom__",
+                kind="metadata_changed",
+                field="pcba_profile",
+                old_value=old.pcba_profile.value,
+                new_value=new.pcba_profile.value,
+                breaking=False,
+                summary=(
+                    f"PCBA profile changed: {old.pcba_profile.value} -> {new.pcba_profile.value}."
+                ),
+            )
+        )
+
     for line_id in sorted(set(old_by_id) | set(new_by_id)):
         old_line = old_by_id.get(line_id)
         new_line = new_by_id.get(line_id)
@@ -742,6 +781,64 @@ def diff_bom_lockfiles(old: BomLockfile, new: BomLockfile) -> BomLockDiffReport:
                         summary=summary,
                     )
                 )
+            elif old_alloc is not None or new_alloc is not None:
+                old_id_sig = (
+                    (
+                        old_alloc.provider.lower(),
+                        old_alloc.distributor_sku,
+                        old_alloc.mpn,
+                        old_alloc.packaging_type.value,
+                        old_alloc.used_alternate,
+                    )
+                    if old_alloc is not None
+                    else None
+                )
+                new_id_sig = (
+                    (
+                        new_alloc.provider.lower(),
+                        new_alloc.distributor_sku,
+                        new_alloc.mpn,
+                        new_alloc.packaging_type.value,
+                        new_alloc.used_alternate,
+                    )
+                    if new_alloc is not None
+                    else None
+                )
+                if old_id_sig != new_id_sig:
+                    entries.append(
+                        BomLockDiffEntry(
+                            line_id=line_id,
+                            kind="allocation_changed",
+                            field=f"tier:{t_key}",
+                            old_value=(
+                                {
+                                    "provider": old_id_sig[0],
+                                    "distributor_sku": old_id_sig[1],
+                                    "mpn": old_id_sig[2],
+                                    "packaging_type": old_id_sig[3],
+                                    "used_alternate": old_id_sig[4],
+                                }
+                                if old_id_sig is not None
+                                else None
+                            ),
+                            new_value=(
+                                {
+                                    "provider": new_id_sig[0],
+                                    "distributor_sku": new_id_sig[1],
+                                    "mpn": new_id_sig[2],
+                                    "packaging_type": new_id_sig[3],
+                                    "used_alternate": new_id_sig[4],
+                                }
+                                if new_id_sig is not None
+                                else None
+                            ),
+                            breaking=False,
+                            summary=(
+                                f"Allocation changed on {line_id} @ qty={t_key}: "
+                                f"{old_id_sig} -> {new_id_sig}."
+                            ),
+                        )
+                    )
 
         if old_line.verdict != new_line.verdict:
             verdict_downgrade = (

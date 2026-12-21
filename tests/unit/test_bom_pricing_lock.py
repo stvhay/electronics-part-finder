@@ -1769,3 +1769,181 @@ def test_lockfile_r3_global_hashes_ignore_project_db_same_key(tmp_path: Path) ->
 
     assert lock_after.lines[0].active_claims_sha256 == lock_before.lines[0].active_claims_sha256
     assert lock_after.lines[0].pinmap_content_hash == lock_before.lines[0].pinmap_content_hash
+
+
+def test_fu017_reel_fee_dkr_only_and_feeder_fee_jlcpcb_only() -> None:
+    ct_offer = _make_offer(
+        "p1",
+        provider="digikey",
+        sku="DK-CT-1",
+        packaging=PackagingType.CT,
+        breaks=[(1, "1.00")],
+        stock_qty=50,
+        reel_fee="7.00",
+        pcba_tier=PcbaTier.EXTENDED,
+    )
+    ct_alloc = solve_offer_allocation(
+        ct_offer,
+        mpn="PART-1",
+        manufacturer_norm="ti",
+        required_qty=5,
+        pcba_profile=PcbaProfile.JLCPCB,
+        fee_schedule=PcbaFeeSchedule(),
+        now=FIXED_NOW,
+    )
+    assert ct_alloc is not None
+    assert ct_alloc.reel_fee == Decimal("0")
+    assert ct_alloc.pcba_feeder_fee == Decimal("0")
+
+    dkr_offer = _make_offer(
+        "p1",
+        provider="digikey",
+        sku="DK-DKR-1",
+        packaging=PackagingType.DKR,
+        breaks=[(1, "1.00")],
+        stock_qty=50,
+        reel_fee="7.00",
+        pcba_tier=PcbaTier.EXTENDED,
+    )
+    dkr_alloc = solve_offer_allocation(
+        dkr_offer,
+        mpn="PART-1",
+        manufacturer_norm="ti",
+        required_qty=5,
+        pcba_profile=PcbaProfile.JLCPCB,
+        fee_schedule=PcbaFeeSchedule(),
+        now=FIXED_NOW,
+    )
+    assert dkr_alloc is not None
+    assert dkr_alloc.reel_fee == Decimal("7.00")
+    assert dkr_alloc.pcba_feeder_fee == Decimal("0")
+
+
+def test_fu017_stock_cliff_requires_partial_primary_stock(tmp_path: Path) -> None:
+    db = Database(tmp_path / "kb.sqlite")
+    db.migrate()
+    try:
+        zero_prim = _make_part(
+            db,
+            manufacturer_norm="texas_instruments",
+            manufacturer_display="Texas Instruments",
+            mpn="ZERO-PRIM",
+            package_code="SOIC-8",
+        )
+        db.upsert_offer(
+            _make_offer(
+                zero_prim.part_id,
+                provider="digikey",
+                sku="DK-ZERO",
+                breaks=[(1, "1.00")],
+                stock_qty=0,
+            )
+        )
+        partial_prim = _make_part(
+            db,
+            manufacturer_norm="texas_instruments",
+            manufacturer_display="Texas Instruments",
+            mpn="PARTIAL-PRIM",
+            package_code="SOIC-8",
+        )
+        db.upsert_offer(
+            _make_offer(
+                partial_prim.part_id,
+                provider="digikey",
+                sku="DK-PARTIAL",
+                breaks=[(1, "1.00")],
+                stock_qty=3,
+            )
+        )
+        alt = _make_part(
+            db,
+            manufacturer_norm="texas_instruments",
+            manufacturer_display="Texas Instruments",
+            mpn="GOOD-ALT",
+            package_code="SOIC-8",
+        )
+        db.upsert_offer(
+            _make_offer(
+                alt.part_id,
+                provider="digikey",
+                sku="DK-ALT",
+                breaks=[(1, "1.20")],
+                stock_qty=100,
+            )
+        )
+
+        zero_line = BomLine(
+            refdes=["U1"],
+            mpn="ZERO-PRIM",
+            manufacturer="TI",
+            package_code="SOIC-8",
+            approved_alternates=[BomAlternateRef(mpn="GOOD-ALT", manufacturer="TI")],
+        )
+        partial_line = BomLine(
+            refdes=["U2"],
+            mpn="PARTIAL-PRIM",
+            manufacturer="TI",
+            package_code="SOIC-8",
+            approved_alternates=[BomAlternateRef(mpn="GOOD-ALT", manufacturer="TI")],
+        )
+
+        zero_tier = price_bom_line(zero_line, 10, global_db=db, now=FIXED_NOW)
+        partial_tier = price_bom_line(partial_line, 10, global_db=db, now=FIXED_NOW)
+
+        assert zero_tier.selected_mpn == "GOOD-ALT"
+        assert zero_tier.has_stock_cliff is False
+        assert partial_tier.selected_mpn == "GOOD-ALT"
+        assert partial_tier.has_stock_cliff is True
+    finally:
+        db.close()
+
+
+def test_fu017_lockfile_diff_detects_same_price_swap_and_metadata_changes(tmp_path: Path) -> None:
+    db = Database(tmp_path / "kb.sqlite")
+    db.migrate()
+    try:
+        p = _make_part(
+            db,
+            manufacturer_norm="texas_instruments",
+            manufacturer_display="Texas Instruments",
+            mpn="SAME-PRICE",
+            package_code="SOIC-8",
+        )
+        db.upsert_offer(
+            _make_offer(
+                p.part_id,
+                provider="digikey",
+                sku="DK-1",
+                breaks=[(1, "1.00")],
+                stock_qty=50,
+            )
+        )
+        bom = BomDocument(
+            project_name="diff-meta",
+            lines=[BomLine(refdes=["U1"], mpn="SAME-PRICE", manufacturer="TI")],
+        )
+        pricing = price_bom_ladder(bom, build_quantities=[5], global_db=db, now=FIXED_NOW)
+        old_lock = build_bom_lockfile(bom, pricing=pricing, global_db=db, locked_at=FIXED_NOW)
+
+        new_data = old_lock.model_dump(mode="python")
+        new_data["constraints_sha256"] = "c" * 64
+        new_data["currency"] = "EUR"
+        new_data["pcba_profile"] = PcbaProfile.JLCPCB
+        alloc = new_data["lines"][0]["tier_allocations"]["5"]
+        alloc["provider"] = "mouser"
+        alloc["distributor_sku"] = "MOU-1"
+        new_lock = type(old_lock).model_validate(new_data)
+
+        diff = diff_bom_lockfiles(old_lock, new_lock)
+        assert diff.has_changes is True
+        assert diff.has_breaking_changes is True
+        by_kind_field = {(e.kind, e.field): e for e in diff.entries}
+        assert ("metadata_changed", "constraints_sha256") in by_kind_field
+        assert by_kind_field[("metadata_changed", "constraints_sha256")].breaking is False
+        assert ("metadata_changed", "currency") in by_kind_field
+        assert by_kind_field[("metadata_changed", "currency")].breaking is True
+        assert ("metadata_changed", "pcba_profile") in by_kind_field
+        assert ("allocation_changed", "tier:5") in by_kind_field
+        assert by_kind_field[("allocation_changed", "tier:5")].breaking is False
+    finally:
+        db.close()

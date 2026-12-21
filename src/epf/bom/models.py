@@ -686,6 +686,8 @@ class BomLockDiffEntry(EpfModel):
         "mpn_changed",
         "qty_changed",
         "price_changed",
+        "allocation_changed",
+        "metadata_changed",
         "verdict_changed",
         "risk_flags_changed",
         "claim_hash_changed",

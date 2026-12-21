@@ -28,7 +28,6 @@ SECRET_PATHS = [
 ]
 
 # Patterns that must never appear in saved outputs.
-# Skip matching regex definition lines inside probe.py / leak_scan.py itself.
 PATTERNS = [
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b")),
     ("bearer_literal", re.compile(r"(?i)\bbearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}")),

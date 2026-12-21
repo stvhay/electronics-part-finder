@@ -65,8 +65,6 @@ warn_required_dynamic_aliases = true
 
 [[tool.mypy.overrides]]
 module = [
-    "fitz",
-    "fitz.*",
     "pymupdf",
     "pymupdf.*",
     "pdfplumber",

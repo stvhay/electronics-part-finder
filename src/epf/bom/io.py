@@ -327,6 +327,8 @@ def _atomic_write_text(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        target_mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
     except OSError as exc:
         if tmp_path is not None:
@@ -778,8 +780,10 @@ def _import_csv_common(
             notes = _collapse_ws(_first_cell(row, col_map.get("notes")))
 
         all_i2c = sorted({*i2c_multi, *([i2c_single] if i2c_single else [])})
+        mfr_key = canonicalize_manufacturer(manufacturer) if manufacturer else ""
         base_key: tuple[Any, ...] = (
             normalize_mpn(mpn),
+            mfr_key,
             value or "",
             package_code or "",
             dnp,
@@ -989,7 +993,8 @@ def import_bom_kicad_xml(path: Path, *, project_name: str | None = None) -> BomD
             except ValueError:
                 preferred_skus["lcsc"] = raw_lcsc
 
-        merge_key = (normalize_mpn(mpn), value or "", package_code or "", dnp)
+        mfr_key = canonicalize_manufacturer(manufacturer) if manufacturer else ""
+        merge_key = (normalize_mpn(mpn), mfr_key, value or "", package_code or "", dnp)
         _merge_row_into_bucket(
             buckets,
             merge_key,

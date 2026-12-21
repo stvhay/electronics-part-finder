@@ -474,7 +474,8 @@ Every distributor backend implements a uniform internal interface:
 ### 12.1 Packaging-Aware Pricing Solver
 For each BOM line and build quantity `build_qty`, the solver computes:
 ```text
-required_qty = build_qty * qty_per_board + attrition(package_code, build_qty)
+base_qty = build_qty * qty_per_board
+required_qty = base_qty + attrition(package_code, base_qty)
 ```
 - Configurable **SMT feeder attrition rules** (defaults: `+5%` min `+10 pcs` for `0201`/`0402`/`0603`; `+2%` min `+2 pcs` for larger passives/discretes; `+0` for hand-placed/socketed/high-value ICs).
 - Evaluates every in-stock offer across `CT`, `DKR` (adds fixed `reel_fee`), `TR` (rounds up to full-reel `moq` / `order_multiple`), `TUBE`, `TRAY`, and `BULK`.
