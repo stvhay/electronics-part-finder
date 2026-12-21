@@ -1636,3 +1636,136 @@ def test_pricing_lock_r2_preferred_sku_mfr_guard_and_fx_lock_diff(tmp_path: Path
     diff = diff_bom_lockfiles(lock_old, lock_new)
     assert diff.has_changes is True
     assert any(e.kind == "price_changed" and e.field == "tier:5" for e in diff.entries)
+
+
+def test_lockfile_r3_global_hashes_ignore_project_db_same_key(tmp_path: Path) -> None:
+    global_db_path = tmp_path / "kb.sqlite"
+    proj_db_path = tmp_path / "local.sqlite"
+    with Database(global_db_path) as gdb, Database(proj_db_path) as pdb:
+        gdb.migrate()
+        pdb.migrate()
+        pub = _make_part(
+            gdb,
+            manufacturer_norm="acme",
+            manufacturer_display="Acme",
+            mpn="AA101",
+            base_key="acme:AA101",
+            package_code="QFN-4",
+        )
+        gdb.insert_claim(
+            SpecClaim(
+                subject_key=pub.base_electrical_key,
+                package_code="QFN-4",
+                attr_key="v_in_max_v",
+                value_type=ValueType.SCALAR,
+                value_json={"value": 5.5, "unit": "V"},
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+                source_ref=SourceRef(source_doc_sha256="a" * 64, page_num=1),
+                verbatim_quote="Vin max 5.5 V",
+                extractor_id="test",
+            )
+        )
+        upsert_pinmap(
+            gdb,
+            PinMap(
+                base_electrical_key=pub.base_electrical_key,
+                package_code="QFN-4",
+                pin_count=2,
+                primary_source_tier=SourceTier.DATASHEET_VERIFIED,
+                pins=[
+                    PinRecord(
+                        pin_number="1",
+                        pin_name="VIN",
+                        direction=PinDirection.POWER_IN,
+                        source_tier=SourceTier.DATASHEET_VERIFIED,
+                    ),
+                    PinRecord(
+                        pin_number="2",
+                        pin_name="GND",
+                        direction=PinDirection.POWER_IN,
+                        source_tier=SourceTier.DATASHEET_VERIFIED,
+                    ),
+                ],
+            ),
+        )
+
+    bom = BomDocument(
+        project_name="r3-lock-iso",
+        lines=[
+            BomLine(
+                refdes=["U1"],
+                mpn="AA101",
+                manufacturer="Acme",
+                package_code="QFN-4",
+                scope=Scope.GLOBAL,
+            )
+        ],
+    )
+    with (
+        Database(global_db_path, read_only=True) as gdb_ro,
+        Database(proj_db_path, read_only=True) as pdb_ro,
+    ):
+        pricing = price_bom_ladder(bom, build_quantities=[5], global_db=gdb_ro, now=FIXED_NOW)
+        lock_before = build_bom_lockfile(
+            bom,
+            pricing=pricing,
+            global_db=gdb_ro,
+            project_db=pdb_ro,
+            locked_at=FIXED_NOW,
+        )
+
+    # Insert project-local claim & pinmap sharing the exact same base_electrical_key.
+    with Database(proj_db_path) as pdb_rw:
+        pdb_rw.insert_claim(
+            SpecClaim(
+                scope=Scope.PROJECT,
+                subject_key="acme:AA101",
+                package_code="QFN-4",
+                attr_key="v_in_max_v",
+                value_type=ValueType.SCALAR,
+                value_json={"value": 12.0, "unit": "V"},
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+                source_ref=SourceRef(source_doc_sha256="b" * 64, page_num=1),
+                verbatim_quote="Private Vin max 12.0 V",
+                extractor_id="test",
+            )
+        )
+        upsert_pinmap(
+            pdb_rw,
+            PinMap(
+                scope=Scope.PROJECT,
+                base_electrical_key="acme:AA101",
+                package_code="QFN-4",
+                pin_count=2,
+                primary_source_tier=SourceTier.DATASHEET_VERIFIED,
+                pins=[
+                    PinRecord(
+                        pin_number="1",
+                        pin_name="PRIV_VIN",
+                        direction=PinDirection.POWER_IN,
+                        source_tier=SourceTier.DATASHEET_VERIFIED,
+                    ),
+                    PinRecord(
+                        pin_number="2",
+                        pin_name="PRIV_GND",
+                        direction=PinDirection.POWER_IN,
+                        source_tier=SourceTier.DATASHEET_VERIFIED,
+                    ),
+                ],
+            ),
+        )
+
+    with (
+        Database(global_db_path, read_only=True) as gdb_ro,
+        Database(proj_db_path, read_only=True) as pdb_ro,
+    ):
+        lock_after = build_bom_lockfile(
+            bom,
+            pricing=pricing,
+            global_db=gdb_ro,
+            project_db=pdb_ro,
+            locked_at=FIXED_NOW,
+        )
+
+    assert lock_after.lines[0].active_claims_sha256 == lock_before.lines[0].active_claims_sha256
+    assert lock_after.lines[0].pinmap_content_hash == lock_before.lines[0].pinmap_content_hash

@@ -30,9 +30,11 @@ from epf.silicon_truth.pinmap_models import PinCompatibilityClass
 _I2C_HEX_RE = re.compile(r"^(?:0[xX])?([0-9A-Fa-f]{1,2})[hH]?(?:\s*\([^)]*\))?$")
 _I2C_DEC_RE = re.compile(r"^([0-9]{1,3})(?:\s*\([^)]*\))?$")
 
+_HTTP_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+
 # Pattern matching private local paths (POSIX/Windows absolute, ~/, ../, UNC, file:/, .epf).
 _PRIVATE_PATH_RE = re.compile(
-    r"(?:file:/+[^\s'\"<>]+|"
+    r"(?:(?:^|[\s'\"(,=])file:/+[^\s'\"<>]+|"
     r"(?:^|[\s'\"(,=])~[/\\][^\s'\"<>]+|"
     r"(?:^|[\s'\"(,=])\.\.[/\\][^\s'\"<>]+|"
     r"\\\\[^\s'\"<>\\]+\\[^\s'\"<>]+|"
@@ -49,7 +51,8 @@ def contains_private_path(value: str) -> bool:
         return False
     if Path(value).is_absolute():
         return True
-    return bool(_PRIVATE_PATH_RE.search(value))
+    cleaned = _HTTP_URL_RE.sub(" ", value)
+    return bool(_PRIVATE_PATH_RE.search(cleaned))
 
 
 def sanitize_private_text(
@@ -180,7 +183,9 @@ def _normalize_refdes_value(raw: str | Iterable[Any]) -> list[str]:
     if isinstance(raw, str):
         tokens = [tok.strip() for tok in re.split(r"[,\s;]+", raw) if tok.strip()]
     else:
-        tokens = [str(tok).strip() for tok in raw if str(tok).strip()]
+        tokens = [
+            part.strip() for item in raw for part in re.split(r"[,\s;]+", str(item)) if part.strip()
+        ]
     if not tokens:
         raise ValueError("refdes must contain at least one reference designator")
     seen: set[str] = set()

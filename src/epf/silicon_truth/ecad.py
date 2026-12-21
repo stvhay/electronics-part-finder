@@ -341,9 +341,7 @@ def parse_kicad_mod_text(text: str) -> FootprintInfo:
     mechanical_pad_count = 0
 
     # Records per electrical pad entry: (pad_num, pad_type, coords_mm, area_mm2, has_heatsink_prop)
-    elec_entries: list[
-        tuple[str, str, tuple[float, float] | None, float | None, bool]
-    ] = []
+    elec_entries: list[tuple[str, str, tuple[float, float] | None, float | None, bool]] = []
 
     for pad in pad_nodes:
         if len(pad) < 3 or not isinstance(pad[1], str) or not isinstance(pad[2], str):
@@ -423,9 +421,9 @@ def parse_kicad_mod_text(text: str) -> FootprintInfo:
                 dist_to_center = math.hypot(coords[0] - bcx, coords[1] - bcy)
                 if dist_to_center > center_radius:
                     continue
-                if (
-                    area >= _EP_MIN_AREA_RATIO * median_area and area >= _EP_MIN_AREA_MM2
-                ) or (name_suggests_ep and area >= 1.5 * median_area and area >= 0.25):
+                if (area >= _EP_MIN_AREA_RATIO * median_area and area >= _EP_MIN_AREA_MM2) or (
+                    name_suggests_ep and area >= 1.5 * median_area and area >= 0.25
+                ):
                     exposed_pad_numbers.add(pad_num)
 
     has_exposed_pad = bool(exposed_pad_numbers)
@@ -863,6 +861,19 @@ def _find_part_in_db(db: Database, mpn_or_key: str) -> CanonicalPart | None:
         ).fetchone()
         if row is not None:
             return db.get_part(str(row["part_id"]))
+        if mfg_norm != "unknown":
+            # Never fall through to a different known manufacturer's ECAD/pinmap.
+            row = db.connection.execute(
+                """
+                SELECT part_id FROM parts
+                WHERE (UPPER(mpn_norm) = UPPER(?) OR UPPER(mpn_display) = UPPER(?))
+                  AND manufacturer_norm = 'unknown'
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (mpn_norm, mpn_raw.strip()),
+            ).fetchone()
+            return db.get_part(str(row["part_id"])) if row is not None else None
 
     mpn_norm = normalize_mpn(raw)
     row = db.connection.execute(
@@ -967,9 +978,7 @@ def _resolve_key_from_tables(
 
     # Delegate to pinmap_store.resolve_base_electrical_key only when tables exist.
     pinmap_primary = (
-        primary
-        if _table_exists(primary, "pinmaps") and _table_exists(primary, "parts")
-        else None
+        primary if _table_exists(primary, "pinmaps") and _table_exists(primary, "parts") else None
     )
     pinmap_overlay = (
         project_db
@@ -979,9 +988,7 @@ def _resolve_key_from_tables(
         else None
     )
     if pinmap_primary is not None:
-        resolved = resolve_base_electrical_key(
-            pinmap_primary, candidate, project_db=pinmap_overlay
-        )
+        resolved = resolve_base_electrical_key(pinmap_primary, candidate, project_db=pinmap_overlay)
         if resolved != candidate:
             return resolved
     elif pinmap_overlay is not None:
@@ -1482,14 +1489,10 @@ def link_ecad(
         else (global_blobs_dir if global_blobs_dir is not None else resolve_global_blobs_dir())
     )
     eff_project_db_path = (
-        project_db.path
-        if project_db is not None
-        else resolve_project_db_path(project_root)
+        project_db.path if project_db is not None else resolve_project_db_path(project_root)
     )
     eff_project_blobs_dir = (
-        project_blobs.root
-        if project_blobs is not None
-        else resolve_project_blobs_dir(project_root)
+        project_blobs.root if project_blobs is not None else resolve_project_blobs_dir(project_root)
     )
 
     ro_project_db: Database | None = None
@@ -1529,8 +1532,8 @@ def link_ecad(
                 "into the global KB; use --scope project or promote the part first."
             )
 
-        effective_scope = scope if scope is not None else (
-            Scope.PROJECT if is_project_nda else Scope.GLOBAL
+        effective_scope = (
+            scope if scope is not None else (Scope.PROJECT if is_project_nda else Scope.GLOBAL)
         )
 
         effective_package = (package_code or "").strip()

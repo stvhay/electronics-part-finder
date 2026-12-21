@@ -1822,3 +1822,54 @@ def test_audit_and_alternates_r2_isolation_mfr_lcsc_and_approved_mfr(tmp_path: P
     finally:
         pdb.close()
         gdb.close()
+
+
+def test_audit_r3_ecad_lookup_respects_explicit_manufacturer(tmp_path: Path) -> None:
+    gdb = _new_db(tmp_path / "kb.sqlite")
+    try:
+        acme_cc = _make_part(
+            mfr_norm="acme",
+            mfr_display="Acme",
+            mpn="CC106",
+            package_code="QFN-4",
+        )
+        gdb.upsert_part(acme_cc)
+        upsert_pinmap(
+            gdb,
+            _make_pinmap(
+                acme_cc.base_electrical_key,
+                package_code="QFN-4",
+                source_tier=SourceTier.DATASHEET_VERIFIED,
+                verification_status=VerificationStatus.HUMAN_VERIFIED,
+            ),
+        )
+        # Deliberately mismatched symbol pin count on Acme CC106 (3 vs 4).
+        upsert_ecad_ref(
+            gdb,
+            EcadRef(
+                base_electrical_key=acme_cc.base_electrical_key,
+                package_code="QFN-4",
+                kicad_symbol_ref="Lib:CC106",
+                kicad_pin_count=3,
+                kicad_footprint_ref="Lib:QFN-4",
+                kicad_pad_count=4,
+            ),
+        )
+
+        bom = BomDocument(
+            project_name="r3-ecad-mfr",
+            lines=[
+                BomLine(
+                    refdes=["U1"],
+                    mpn="CC106",
+                    manufacturer="Texas Instruments",
+                    package_code="QFN-4",
+                )
+            ],
+        )
+        res = audit_bom(bom, global_db=gdb, now=_NOW)
+        codes = {f.code for f in res.all_flags}
+        assert RiskFlagCode.SYMBOL_PIN_MISMATCH not in codes
+        assert RiskFlagCode.MISSING_ECAD in codes
+    finally:
+        gdb.close()

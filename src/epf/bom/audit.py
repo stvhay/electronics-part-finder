@@ -1084,7 +1084,7 @@ def audit_bom(
                 )
                 continue
 
-            part, offers, claims, _found = _resolve_line_artifacts(
+            part, offers, claims, found_in_store = _resolve_line_artifacts(
                 line,
                 global_db=global_db,
                 project_db=project_db,
@@ -1572,8 +1572,13 @@ def audit_bom(
 
             # ECAD readiness check (read-only).
             ecad_pkg = (line.package_code or part.package_code or "").strip()
+            ecad_lookup_id = (
+                part.base_electrical_key
+                if (found_in_store or (line.manufacturer and line.manufacturer.strip()))
+                else line.mpn
+            )
             ecad_report = check_ecad_readiness(
-                line.mpn,
+                ecad_lookup_id,
                 package_code=ecad_pkg or None,
                 global_db=line_gdb,
                 project_db=line_pdb,
@@ -1581,7 +1586,7 @@ def audit_bom(
             )
             if ecad_report.ecad_ref is None and ecad_pkg:
                 fallback_ecad = check_ecad_readiness(
-                    line.mpn,
+                    ecad_lookup_id,
                     package_code="",
                     global_db=line_gdb,
                     project_db=line_pdb,

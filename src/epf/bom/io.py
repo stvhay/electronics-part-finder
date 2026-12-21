@@ -371,7 +371,12 @@ def _parse_refdes_tokens(raw: str | Sequence[Any], context: str) -> list[str]:
     if isinstance(raw, str):
         tokens = [tok.strip() for tok in _REFDES_SPLIT_RE.split(raw) if tok.strip()]
     else:
-        tokens = [str(tok).strip() for tok in raw if str(tok).strip()]
+        tokens = [
+            part.strip()
+            for item in raw
+            for part in _REFDES_SPLIT_RE.split(str(item))
+            if part.strip()
+        ]
     if not tokens:
         raise BomSchemaError(f"Missing required reference designator(s) in {context}")
     seen: set[str] = set()
@@ -1337,14 +1342,70 @@ def _lookup_part_readonly(
     return (part, offers)
 
 
+def _sku_conflicts_with_manufacturer(
+    db: Database | None,
+    jlcpcb_catalog: JlcpcbCatalog | None,
+    *,
+    provider_names: tuple[str, ...],
+    sku: str,
+    explicit_mfr_norm: str | None,
+) -> bool:
+    if explicit_mfr_norm is None:
+        return False
+    if db is not None:
+        tbl = db.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'distributor_offers'"
+        ).fetchone()
+        if tbl is not None:
+            placeholders = ", ".join("?" for _ in provider_names)
+            row = db.connection.execute(
+                f"""
+                SELECT part_id FROM distributor_offers
+                WHERE LOWER(provider) IN ({placeholders}) AND UPPER(distributor_sku) = UPPER(?)
+                LIMIT 1
+                """,
+                (*(p.lower() for p in provider_names), sku),
+            ).fetchone()
+            if row is not None:
+                part = db.get_part(str(row["part_id"]))
+                if part is not None and part.manufacturer_norm not in (
+                    explicit_mfr_norm,
+                    "unknown",
+                ):
+                    return True
+    if jlcpcb_catalog is not None and jlcpcb_catalog.exists and "lcsc" in provider_names:
+        cand = jlcpcb_catalog.get_by_lcsc(sku)
+        if cand is not None and cand.part.manufacturer_norm not in (
+            explicit_mfr_norm,
+            "unknown",
+        ):
+            return True
+    return False
+
+
 def _select_digikey_sku(
     line: BomLine,
     offers: Sequence[DistributorOffer],
+    *,
+    db: Database | None = None,
 ) -> str:
+    explicit_mfr_norm: str | None = None
+    if line.manufacturer and line.manufacturer.strip():
+        cand_mfr = canonicalize_manufacturer(line.manufacturer)
+        explicit_mfr_norm = cand_mfr if cand_mfr != "unknown" else None
+
     for key, sku in line.preferred_skus.items():
         if key.strip().lower() in ("digikey", "dk") and sku.strip():
             cleaned = sku.strip()
             if contains_private_path(cleaned):
+                continue
+            if _sku_conflicts_with_manufacturer(
+                db,
+                None,
+                provider_names=("digikey",),
+                sku=cleaned,
+                explicit_mfr_norm=explicit_mfr_norm,
+            ):
                 continue
             return cleaned
     dk_offers = [
@@ -1369,6 +1430,8 @@ def _select_lcsc_and_tier(
     line: BomLine,
     offers: Sequence[DistributorOffer],
     jlcpcb_catalog: JlcpcbCatalog | None,
+    *,
+    db: Database | None = None,
 ) -> tuple[str, PcbaTier]:
     explicit_mfr_norm: str | None = None
     if line.manufacturer and line.manufacturer.strip():
@@ -1382,9 +1445,18 @@ def _select_lcsc_and_tier(
             if contains_private_path(raw_sku):
                 continue
             try:
-                preferred_lcsc = format_lcsc_code(raw_sku)
+                cand_lcsc = format_lcsc_code(raw_sku)
             except ValueError:
-                preferred_lcsc = raw_sku.upper()
+                cand_lcsc = raw_sku.upper()
+            if _sku_conflicts_with_manufacturer(
+                db,
+                jlcpcb_catalog,
+                provider_names=("lcsc", "jlcpcb"),
+                sku=cand_lcsc,
+                explicit_mfr_norm=explicit_mfr_norm,
+            ):
+                continue
+            preferred_lcsc = cand_lcsc
             break
 
     lcsc_offers = [
@@ -1488,13 +1560,15 @@ def _resolve_line(
         raw_desc = line.description or (part.description if part is not None else None) or ""
         description = sanitize_private_text(raw_desc, replacement="") or ""
 
-    digikey_sku = _select_digikey_sku(line, offers)
+    scope_db = project_db if line.scope == Scope.PROJECT else global_db
+    digikey_sku = _select_digikey_sku(line, offers, db=scope_db)
     if contains_private_path(digikey_sku):
         digikey_sku = ""
     lcsc_code, pcba_tier = _select_lcsc_and_tier(
         line,
         offers,
         None if is_nda else jlcpcb_catalog,
+        db=scope_db,
     )
     if contains_private_path(lcsc_code):
         lcsc_code = ""
@@ -1532,8 +1606,11 @@ def _tally_pcba_tier(
     if pcba_tier == PcbaTier.PREFERRED:
         summary["preferred"] += 1
         return PcbaTier.PREFERRED.value
-    summary["extended"] += 1
-    return PcbaTier.EXTENDED.value if pcba_tier == PcbaTier.EXTENDED else PcbaTier.NONE.value
+    if pcba_tier == PcbaTier.EXTENDED:
+        summary["extended"] += 1
+        return PcbaTier.EXTENDED.value
+    summary["missing"] += 1
+    return PcbaTier.NONE.value
 
 
 def _render_csv(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
@@ -1603,13 +1680,13 @@ def export_bom_digikey_csv(
             nda_redacted += 1
             notes = _NDA_NOTES_LABEL
             warnings.append(
-                f"Line {line.line_id} ({line.mpn}): NDA/project-scoped metadata redacted."
+                f"Line {line.line_id} ({resolved.mpn}): NDA/project-scoped metadata redacted."
             )
         else:
             notes = sanitize_private_text(line.notes, replacement="") or ""
 
         if not resolved.digikey_sku:
-            warnings.append(f"Line {line.line_id} ({line.mpn}): no DigiKey SKU resolved.")
+            warnings.append(f"Line {line.line_id} ({resolved.mpn}): no DigiKey SKU resolved.")
 
         rows.append(
             [
@@ -1681,11 +1758,11 @@ def export_bom_jlcpcb_csv(
         )
         tier_label = _tally_pcba_tier(tier_summary, resolved.lcsc_code, resolved.pcba_tier)
         if not resolved.lcsc_code:
-            warnings.append(f"Line {line.line_id} ({line.mpn}): missing LCSC part number.")
+            warnings.append(f"Line {line.line_id} ({resolved.mpn}): missing LCSC part number.")
         if resolved.is_nda:
             nda_redacted += 1
             warnings.append(
-                f"Line {line.line_id} ({line.mpn}): NDA/project-scoped metadata redacted."
+                f"Line {line.line_id} ({resolved.mpn}): NDA/project-scoped metadata redacted."
             )
 
         comment = resolved.value or resolved.mpn
@@ -1739,7 +1816,7 @@ def export_bom_kicad_csv(
         if resolved.is_nda:
             nda_redacted += 1
             warnings.append(
-                f"Line {line.line_id} ({line.mpn}): NDA/project-scoped metadata redacted."
+                f"Line {line.line_id} ({resolved.mpn}): NDA/project-scoped metadata redacted."
             )
         rows.append(
             [
@@ -1815,7 +1892,7 @@ def export_bom_csv(
         if resolved.is_nda:
             nda_redacted += 1
             warnings.append(
-                f"Line {line.line_id} ({line.mpn}): NDA/project-scoped metadata redacted."
+                f"Line {line.line_id} ({resolved.mpn}): NDA/project-scoped metadata redacted."
             )
 
         rows.append(
@@ -1901,7 +1978,7 @@ def export_bom_json(
         if resolved.is_nda:
             nda_redacted += 1
             warnings.append(
-                f"Line {line.line_id} ({line.mpn}): NDA/project-scoped metadata redacted."
+                f"Line {line.line_id} ({resolved.mpn}): NDA/project-scoped metadata redacted."
             )
 
         # Strictly omit local filesystem paths (symbol_path) and NDA blob/datasheet references.

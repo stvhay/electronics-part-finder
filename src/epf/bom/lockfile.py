@@ -231,7 +231,7 @@ def _lookup_active_claims_readonly(
     )
     valid_project = (
         project_db
-        if (project_db is not None and _table_exists(project_db, "spec_claims"))
+        if (is_custom_nda and project_db is not None and _table_exists(project_db, "spec_claims"))
         else None
     )
     if valid_global is None and valid_project is None:
@@ -273,7 +273,9 @@ def _lookup_pinmap_hash_readonly(
         else None
     )
     valid_project = (
-        project_db if (project_db is not None and _table_exists(project_db, "pinmaps")) else None
+        project_db
+        if (is_custom_nda and project_db is not None and _table_exists(project_db, "pinmaps"))
+        else None
     )
 
     primary = valid_global if valid_global is not None else valid_project

@@ -186,3 +186,11 @@ def test_case_insensitive_private_paths_and_intraline_duplicate_refdes() -> None
         BomLine(refdes="U1, U1", mpn="AA101")  # type: ignore[arg-type]
     with pytest.raises(ValidationError, match="Duplicate reference designator"):
         BomLine(refdes=["C1", "c1"], mpn="X")
+    with pytest.raises(ValidationError, match="Duplicate reference designator"):
+        BomLine(refdes=["U1,U1"], mpn="DUPE")
+
+
+def test_private_path_regex_avoids_https_and_embedded_substring_false_positives() -> None:
+    assert contains_private_path("https://docs.example.com/.EPF/BLOBS/item") is False
+    assert contains_private_path("VENDOR/PROFILE:/ABC") is False
+    assert contains_private_path("see https://example.com and /Users/alice/secret") is True

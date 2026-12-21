@@ -1309,3 +1309,137 @@ def test_io_r2_lcsc_case_insensitive_paths_metadata_and_project_isolation(
                 assert "C9100" not in upper, fmt.value
     finally:
         catalog.close()
+
+
+def test_io_r3_warning_redaction_mfr_pref_sku_tier_summary_and_list_refdes(
+    tmp_path: Path,
+) -> None:
+    global_path, project_path = _seed_global_and_project_dbs(tmp_path)
+    catalog = _build_offline_jlcpcb_catalog(tmp_path)
+    try:
+        with Database(global_path) as gdb_rw:
+            acme = CanonicalPart(
+                part_id="part-acme-cc106",
+                manufacturer_norm="acme",
+                manufacturer_display="Acme",
+                mpn_norm="CC106",
+                mpn_display="CC106",
+                base_electrical_key="acme:CC106",
+                package_code="QFN-4",
+            )
+            gdb_rw.upsert_part(acme)
+            gdb_rw.upsert_offer(
+                DistributorOffer(
+                    part_id=acme.part_id,
+                    provider="digikey",
+                    distributor_sku="DK-CC106",
+                    moq=1,
+                    order_multiple=1,
+                    stock_qty=100,
+                    price_breaks=[PriceBreak(qty=1, unit_price=Decimal("1.00"))],
+                    fetched_at=datetime.now(UTC),
+                )
+            )
+            gdb_rw.upsert_offer(
+                DistributorOffer(
+                    part_id=acme.part_id,
+                    provider="lcsc",
+                    distributor_sku="C9101",
+                    moq=1,
+                    order_multiple=1,
+                    stock_qty=100,
+                    pcba_tier=PcbaTier.BASIC,
+                    price_breaks=[PriceBreak(qty=1, unit_price=Decimal("0.40"))],
+                    fetched_at=datetime.now(UTC),
+                )
+            )
+
+        # 1. Export warnings must never disclose private MPN paths across all 5 formats.
+        bom_priv = BomDocument(
+            project_name="r3-warn",
+            lines=[
+                BomLine(
+                    refdes=["U1"],
+                    mpn="/Users/alice/nda/mpn",
+                    scope=Scope.PROJECT,
+                )
+            ],
+        )
+        # 2. Incompatible preferred SKUs for TI CC106 must be omitted (not extended).
+        bom_mfr = BomDocument(
+            project_name="r3-mfr",
+            lines=[
+                BomLine(
+                    refdes=["U1"],
+                    mpn="CC106",
+                    manufacturer="Texas Instruments",
+                    package_code="QFN-4",
+                    preferred_skus={"digikey": "DK-CC106", "lcsc": "C9101"},
+                )
+            ],
+        )
+        # 3. Unresolved preferred LCSC (PcbaTier.NONE) increments missing, not extended.
+        bom_unres = BomDocument(
+            project_name="r3-unres",
+            lines=[
+                BomLine(
+                    refdes=["U1"],
+                    mpn="UNRESOLVED1",
+                    preferred_skus={"lcsc": "C7777777"},
+                )
+            ],
+        )
+
+        with (
+            Database(global_path, read_only=True) as gdb_ro,
+            Database(project_path, read_only=True) as pdb_ro,
+        ):
+            for fmt in BomExportFormat:
+                res_priv = export_bom(
+                    bom_priv,
+                    fmt,
+                    build_qty=1,
+                    global_db=gdb_ro,
+                    project_db=pdb_ro,
+                    jlcpcb_catalog=catalog,
+                )
+                assert "/Users/alice/nda/mpn" not in res_priv.content, fmt.value
+                assert all("/Users/alice/nda/mpn" not in w for w in res_priv.warnings), fmt.value
+
+            for fmt in (
+                BomExportFormat.DIGIKEY,
+                BomExportFormat.JLCPCB,
+                BomExportFormat.CSV,
+                BomExportFormat.JSON,
+            ):
+                res_mfr = export_bom(
+                    bom_mfr,
+                    fmt,
+                    build_qty=1,
+                    global_db=gdb_ro,
+                    project_db=pdb_ro,
+                    jlcpcb_catalog=catalog,
+                )
+                assert "DK-CC106" not in res_mfr.content, fmt.value
+                assert "C9101" not in res_mfr.content, fmt.value
+                if fmt in (BomExportFormat.JLCPCB, BomExportFormat.CSV, BomExportFormat.JSON):
+                    assert res_mfr.pcba_tier_summary["extended"] == 0, fmt.value
+                    assert res_mfr.pcba_tier_summary["missing"] == 1, fmt.value
+
+            res_unres = export_bom_jlcpcb_csv(
+                bom_unres,
+                build_qty=1,
+                global_db=gdb_ro,
+                project_db=pdb_ro,
+                jlcpcb_catalog=catalog,
+            )
+            assert res_unres.pcba_tier_summary["extended"] == 0
+            assert res_unres.pcba_tier_summary["missing"] == 1
+    finally:
+        catalog.close()
+
+    # 4. List element containing separator duplicate raises BomSchemaError.
+    dup_list_json = tmp_path / "dup_list.json"
+    dup_list_json.write_text('[{"refdes": ["U1,U1"], "mpn": "DUPE"}]', encoding="utf-8")
+    with pytest.raises(BomSchemaError, match="Duplicate reference designator"):
+        import_bom_json(dup_list_json)
