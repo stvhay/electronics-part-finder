@@ -164,7 +164,13 @@ class RateLimitBudgeter:
             reset_at=reset_dt,
         )
 
-    def _apply_window_rollover(self, entry: QuotaEntry, now: datetime) -> QuotaEntry:
+    def _apply_window_rollover(
+        self,
+        entry: QuotaEntry,
+        now: datetime,
+        *,
+        updated_at: datetime | None = None,
+    ) -> QuotaEntry:
         """If the recorded reset window has elapsed, refresh minute/daily quota appropriately."""
         if entry.reset_at is not None:
             reset_utc = _ensure_utc(entry.reset_at)
@@ -172,11 +178,16 @@ class RateLimitBudgeter:
                 is_midnight_reset = (
                     reset_utc.hour == 0 and reset_utc.minute == 0 and reset_utc.second == 0
                 )
+                same_utc_day = (
+                    updated_at is not None
+                    and now < next_utc_midnight(_ensure_utc(updated_at))
+                )
                 is_short_burst_cooldown = (
                     entry.remaining_minute == 0
                     and entry.remaining_day is not None
                     and entry.remaining_day > 0
                     and not is_midnight_reset
+                    and same_utc_day
                 )
                 if is_short_burst_cooldown:
                     return QuotaEntry(
@@ -205,7 +216,9 @@ class RateLimitBudgeter:
         if row is None:
             return QuotaEntry()
         entry = self._row_to_quota(row)
-        return self._apply_window_rollover(entry, self._now())
+        updated_raw = row["updated_at"]
+        updated_dt = _ensure_utc(datetime.fromisoformat(updated_raw)) if updated_raw else None
+        return self._apply_window_rollover(entry, self._now(), updated_at=updated_dt)
 
     def get_all_statuses(self) -> dict[str, QuotaEntry]:
         """Return persisted quota snapshots for all tracked providers."""
@@ -213,10 +226,16 @@ class RateLimitBudgeter:
             "SELECT * FROM rate_limits ORDER BY provider ASC"
         ).fetchall()
         now = self._now()
-        return {
-            str(row["provider"]): self._apply_window_rollover(self._row_to_quota(row), now)
-            for row in rows
-        }
+        results: dict[str, QuotaEntry] = {}
+        for row in rows:
+            updated_raw = row["updated_at"]
+            updated_dt = (
+                _ensure_utc(datetime.fromisoformat(updated_raw)) if updated_raw else None
+            )
+            results[str(row["provider"])] = self._apply_window_rollover(
+                self._row_to_quota(row), now, updated_at=updated_dt
+            )
+        return results
 
     def set_quota(self, provider: str, entry: QuotaEntry) -> QuotaEntry:
         """Persist an explicit QuotaEntry snapshot for ``provider``."""

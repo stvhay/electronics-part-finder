@@ -150,7 +150,10 @@ def _dumps(obj: Any) -> str:
 def _open_pdf(pdf_bytes: bytes) -> Any:
     """Open PDF bytes via PyMuPDF behind an Any boundary for mypy --strict."""
     opener: Any = pymupdf.open
-    return opener(stream=pdf_bytes, filetype="pdf")
+    try:
+        return opener(stream=pdf_bytes, filetype="pdf")
+    except Exception as exc:
+        raise DatasheetError(f"Failed to open PDF document: {exc}") from exc
 
 
 def _assert_pdf_header(header: bytes, source_label: str) -> None:

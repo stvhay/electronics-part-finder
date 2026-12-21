@@ -282,8 +282,9 @@ def _resolve_media_role(
     if cat_disp and not cat_cam:
         return "display"
 
-    # Composite/ambiguous category (e.g., "sensors_cameras_displays"), unrecognized label, or None.
-    if description:
+    # Use description fallback only when category is missing or composite/ambiguous,
+    # so non-media parts (e.g. PMIC/USB mentioning "display"/"camera") never get misclassified.
+    if (not cat_low or (cat_cam and cat_disp)) and description:
         desc_cam = bool(_CAMERA_DESC_RE.search(description))
         desc_disp = bool(_DISPLAY_DESC_RE.search(description))
         if desc_cam and not desc_disp:

@@ -21,6 +21,7 @@ from epf.cli.sourcing_cmd import (
     part_app,
     register_sourcing_commands,
     set_openness_checker,
+    set_openness_policy_validator,
 )
 from epf.core.blobs import BlobError, BlobStore, validate_sha256
 from epf.core.config import (
@@ -35,8 +36,9 @@ from epf.core.db import (
     resolve_epf_home,
     resolve_project_db_path,
 )
-from epf.core.models import EnvelopeMeta, ExitCode
+from epf.core.models import EnvelopeMeta, ExitCode, Scope
 from epf.openness.gate import evaluate_part_openness
+from epf.openness.models import get_policy
 from epf.silicon_truth.pdf_indexer import DatasheetError, index_datasheet
 from epf.silicon_truth.pdf_normalize import normalize_for_quote_match, verify_quote_on_page
 
@@ -88,8 +90,9 @@ def _verify_pinmap_quote(
         if not blobs.exists(digest):
             return False
         try:
-            index_datasheet(db, blobs, digest)
-        except (BlobError, DatasheetError):
+            inferred_scope = Scope.PROJECT if ".epf" in db.path.parts else Scope.GLOBAL
+            index_datasheet(db, blobs, digest, scope=inferred_scope)
+        except (BlobError, DatasheetError, RuntimeError, ValueError):
             return False
 
     page_row = db.connection.execute(
@@ -112,6 +115,7 @@ register_datasheet_commands(app, part_app)
 register_pinmap_commands(app)
 register_openness_commands(app)
 set_openness_checker(evaluate_part_openness)
+set_openness_policy_validator(get_policy)
 set_pinmap_quote_verifier(_verify_pinmap_quote)
 
 

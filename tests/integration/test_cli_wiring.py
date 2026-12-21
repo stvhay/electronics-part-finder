@@ -584,3 +584,229 @@ def test_f6_f7_f8_f9_regressions(tmp_path: Path) -> None:
                 adapter.get_part("TPS62840DLCR")
         finally:
             adapter.close()
+
+
+def test_glue_r2_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    epf_home, _ = _setup_env(monkeypatch, tmp_path)
+
+    # P1-1: short 429 near UTC midnight rolls over to full daily quota once midnight passes,
+    # while mid-day burst cooldown preserves remaining_day until midnight.
+    with Database(tmp_path / "quota_midnight.sqlite") as db:
+        db.migrate()
+        clock = [datetime(2026, 12, 20, 23, 59, 40, tzinfo=UTC)]
+        budgeter = RateLimitBudgeter(db, clock=lambda: clock[0])
+        budgeter.record_response(
+            DIGIKEY_PROVIDER,
+            200,
+            {"x-ratelimit-limit": "1000", "x-ratelimit-remaining": "60"},
+        )
+        clock[0] = datetime(2026, 12, 20, 23, 59, 50, tzinfo=UTC)
+        budgeter.record_response(
+            DIGIKEY_PROVIDER,
+            429,
+            {
+                "x-ratelimit-limit": "1000",
+                "x-ratelimit-remaining": "30",
+                "x-burstlimit-limit": "60",
+                "x-burstlimit-remaining": "0",
+                "retry-after": "30",
+            },
+        )
+        for check_dt in (
+            datetime(2026, 12, 21, 0, 0, 25, tzinfo=UTC),
+            datetime(2027, 1, 15, 12, 0, 0, tzinfo=UTC),
+        ):
+            clock[0] = check_dt
+            status = budgeter.get_status(DIGIKEY_PROVIDER)
+            assert status.remaining_day == 1000
+            budgeter.check_before_request(DIGIKEY_PROVIDER)
+
+        # Mid-day burst preserves remaining_day until midnight, then resets after midnight.
+        clock[0] = datetime(2027, 1, 16, 12, 0, 0, tzinfo=UTC)
+        budgeter.record_response(
+            DIGIKEY_PROVIDER,
+            200,
+            {"x-ratelimit-limit": "1000", "x-ratelimit-remaining": "10"},
+        )
+        budgeter.record_response(DIGIKEY_PROVIDER, 429, {"retry-after": "30"})
+        clock[0] = datetime(2027, 1, 16, 12, 0, 31, tzinfo=UTC)
+        assert budgeter.get_status(DIGIKEY_PROVIDER).remaining_day == 10
+        with pytest.raises(QuotaExhaustedError):
+            budgeter.check_before_request(DIGIKEY_PROVIDER)
+        clock[0] = datetime(2027, 1, 17, 0, 0, 1, tzinfo=UTC)
+        assert budgeter.get_status(DIGIKEY_PROVIDER).remaining_day == 1000
+        budgeter.check_before_request(DIGIKEY_PROVIDER)
+
+    # P1-2: non-media parts mentioning "display"/"camera" in description stay PASS,
+    # while real V4L2 camera under unrecognized category "acme" still returns FAIL.
+    linux_dir = tmp_path / "linux_p12"
+    (linux_dir / "drivers/regulator").mkdir(parents=True)
+    (linux_dir / "drivers/regulator/tps65132.c").write_text(
+        "static const struct of_device_id tps65132_dt[] = {\n"
+        '    { .compatible = "ti,tps65132" },\n'
+        "};\n",
+        encoding="utf-8",
+    )
+    (linux_dir / "drivers/usb/typec").mkdir(parents=True)
+    (linux_dir / "drivers/usb/typec/tps6598x.c").write_text(
+        "static const struct of_device_id tps6598x_dt[] = {\n"
+        '    { .compatible = "ti,tps6598x" },\n'
+        "};\n",
+        encoding="utf-8",
+    )
+    (linux_dir / "drivers/media/i2c").mkdir(parents=True)
+    (linux_dir / "drivers/media/i2c/barecam.c").write_text(
+        "static const struct of_device_id barecam_dt[] = {\n"
+        '    { .compatible = "omnivision,barecam" },\n'
+        "};\n",
+        encoding="utf-8",
+    )
+    openness_db = epf_home / "openness" / "upstream.sqlite"
+    with OpennessStore(openness_db) as store:
+        index_linux_tree(linux_dir, LINUX_SHA, store)
+        pmic_res = check_openness(
+            "tps65132",
+            store=store,
+            category="pmic",
+            description="Dual-output bias supply for AMOLED display panels",
+            policy="open-phone-strict",
+        )
+        assert pmic_res.verdict.value == "PASS"
+        usb_res = check_openness(
+            "tps6598x",
+            store=store,
+            category="usb_typec",
+            description="USB Type-C controller for camera dock",
+            policy="open-phone-strict",
+        )
+        assert usb_res.verdict.value == "PASS"
+        cam_res = check_openness(
+            "barecam",
+            store=store,
+            category="acme",
+            policy="open-phone-strict",
+        )
+        assert cam_res.verdict.value == "FAIL"
+
+    # P3-1: invalid --openness policy exits 2 even when KB is completely empty.
+    empty_bad = runner.invoke(
+        app,
+        ["search", "anything", "--source", "local", "--openness", "bogus-policy", "--json"],
+    )
+    assert empty_bad.exit_code == int(ExitCode.USAGE_ERROR), empty_bad.output
+    assert "Traceback" not in empty_bad.output
+    assert orjson.loads(empty_bad.output)["ok"] is False
+
+    # P2-1: corrupt %PDF- body referenced by pinmap put demotes cleanly with no traceback.
+    bad_pdf = tmp_path / "corrupt_body.pdf"
+    bad_pdf.write_bytes(b"%PDF-1.4\ngarbage-body-not-a-valid-pdf")
+    fetch_bad = runner.invoke(app, ["datasheet", "fetch", str(bad_pdf), "--json"])
+    assert fetch_bad.exit_code == 0, fetch_bad.output
+    bad_sha = orjson.loads(fetch_bad.output)["data"]["sha256"]
+    bad_pm = tmp_path / "bad_pdf_pm.json"
+    bad_pm.write_text(
+        json.dumps(
+            {
+                "pins": [
+                    {
+                        "pin_number": "1",
+                        "pin_name": "VDD",
+                        "source_doc_sha256": bad_sha,
+                        "pdf_page": 1,
+                        "verbatim_quote": "Pin 1 VDD 1.8V Power Supply Input",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    put_bad = runner.invoke(
+        app,
+        [
+            "pinmap",
+            "put",
+            "acme:BADPDF",
+            "--package",
+            "SOT-23-1",
+            "--file",
+            str(bad_pm),
+            "--json",
+        ],
+    )
+    assert put_bad.exit_code == 0, put_bad.output
+    assert "Traceback" not in put_bad.output
+    assert (
+        orjson.loads(put_bad.output)["data"]["pinmap"]["primary_source_tier"]
+        == "datasheet_llm_unverified"
+    )
+
+    # P2-2: auto-indexing a project-scoped PDF during pinmap put --scope project records
+    # scope="project" in .epf/local.sqlite and never creates global kb.sqlite.
+    fresh_home = tmp_path / "fresh_home"
+    monkeypatch.setenv("EPF_HOME", str(fresh_home))
+    proj_root = tmp_path / "proj_p22"
+    proj_root.mkdir()
+    proj_pdf = tmp_path / "nda_auto.pdf"
+    proj_pdf.write_bytes(_new_pdf("Pin 1 VIN_NDA 3.3V Regulated Input"))
+    fetch_proj = runner.invoke(
+        app,
+        [
+            "datasheet",
+            "fetch",
+            str(proj_pdf),
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert fetch_proj.exit_code == 0, fetch_proj.output
+    proj_sha = orjson.loads(fetch_proj.output)["data"]["sha256"]
+    proj_pm = tmp_path / "proj_pm.json"
+    proj_pm.write_text(
+        json.dumps(
+            {
+                "pins": [
+                    {
+                        "pin_number": "1",
+                        "pin_name": "VIN_NDA",
+                        "direction": "power_in",
+                        "source_doc_sha256": proj_sha,
+                        "pdf_page": 1,
+                        "verbatim_quote": "Pin 1 VIN_NDA 3.3V Regulated Input",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    put_proj = runner.invoke(
+        app,
+        [
+            "pinmap",
+            "put",
+            "nda:AUTOPDF",
+            "--package",
+            "QFN-1",
+            "--file",
+            str(proj_pm),
+            "--scope",
+            "project",
+            "--project-root",
+            str(proj_root),
+            "--json",
+        ],
+    )
+    assert put_proj.exit_code == 0, put_proj.output
+    assert (
+        orjson.loads(put_proj.output)["data"]["pinmap"]["primary_source_tier"]
+        == "datasheet_verified"
+    )
+    assert not (fresh_home / "kb.sqlite").exists()
+    with Database(proj_root / ".epf" / "local.sqlite", read_only=True) as proj_db:
+        row = proj_db.connection.execute(
+            "SELECT scope FROM datasheet_documents WHERE sha256 = ?",
+            (proj_sha,),
+        ).fetchone()
+        assert row is not None and row["scope"] == "project"

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
@@ -51,14 +51,31 @@ part_app = typer.Typer(
     no_args_is_help=True,
 )
 
-# Optional hook registered by coordinator after merging epf.openness.gate.
+# Optional hooks registered by coordinator after merging epf.openness.gate.
 _OPENNESS_CHECKER: OpennessChecker | None = None
+_OPENNESS_POLICY_VALIDATOR: Callable[[str], Any] | None = None
+_DEFAULT_OPENNESS_POLICIES = frozenset(
+    {
+        "open-phone-strict",
+        "strict",
+        "open-phone-pragmatic",
+        "pragmatic",
+        "embedded-zephyr",
+        "zephyr",
+    }
+)
 
 
 def set_openness_checker(checker: OpennessChecker | None) -> None:
     """Register an optional openness checker callback for ``epf search --openness``."""
     global _OPENNESS_CHECKER
     _OPENNESS_CHECKER = checker
+
+
+def set_openness_policy_validator(validator: Callable[[str], Any] | None) -> None:
+    """Register an optional policy validator for eager ``epf search --openness`` checks."""
+    global _OPENNESS_POLICY_VALIDATOR
+    _OPENNESS_POLICY_VALIDATOR = validator
 
 
 def _resolve_json_output(*, json_flag: bool, fmt: str | None, started: float, title: str) -> bool:
@@ -380,6 +397,28 @@ def search_command(
         )
         return
 
+    if openness is not None:
+        try:
+            if _OPENNESS_POLICY_VALIDATOR is not None:
+                _OPENNESS_POLICY_VALIDATOR(openness)
+            elif openness.strip().lower() not in _DEFAULT_OPENNESS_POLICIES:
+                valid = ", ".join(sorted(_DEFAULT_OPENNESS_POLICIES))
+                raise ValueError(
+                    f"Unknown openness policy {openness!r}; expected one of: {valid}"
+                )
+        except ValueError as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            emit_envelope(
+                {"error": str(exc)},
+                ok=False,
+                warnings=[str(exc)],
+                meta=EnvelopeMeta(timing_ms=elapsed_ms),
+                json_output=json_out,
+                title=title,
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+            return
+
     cfg, epf_home, global_db_path, project_db_path = _load_runtime_context(
         started=started, json_out=json_out, title=title
     )
@@ -420,18 +459,6 @@ def search_command(
                     provider.close()
                 if project_db is not None:
                     project_db.close()
-    except ValueError as exc:
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        emit_envelope(
-            {"error": str(exc)},
-            ok=False,
-            warnings=[str(exc)],
-            meta=EnvelopeMeta(timing_ms=elapsed_ms),
-            json_output=json_out,
-            title=title,
-            exit_code=ExitCode.USAGE_ERROR,
-        )
-        return
     except MissingCredentialsError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         emit_envelope(
@@ -609,18 +636,6 @@ def part_get_command(
                     provider.close()
                 if project_db is not None:
                     project_db.close()
-    except ValueError as exc:
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        emit_envelope(
-            {"error": str(exc)},
-            ok=False,
-            warnings=[str(exc)],
-            meta=EnvelopeMeta(timing_ms=elapsed_ms),
-            json_output=json_out,
-            title=title,
-            exit_code=ExitCode.USAGE_ERROR,
-        )
-        return
     except MissingCredentialsError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         emit_envelope(
@@ -851,18 +866,6 @@ def part_compare_command(
                     provider.close()
                 if project_db is not None:
                     project_db.close()
-    except ValueError as exc:
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        emit_envelope(
-            {"error": str(exc)},
-            ok=False,
-            warnings=[str(exc)],
-            meta=EnvelopeMeta(timing_ms=elapsed_ms),
-            json_output=json_out,
-            title=title,
-            exit_code=ExitCode.USAGE_ERROR,
-        )
-        return
     except MissingCredentialsError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         emit_envelope(
@@ -1039,4 +1042,5 @@ __all__ = [
     "register_sourcing_commands",
     "search_command",
     "set_openness_checker",
+    "set_openness_policy_validator",
 ]
