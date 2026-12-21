@@ -30,6 +30,7 @@ from epf.core.models import (
 )
 from epf.silicon_truth.docling_backend import DoclingNotAvailableError
 from epf.silicon_truth.enricher import (
+    DEFAULT_MODELS,
     DEFAULT_RATES_PER_1M,
     EnrichBudget,
     EnricherConfigError,
@@ -1257,6 +1258,22 @@ def spec_enrich_cmd(
         int,
         typer.Option("--max-tokens", min=0, help="Hard total token cap for this batch."),
     ] = 100_000,
+    input_cost_per_1m: Annotated[
+        float | None,
+        typer.Option(
+            "--input-cost-per-1m",
+            min=0.0,
+            help="USD cost per 1M input tokens (required when --model overrides the default).",
+        ),
+    ] = None,
+    output_cost_per_1m: Annotated[
+        float | None,
+        typer.Option(
+            "--output-cost-per-1m",
+            min=0.0,
+            help="USD cost per 1M output tokens (required when --model overrides the default).",
+        ),
+    ] = None,
     allow_remote_nda: Annotated[
         bool,
         typer.Option(
@@ -1315,6 +1332,26 @@ def spec_enrich_cmd(
             json_out=json_out,
             title=title,
             exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
+
+    default_model = DEFAULT_MODELS[eff_provider]
+    model_name = model.strip() if model is not None else ""
+    custom_model = bool(model_name) and model_name != default_model
+    if (
+        custom_model
+        and eff_provider != EnricherProvider.LOCAL
+        and (input_cost_per_1m is None or output_cost_per_1m is None)
+    ):
+        _fail(
+            f"Custom --model {model_name!r} differs from default {default_model!r} for "
+            f"provider {eff_provider.value!r}. Pass both --input-cost-per-1m and "
+            "--output-cost-per-1m.",
+            started=started,
+            json_out=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+            code="CUSTOM_MODEL_RATES_REQUIRED",
         )
         return
 
@@ -1432,7 +1469,12 @@ def spec_enrich_cmd(
         if eff_db is None or eff_blobs is None:
             raise ValueError("Target database/BlobStore is not initialized.")
 
-        in_rate, out_rate = DEFAULT_RATES_PER_1M[eff_provider]
+        default_in_rate, default_out_rate = DEFAULT_RATES_PER_1M[eff_provider]
+        if eff_provider == EnricherProvider.LOCAL:
+            in_rate, out_rate = (0.0, 0.0)
+        else:
+            in_rate = input_cost_per_1m if input_cost_per_1m is not None else default_in_rate
+            out_rate = output_cost_per_1m if output_cost_per_1m is not None else default_out_rate
         budget = EnrichBudget(
             max_cost_usd=max_cost_usd,
             max_tokens=max_tokens,

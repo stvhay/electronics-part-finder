@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
@@ -29,6 +30,7 @@ from epf.silicon_truth.specs import (
     SpecPutResult,
     SpecService,
     SpecVerificationError,
+    _infer_db_scope,
 )
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -175,18 +177,37 @@ def validate_endpoint_url(endpoint: str) -> tuple[str, str]:
     except ValueError as exc:
         raise EnricherConfigError(f"Invalid LLM endpoint URL: {exc}") from None
 
+    try:
+        httpx_url = httpx.URL(raw)
+    except httpx.InvalidURL as exc:
+        raise EnricherConfigError(f"Invalid LLM endpoint URL: {exc}") from None
+
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         raise EnricherConfigError(
             f"Unsupported LLM endpoint scheme {parsed.scheme!r}; only http and https are allowed."
         )
+    if httpx_url.scheme.lower() not in {"http", "https"}:
+        raise EnricherConfigError(
+            f"Unsupported LLM endpoint scheme {httpx_url.scheme!r}; "
+            "only http and https are allowed."
+        )
     if parsed.username is not None or parsed.password is not None:
+        raise EnricherConfigError(
+            "Embedded credentials in LLM endpoint URL are forbidden; use EPF_LLM_API_KEY."
+        )
+    if httpx_url.username or httpx_url.password:
         raise EnricherConfigError(
             "Embedded credentials in LLM endpoint URL are forbidden; use EPF_LLM_API_KEY."
         )
     hostname = parsed.hostname
     if not hostname:
         raise EnricherConfigError("LLM endpoint URL must include a hostname.")
+    httpx_host = httpx_url.host.strip("[]").lower()
+    if not httpx_host or httpx_host != hostname.lower():
+        raise EnricherConfigError(
+            "Invalid LLM endpoint URL: inconsistent hostname across URL parsers."
+        )
     return (raw, hostname.lower())
 
 
@@ -213,13 +234,19 @@ def assert_nda_endpoint_allowed(
     provider: EnricherProvider,
     host: str,
     allow_remote_nda: bool,
+    db: Database | None = None,
 ) -> None:
     """Block sending project-scoped/NDA items to non-loopback endpoints unless opted in."""
     if allow_remote_nda:
         return
     if is_loopback_host(host):
         return
-    protected = [item.target for item in items if item.scope == Scope.PROJECT or item.is_custom_nda]
+    is_project_db = db is not None and _infer_db_scope(db) == Scope.PROJECT
+    protected = [
+        item.target
+        for item in items
+        if is_project_db or item.scope == Scope.PROJECT or item.is_custom_nda
+    ]
     if protected:
         joined = ", ".join(protected)
         raise NdaRemoteSendError(
@@ -340,6 +367,64 @@ def _estimate_tokens(
     return (est_in, est_out)
 
 
+def _coerce_token_count(value: Any) -> int:
+    """Safely coerce provider token count to a non-negative int, returning 0 if malformed."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value)) if math.isfinite(value) else 0
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return 0
+        try:
+            return max(0, int(stripped))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _is_valid_token_field(value: Any) -> bool:
+    """Return True if a provider token count field is absent/None or a valid integer."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return False
+        try:
+            int(stripped)
+        except ValueError:
+            return False
+        return True
+    return False
+
+
+def _extract_reported_cost_usd(provider: EnricherProvider, body: dict[str, Any]) -> float | None:
+    """Return provider-reported non-negative finite USD cost (e.g. OpenRouter usage.cost)."""
+    if provider == EnricherProvider.LOCAL:
+        return None
+    usage = body.get("usage")
+    if not isinstance(usage, dict) or "cost" not in usage:
+        return None
+    raw_cost = usage.get("cost")
+    if raw_cost is None or isinstance(raw_cost, bool):
+        return None
+    try:
+        cost = float(raw_cost)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(cost) or cost < 0.0:
+        return None
+    return cost
+
+
 def _build_provider_request(
     *,
     provider: EnricherProvider,
@@ -349,9 +434,11 @@ def _build_provider_request(
     user_prompt: str,
     page_png_b64: dict[int, str],
     secret: SecretValue | None,
+    max_output_tokens: int | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     headers: dict[str, str] = {"Content-Type": "application/json"}
     sorted_imgs = [b64 for _p, b64 in sorted(page_png_b64.items()) if b64]
+    capped_out = max(1, max_output_tokens) if max_output_tokens is not None else None
 
     if provider in (
         EnricherProvider.OPENROUTER,
@@ -380,6 +467,8 @@ def _build_provider_request(
                 {"role": "user", "content": user_content},
             ],
         }
+        if capped_out is not None:
+            payload["max_tokens"] = capped_out
         return (url, headers, payload)
 
     if provider == EnricherProvider.ANTHROPIC:
@@ -396,7 +485,7 @@ def _build_provider_request(
             )
         payload = {
             "model": model,
-            "max_tokens": 4096,
+            "max_tokens": min(4096, capped_out) if capped_out is not None else 4096,
             "temperature": 0,
             "system": system_prompt,
             "messages": [{"role": "user", "content": anth_parts}],
@@ -409,12 +498,91 @@ def _build_provider_request(
     gemini_parts: list[dict[str, Any]] = [{"text": user_prompt}]
     for b64 in sorted_imgs:
         gemini_parts.append({"inline_data": {"mime_type": "image/png", "data": b64}})
+    gen_config: dict[str, Any] = {"temperature": 0, "responseMimeType": "application/json"}
+    if capped_out is not None:
+        gen_config["maxOutputTokens"] = capped_out
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": gemini_parts}],
-        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+        "generationConfig": gen_config,
     }
     return (url, headers, payload)
+
+
+def _validate_provider_response_shape(
+    provider: EnricherProvider,
+    body: dict[str, Any],
+) -> str | None:
+    """Return an error description if ``body`` has malformed container or token-count types."""
+    if provider in (
+        EnricherProvider.OPENROUTER,
+        EnricherProvider.OPENAI,
+        EnricherProvider.LOCAL,
+    ):
+        choices = body.get("choices")
+        if choices is not None:
+            if not isinstance(choices, list):
+                return "Malformed provider response: 'choices' must be a list."
+            if choices:
+                first = choices[0]
+                if not isinstance(first, dict):
+                    return "Malformed provider response: 'choices[0]' must be an object."
+                msg = first.get("message")
+                if msg is not None and not isinstance(msg, dict):
+                    return "Malformed provider response: 'choices[0].message' must be an object."
+        usage = body.get("usage")
+        if usage is not None:
+            if not isinstance(usage, dict):
+                return "Malformed provider response: 'usage' must be an object."
+            for key in ("prompt_tokens", "completion_tokens"):
+                if key in usage and not _is_valid_token_field(usage[key]):
+                    return f"Malformed provider response: 'usage.{key}' must be an integer."
+        return None
+
+    if provider == EnricherProvider.ANTHROPIC:
+        content = body.get("content")
+        if content is not None and not isinstance(content, list):
+            return "Malformed provider response: 'content' must be a list."
+        usage = body.get("usage")
+        if usage is not None:
+            if not isinstance(usage, dict):
+                return "Malformed provider response: 'usage' must be an object."
+            for key in ("input_tokens", "output_tokens"):
+                if key in usage and not _is_valid_token_field(usage[key]):
+                    return f"Malformed provider response: 'usage.{key}' must be an integer."
+        return None
+
+    # EnricherProvider.GEMINI
+    candidates = body.get("candidates")
+    if candidates is not None:
+        if not isinstance(candidates, list):
+            return "Malformed provider response: 'candidates' must be a list."
+        if candidates:
+            first = candidates[0]
+            if not isinstance(first, dict):
+                return "Malformed provider response: 'candidates[0]' must be an object."
+            content_obj = first.get("content")
+            if content_obj is not None:
+                if not isinstance(content_obj, dict):
+                    return "Malformed provider response: 'candidates[0].content' must be an object."
+                parts = content_obj.get("parts")
+                if parts is not None and not isinstance(parts, list):
+                    return (
+                        "Malformed provider response: 'candidates[0].content.parts' must be a list."
+                    )
+    usage_meta = body.get("usageMetadata")
+    if usage_meta is not None:
+        if not isinstance(usage_meta, dict):
+            return "Malformed provider response: 'usageMetadata' must be an object."
+        for key in (
+            "promptTokenCount",
+            "candidatesTokenCount",
+            "thoughtsTokenCount",
+            "totalTokenCount",
+        ):
+            if key in usage_meta and not _is_valid_token_field(usage_meta[key]):
+                return f"Malformed provider response: 'usageMetadata.{key}' must be an integer."
+    return None
 
 
 def _extract_provider_text_and_usage(
@@ -422,52 +590,75 @@ def _extract_provider_text_and_usage(
     body: dict[str, Any],
 ) -> tuple[str, int, int]:
     """Extract raw assistant text and ``(input_tokens, output_tokens)`` from provider JSON."""
+    if not isinstance(body, dict):
+        return ("", 0, 0)
+
     if provider in (
         EnricherProvider.OPENROUTER,
         EnricherProvider.OPENAI,
         EnricherProvider.LOCAL,
     ):
-        choices = body.get("choices") or []
+        choices = body.get("choices")
         text = ""
-        if choices and isinstance(choices[0], dict):
-            msg = choices[0].get("message") or {}
-            raw_content = msg.get("content", "")
-            if isinstance(raw_content, str):
-                text = raw_content
-            elif isinstance(raw_content, list):
-                text = "".join(
-                    str(part.get("text", ""))
-                    for part in raw_content
-                    if isinstance(part, dict) and part.get("type") == "text"
-                )
-        usage = body.get("usage") or {}
-        in_tok = int(usage.get("prompt_tokens", 0) or 0)
-        out_tok = int(usage.get("completion_tokens", 0) or 0)
-        return (text, max(0, in_tok), max(0, out_tok))
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message")
+            if isinstance(msg, dict):
+                raw_content = msg.get("content", "")
+                if isinstance(raw_content, str):
+                    text = raw_content
+                elif isinstance(raw_content, list):
+                    text = "".join(
+                        str(part.get("text", ""))
+                        for part in raw_content
+                        if isinstance(part, dict) and part.get("type") == "text"
+                    )
+        usage = body.get("usage")
+        if isinstance(usage, dict):
+            in_tok = _coerce_token_count(usage.get("prompt_tokens"))
+            out_tok = _coerce_token_count(usage.get("completion_tokens"))
+        else:
+            in_tok, out_tok = (0, 0)
+        return (text, in_tok, out_tok)
 
     if provider == EnricherProvider.ANTHROPIC:
-        content = body.get("content") or []
-        text = "".join(
-            str(block.get("text", ""))
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
-        )
-        usage = body.get("usage") or {}
-        in_tok = int(usage.get("input_tokens", 0) or 0)
-        out_tok = int(usage.get("output_tokens", 0) or 0)
-        return (text, max(0, in_tok), max(0, out_tok))
+        content = body.get("content")
+        text = ""
+        if isinstance(content, list):
+            text = "".join(
+                str(block.get("text", ""))
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+        usage = body.get("usage")
+        if isinstance(usage, dict):
+            in_tok = _coerce_token_count(usage.get("input_tokens"))
+            out_tok = _coerce_token_count(usage.get("output_tokens"))
+        else:
+            in_tok, out_tok = (0, 0)
+        return (text, in_tok, out_tok)
 
     # EnricherProvider.GEMINI
-    candidates = body.get("candidates") or []
+    candidates = body.get("candidates")
     text = ""
-    if candidates and isinstance(candidates[0], dict):
-        content_obj = candidates[0].get("content") or {}
-        parts = content_obj.get("parts") or []
-        text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and "text" in p)
-    usage_meta = body.get("usageMetadata") or {}
-    in_tok = int(usage_meta.get("promptTokenCount", 0) or 0)
-    out_tok = int(usage_meta.get("candidatesTokenCount", 0) or 0)
-    return (text, max(0, in_tok), max(0, out_tok))
+    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+        content_obj = candidates[0].get("content")
+        if isinstance(content_obj, dict):
+            parts = content_obj.get("parts")
+            if isinstance(parts, list):
+                text = "".join(
+                    str(p.get("text", "")) for p in parts if isinstance(p, dict) and "text" in p
+                )
+    usage_meta = body.get("usageMetadata")
+    if isinstance(usage_meta, dict):
+        in_tok = _coerce_token_count(usage_meta.get("promptTokenCount"))
+        cand_tok = _coerce_token_count(usage_meta.get("candidatesTokenCount"))
+        thoughts_tok = _coerce_token_count(usage_meta.get("thoughtsTokenCount"))
+        total_tok = _coerce_token_count(usage_meta.get("totalTokenCount"))
+        total_minus_in = max(0, total_tok - in_tok) if total_tok > in_tok else 0
+        out_tok = max(cand_tok + thoughts_tok, total_minus_in)
+    else:
+        in_tok, out_tok = (0, 0)
+    return (text, in_tok, out_tok)
 
 
 def _parse_candidate_claims(raw_text: str) -> tuple[list[EnrichCandidateClaim], list[str]]:
@@ -537,6 +728,23 @@ def _candidate_to_spec_claim(
     )
 
 
+def _extract_physics_violation_attrs(exc: SpecVerificationError) -> set[str]:
+    """Extract all offending attr_keys from a PHYSICS_INVARIANT_VIOLATION error."""
+    raw_violations = exc.details.get("violations")
+    if not isinstance(raw_violations, list):
+        return set()
+    offending: set[str] = set()
+    for violation in raw_violations:
+        if not isinstance(violation, dict):
+            continue
+        attrs = violation.get("attrs")
+        if isinstance(attrs, (list, tuple, set)):
+            for attr in attrs:
+                if isinstance(attr, str) and attr.strip():
+                    offending.add(attr.strip().lower())
+    return offending
+
+
 def _persist_verified_claims(
     claims: list[SpecClaim],
     item: EnrichRequestItem,
@@ -549,54 +757,97 @@ def _persist_verified_claims(
     if not claims:
         return (SpecPutResult(), [])
 
-    try:
-        res = SpecService.put_specs(
-            claims,
-            db=db,
-            blobs=blobs,
-            require_verified=require_verified,
-            category_id=item.category_id,
-            target_scope=item.scope,
-        )
-        return (res, list(res.warnings))
-    except SpecVerificationError as exc:
-        if require_verified or len(claims) == 1:
-            raise
-        # Isolate individual invalid claims so valid sibling claims still pass SpecService.
-        combined_items: list[SpecPutItemResult] = []
-        combined_warnings: list[str] = [f"Batch validation fallback: {exc.code}: {exc.message}"]
-        combined_hints: list[str] = []
-        any_conflict = False
-        for single in claims:
-            try:
-                single_res = SpecService.put_specs(
-                    [single],
-                    db=db,
-                    blobs=blobs,
-                    require_verified=False,
-                    category_id=item.category_id,
-                    target_scope=item.scope,
-                )
-            except SpecVerificationError as item_exc:
+    remaining = list(claims)
+    combined_warnings: list[str] = []
+    max_rounds = len(claims) + 1
+
+    for _round in range(max_rounds):
+        if not remaining:
+            return (SpecPutResult(warnings=combined_warnings), combined_warnings)
+        try:
+            res = SpecService.put_specs(
+                remaining,
+                db=db,
+                blobs=blobs,
+                require_verified=require_verified,
+                category_id=item.category_id,
+                target_scope=item.scope,
+            )
+            all_warnings = [*combined_warnings, *res.warnings]
+            return (
+                SpecPutResult(
+                    items=res.items,
+                    warnings=all_warnings,
+                    enrich_hints=res.enrich_hints,
+                    has_conflicts=res.has_conflicts,
+                ),
+                all_warnings,
+            )
+        except SpecVerificationError as exc:
+            if require_verified:
+                raise
+            if exc.code == "PHYSICS_INVARIANT_VIOLATION":
+                offending_attrs = _extract_physics_violation_attrs(exc)
+                if offending_attrs:
+                    dropped = [c for c in remaining if c.attr_key in offending_attrs]
+                    kept = [c for c in remaining if c.attr_key not in offending_attrs]
+                    if dropped:
+                        combined_warnings.append(
+                            f"Physics invariant drop: {exc.code}: {exc.message}"
+                        )
+                        for bad in dropped:
+                            combined_warnings.append(
+                                f"Rejected candidate claim {bad.attr_key}: "
+                                f"{exc.code}: {exc.message}"
+                            )
+                        remaining = kept
+                        continue
+                # Defensive: refuse to split a batch if violation attrs cannot be isolated.
                 combined_warnings.append(
-                    f"Rejected candidate claim {single.attr_key}: "
-                    f"{item_exc.code}: {item_exc.message}"
+                    f"Rejected candidate batch due to {exc.code}: {exc.message}"
                 )
-                continue
-            combined_items.extend(single_res.items)
-            combined_warnings.extend(single_res.warnings)
-            combined_hints.extend(single_res.enrich_hints)
-            if single_res.has_conflicts:
-                any_conflict = True
-        return (
-            SpecPutResult(
-                items=combined_items,
-                warnings=combined_warnings,
-                enrich_hints=combined_hints,
-                has_conflicts=any_conflict,
-            ),
-            combined_warnings,
-        )
+                return (SpecPutResult(warnings=combined_warnings), combined_warnings)
+
+            if len(remaining) == 1:
+                raise
+
+            # Isolate individual invalid claims for non-physics errors so valid siblings pass.
+            combined_items: list[SpecPutItemResult] = []
+            combined_warnings.append(f"Batch validation fallback: {exc.code}: {exc.message}")
+            combined_hints: list[str] = []
+            any_conflict = False
+            for single in remaining:
+                try:
+                    single_res = SpecService.put_specs(
+                        [single],
+                        db=db,
+                        blobs=blobs,
+                        require_verified=False,
+                        category_id=item.category_id,
+                        target_scope=item.scope,
+                    )
+                except SpecVerificationError as item_exc:
+                    combined_warnings.append(
+                        f"Rejected candidate claim {single.attr_key}: "
+                        f"{item_exc.code}: {item_exc.message}"
+                    )
+                    continue
+                combined_items.extend(single_res.items)
+                combined_warnings.extend(single_res.warnings)
+                combined_hints.extend(single_res.enrich_hints)
+                if single_res.has_conflicts:
+                    any_conflict = True
+            return (
+                SpecPutResult(
+                    items=combined_items,
+                    warnings=combined_warnings,
+                    enrich_hints=combined_hints,
+                    has_conflicts=any_conflict,
+                ),
+                combined_warnings,
+            )
+
+    return (SpecPutResult(warnings=combined_warnings), combined_warnings)
 
 
 def run_enrich_batch(
@@ -628,6 +879,7 @@ def run_enrich_batch(
         provider=provider,
         host=host,
         allow_remote_nda=allow_remote_nda,
+        db=db,
     )
 
     eff_budget = budget if budget is not None else EnrichBudget()
@@ -729,6 +981,9 @@ def run_enrich_batch(
                 continue
 
             assert http_client is not None
+            remaining_for_output = eff_budget.max_tokens - report.tokens_used - est_in
+            max_output_tokens = max(1, remaining_for_output) if eff_budget.max_tokens > 0 else 1
+
             req_url, req_headers, req_payload = _build_provider_request(
                 provider=provider,
                 model=eff_model,
@@ -737,86 +992,46 @@ def run_enrich_batch(
                 user_prompt=user_prompt,
                 page_png_b64=item.page_png_b64,
                 secret=secret,
+                max_output_tokens=max_output_tokens,
             )
 
+            actual_in = 0
+            actual_out = 0
+            actual_cost = 0.0
             try:
                 response = http_client.post(req_url, headers=req_headers, json=req_payload)
                 response.raise_for_status()
                 body = response.json()
-            except httpx.HTTPError as exc:
+                if not isinstance(body, dict):
+                    raise ValueError("LLM response body was not a JSON object.")
+
+                shape_err = _validate_provider_response_shape(provider, body)
+                if shape_err is not None:
+                    raise ValueError(shape_err)
+
+                raw_text, actual_in, actual_out = _extract_provider_text_and_usage(provider, body)
+                if actual_in == 0 and actual_out == 0:
+                    actual_in, actual_out = est_in, est_out
+                reported_cost = _extract_reported_cost_usd(provider, body)
+                actual_cost = (
+                    reported_cost
+                    if reported_cost is not None
+                    else _compute_cost_usd(actual_in, actual_out, eff_budget)
+                )
+                candidates, parse_warnings = _parse_candidate_claims(raw_text)
+                spec_claims = [
+                    _candidate_to_spec_claim(c, item, provider=provider, model=eff_model)
+                    for c in candidates
+                ]
+            except (NdaRemoteSendError, EnricherConfigError, KeyboardInterrupt):
+                raise
+            except Exception as exc:
                 safe_msg = _scrub_secret(str(exc), secret)
-                report.results.append(
-                    EnrichTargetResult(
-                        target=item.target,
-                        subject_key=item.subject_key,
-                        scope=item.scope,
-                        doc_sha256=item.doc_sha256,
-                        status="error",
-                        estimated_input_tokens=est_in,
-                        estimated_output_tokens=est_out,
-                        error=f"LLM HTTP request failed: {safe_msg}",
-                    )
+                err_prefix = (
+                    "LLM HTTP request failed"
+                    if isinstance(exc, httpx.HTTPError)
+                    else "LLM response handling failed"
                 )
-                report.warnings.append(f"LLM HTTP error for {item.target}: {safe_msg}")
-                continue
-            except ValueError as exc:
-                safe_msg = _scrub_secret(str(exc), secret)
-                report.results.append(
-                    EnrichTargetResult(
-                        target=item.target,
-                        subject_key=item.subject_key,
-                        scope=item.scope,
-                        doc_sha256=item.doc_sha256,
-                        status="error",
-                        estimated_input_tokens=est_in,
-                        estimated_output_tokens=est_out,
-                        error=f"Invalid JSON response from LLM: {safe_msg}",
-                    )
-                )
-                continue
-
-            if not isinstance(body, dict):
-                report.results.append(
-                    EnrichTargetResult(
-                        target=item.target,
-                        subject_key=item.subject_key,
-                        scope=item.scope,
-                        doc_sha256=item.doc_sha256,
-                        status="error",
-                        estimated_input_tokens=est_in,
-                        estimated_output_tokens=est_out,
-                        error="LLM response body was not a JSON object.",
-                    )
-                )
-                continue
-
-            raw_text, actual_in, actual_out = _extract_provider_text_and_usage(provider, body)
-            if actual_in == 0 and actual_out == 0:
-                actual_in, actual_out = est_in, est_out
-            actual_cost = _compute_cost_usd(actual_in, actual_out, eff_budget)
-
-            report.input_tokens += actual_in
-            report.output_tokens += actual_out
-            report.tokens_used += actual_in + actual_out
-            report.cost_usd += actual_cost
-
-            candidates, parse_warnings = _parse_candidate_claims(raw_text)
-            spec_claims = [
-                _candidate_to_spec_claim(c, item, provider=provider, model=eff_model)
-                for c in candidates
-            ]
-
-            try:
-                put_result, put_warnings = _persist_verified_claims(
-                    spec_claims,
-                    item,
-                    db=db,
-                    blobs=blobs,
-                    require_verified=require_verified,
-                )
-            except SpecVerificationError as exc:
-                all_warns = [*parse_warnings, f"{exc.code}: {exc.message}"]
-                report.processed_count += 1
                 report.results.append(
                     EnrichTargetResult(
                         target=item.target,
@@ -829,42 +1044,79 @@ def run_enrich_batch(
                         input_tokens=actual_in,
                         output_tokens=actual_out,
                         cost_usd=actual_cost,
-                        claims_extracted=len(candidates),
-                        warnings=all_warns,
-                        error=f"{exc.code}: {exc.message}",
+                        error=f"{err_prefix}: {safe_msg}",
                     )
                 )
-                report.warnings.extend(all_warns)
+                report.warnings.append(f"{err_prefix} for {item.target}: {safe_msg}")
+                report.input_tokens += actual_in
+                report.output_tokens += actual_out
+                report.tokens_used += actual_in + actual_out
+                report.cost_usd += actual_cost
             else:
-                verified_count = sum(
-                    1
-                    for r in put_result.items
-                    if r.promoted_to_verified
-                    and r.claim.source_tier == SourceTier.DATASHEET_VERIFIED
-                )
-                unverified_count = len(put_result.items) - verified_count
-                all_warns = [*parse_warnings, *put_warnings]
-                report.processed_count += 1
-                report.results.append(
-                    EnrichTargetResult(
-                        target=item.target,
-                        subject_key=item.subject_key,
-                        scope=item.scope,
-                        doc_sha256=item.doc_sha256,
-                        status="enriched",
-                        estimated_input_tokens=est_in,
-                        estimated_output_tokens=est_out,
-                        input_tokens=actual_in,
-                        output_tokens=actual_out,
-                        cost_usd=actual_cost,
-                        claims_extracted=len(candidates),
-                        verified_count=verified_count,
-                        unverified_count=unverified_count,
-                        warnings=all_warns,
-                        put_result=put_result,
+                report.input_tokens += actual_in
+                report.output_tokens += actual_out
+                report.tokens_used += actual_in + actual_out
+                report.cost_usd += actual_cost
+
+                try:
+                    put_result, put_warnings = _persist_verified_claims(
+                        spec_claims,
+                        item,
+                        db=db,
+                        blobs=blobs,
+                        require_verified=require_verified,
                     )
-                )
-                report.warnings.extend(all_warns)
+                except SpecVerificationError as exc:
+                    all_warns = [*parse_warnings, f"{exc.code}: {exc.message}"]
+                    report.processed_count += 1
+                    report.results.append(
+                        EnrichTargetResult(
+                            target=item.target,
+                            subject_key=item.subject_key,
+                            scope=item.scope,
+                            doc_sha256=item.doc_sha256,
+                            status="error",
+                            estimated_input_tokens=est_in,
+                            estimated_output_tokens=est_out,
+                            input_tokens=actual_in,
+                            output_tokens=actual_out,
+                            cost_usd=actual_cost,
+                            claims_extracted=len(candidates),
+                            warnings=all_warns,
+                            error=f"{exc.code}: {exc.message}",
+                        )
+                    )
+                    report.warnings.extend(all_warns)
+                else:
+                    verified_count = sum(
+                        1
+                        for r in put_result.items
+                        if r.promoted_to_verified
+                        and r.claim.source_tier == SourceTier.DATASHEET_VERIFIED
+                    )
+                    unverified_count = len(put_result.items) - verified_count
+                    all_warns = [*parse_warnings, *put_warnings]
+                    report.processed_count += 1
+                    report.results.append(
+                        EnrichTargetResult(
+                            target=item.target,
+                            subject_key=item.subject_key,
+                            scope=item.scope,
+                            doc_sha256=item.doc_sha256,
+                            status="enriched",
+                            estimated_input_tokens=est_in,
+                            estimated_output_tokens=est_out,
+                            input_tokens=actual_in,
+                            output_tokens=actual_out,
+                            cost_usd=actual_cost,
+                            claims_extracted=len(candidates),
+                            verified_count=verified_count,
+                            unverified_count=unverified_count,
+                            warnings=all_warns,
+                            put_result=put_result,
+                        )
+                    )
+                    report.warnings.extend(all_warns)
 
             # Post-call actual budget enforcement: preserve current result, halt remaining items.
             if report.tokens_used > eff_budget.max_tokens:

@@ -35,6 +35,7 @@ from epf.silicon_truth.enricher import (
     EnricherProvider,
     EnrichRequestItem,
     NdaRemoteSendError,
+    _extract_provider_text_and_usage,
     is_loopback_host,
     run_enrich_batch,
     validate_endpoint_url,
@@ -727,3 +728,636 @@ def test_cli_spec_enrich_and_slice_table_backend_docling(
     payload = json.loads(r_docling.stdout)
     assert payload["data"]["code"] == "DOCLING_NOT_AVAILABLE"
     assert DOCLING_INSTALL_HINT in payload["data"]["error"]
+
+
+def _make_multipage_pdf(path: Path, page_count: int = 3) -> Path:
+    doc = _new_pdf()
+    for i in range(1, page_count + 1):
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((50, 72), f"Page {i} content\nNo ruled table here", fontsize=11)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def test_p1_1_docling_auto_failure_fallback_and_single_conversion(
+    tmp_path: Path,
+    tmp_blobs: BlobStore,
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pdf_path = _make_multipage_pdf(tmp_path / "three_pages.pdf", page_count=3)
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha)
+
+    # Provide a single-row (fragmented) pdfplumber fallback table so auto triggers Docling
+    # while still having fallback data to retain when Docling crashes.
+    fallback_grid = [
+        ([["Param", "Val"]], [10.0, 20.0, 200.0, 40.0]),
+    ]
+    monkeypatch.setattr(pdf_indexer, "_extract_tables_pdfplumber", lambda _b, _p: fallback_grid)
+    monkeypatch.setattr(pdf_indexer, "_extract_tables_pymupdf", lambda _b, _p: [])
+
+    avail_calls = 0
+
+    def _count_avail() -> bool:
+        nonlocal avail_calls
+        avail_calls += 1
+        return True
+
+    convert_calls = 0
+
+    class _CrashingConverter:
+        def convert(self, _path: str) -> Any:
+            nonlocal convert_calls
+            convert_calls += 1
+            raise RuntimeError("docling boom")
+
+    fake_pkg = types.ModuleType("docling")
+    fake_mod = types.ModuleType("docling.document_converter")
+    fake_mod.DocumentConverter = _CrashingConverter  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "docling", fake_pkg)
+    monkeypatch.setitem(sys.modules, "docling.document_converter", fake_mod)
+    monkeypatch.setattr(pdf_indexer, "is_docling_available", _count_avail)
+
+    # (a) auto mode catches RuntimeError, retains fallback tables, and records warning.
+    warns: list[str] = []
+    tables = extract_page_tables(
+        tmp_blobs,
+        tmp_db,
+        sha,
+        [1, 2, 3],
+        force_refresh=True,
+        table_backend="auto",
+        warnings_out=warns,
+    )
+    assert len(tables) == 3
+    assert all(t.extractor == "pdfplumber" for t in tables)
+    assert len(warns) == 1
+    assert "docling boom" in warns[0]
+    assert avail_calls == 1
+    assert convert_calls == 1
+
+    # Also verify slice_datasheet surfaces the warning in DatasheetSlice.warnings.
+    sliced = slice_datasheet(
+        tmp_db, tmp_blobs, sha, [1, 2, 3], render_png=False, table_backend="auto"
+    )
+    # Cached fallback tables returned without re-invoking Docling.
+    assert len(sliced.pages) == 3
+
+    # (b) auto mode with Docling missing succeeds cleanly.
+    monkeypatch.setattr(pdf_indexer, "is_docling_available", lambda: False)
+    missing_tables = extract_page_tables(
+        tmp_blobs, tmp_db, sha, [1, 2, 3], force_refresh=True, table_backend="auto"
+    )
+    assert len(missing_tables) == 3
+    assert all(t.extractor == "pdfplumber" for t in missing_tables)
+
+    # (c) explicit docling backend propagates RuntimeError.
+    with pytest.raises(RuntimeError, match="docling boom"):
+        extract_page_tables(
+            tmp_blobs, tmp_db, sha, [1], force_refresh=True, table_backend="docling"
+        )
+
+    # (d) 3-page auto slice invokes Docling converter and is_docling_available at most once.
+    avail_calls = 0
+    convert_calls = 0
+
+    class _CountingCell:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class _CountingData:
+        def __init__(self, grid: list[list[str]]) -> None:
+            self.grid = [[_CountingCell(c) for c in row] for row in grid]
+
+    class _CountingProv:
+        def __init__(self, page_no: int) -> None:
+            self.page_no = page_no
+            self.bbox = None
+
+    class _CountingTable:
+        def __init__(self, page_no: int, label: str) -> None:
+            self.prov = [_CountingProv(page_no)]
+            self.data = _CountingData([["Parameter", "Value"], [label, "10"], ["Extra", "20"]])
+
+    class _CountingDoc:
+        def __init__(self) -> None:
+            self.tables = [_CountingTable(1, "A"), _CountingTable(2, "B"), _CountingTable(3, "C")]
+
+    class _CountingResult:
+        document = _CountingDoc()
+
+    class _CountingConverter:
+        def convert(self, _path: str) -> _CountingResult:
+            nonlocal convert_calls
+            convert_calls += 1
+            return _CountingResult()
+
+    fake_mod.DocumentConverter = _CountingConverter  # type: ignore[attr-defined]
+    monkeypatch.setattr(pdf_indexer, "is_docling_available", _count_avail)
+
+    # Clear cached tables via force_refresh first, then slice with a fresh DB check.
+    extracted = extract_page_tables(
+        tmp_blobs, tmp_db, sha, [1, 2, 3], force_refresh=True, table_backend="auto"
+    )
+    assert avail_calls == 1
+    assert convert_calls == 1
+    assert [t.page_num for t in extracted] == [1, 2, 3]
+    assert all(t.extractor == "docling" for t in extracted)
+
+    # Verify slice_datasheet surfaces warning on uncached failure too.
+    fake_mod.DocumentConverter = _CrashingConverter  # type: ignore[attr-defined]
+    tmp_db.connection.execute("DELETE FROM datasheet_tables WHERE doc_sha256 = ?", (sha,))
+    sliced_warn = slice_datasheet(
+        tmp_db, tmp_blobs, sha, [1, 2, 3], render_png=False, table_backend="auto"
+    )
+    assert any("docling boom" in w for w in sliced_warn.warnings)
+
+
+@pytest.mark.parametrize(
+    "bad_body",
+    [
+        {
+            "choices": [{"message": {"content": "[]"}}],
+            "usage": {"prompt_tokens": "n/a", "completion_tokens": 10},
+        },
+        {
+            "choices": [{"message": "oops"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        },
+        {
+            "choices": [{"message": {"content": "[]"}}],
+            "usage": [1],
+        },
+    ],
+)
+def test_p1_2_malformed_provider_json_does_not_abort_batch(
+    tmp_path: Path,
+    tmp_db: Database,
+    tmp_blobs: BlobStore,
+    bad_body: dict[str, Any],
+) -> None:
+    pdf_path = _make_mosfet_pdf(tmp_path / "malformed.pdf")
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha, subject_key="vishay:M1")
+
+    call_idx = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return _openai_response([_sample_verified_and_unverified_claims()[0]])
+        return httpx.Response(200, json=bad_body)
+
+    items = [
+        EnrichRequestItem(
+            target="M1",
+            subject_key="vishay:M1",
+            attr_keys=["rds_on_ohm"],
+            doc_sha256=sha,
+            page_nums=[1],
+        ),
+        EnrichRequestItem(
+            target="M2",
+            subject_key="vishay:M2",
+            attr_keys=["rds_on_ohm"],
+            doc_sha256=sha,
+            page_nums=[1],
+        ),
+    ]
+    report = run_enrich_batch(
+        items,
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        environ={"EPF_LLM_API_KEY": "sk-secret-xyz"},
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert [r.status for r in report.results] == ["enriched", "error"]
+    assert report.processed_count == 1
+    assert report.tokens_used > 0
+    assert report.results[1].error is not None
+    assert "sk-secret-xyz" not in report.model_dump_json()
+
+    # Direct extraction helper safely coerces malformed containers/tokens without raising.
+    text, in_tok, out_tok = _extract_provider_text_and_usage(EnricherProvider.OPENAI, bad_body)
+    assert isinstance(text, str)
+    assert isinstance(in_tok, int) and in_tok >= 0
+    assert isinstance(out_tok, int) and out_tok >= 0
+
+
+def test_p1_2_invalid_url_backslash_tab_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for bad_url in (
+        "http://127.0.0.1:80\\evil.com/",
+        "http://127.0.0.1\t:80/v1/chat/completions",
+    ):
+        with pytest.raises(EnricherConfigError):
+            validate_endpoint_url(bad_url)
+
+    epf_home = tmp_path / "epf_home_url"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    test_app = typer.Typer()
+    part_app = typer.Typer()
+    test_app.add_typer(part_app, name="part")
+    register_datasheet_commands(test_app, part_app)
+    runner = CliRunner()
+
+    pdf_path = _make_mosfet_pdf(tmp_path / "url.pdf")
+    with Database(epf_home / "kb.sqlite") as db:
+        db.migrate()
+        db.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="vishay",
+                manufacturer_display="Vishay",
+                mpn_norm="URLPART",
+                mpn_display="URLPART",
+                base_electrical_key="vishay:URLPART",
+                category="mosfets_bjts",
+            )
+        )
+    assert (
+        runner.invoke(
+            test_app, ["datasheet", "fetch", str(pdf_path), "--mpn", "URLPART", "--json"]
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(test_app, ["datasheet", "index", "URLPART", "--json"]).exit_code == 0
+
+    r_bad = runner.invoke(
+        test_app,
+        [
+            "spec",
+            "enrich",
+            "URLPART",
+            "--auto-enrich",
+            "--provider",
+            "local",
+            "--endpoint",
+            "http://127.0.0.1:80\\evil.com/",
+            "--json",
+        ],
+    )
+    assert r_bad.exit_code == 4
+    assert json.loads(r_bad.stdout)["data"]["code"] == "ENRICHER_CONFIG_ERROR"
+
+
+def test_p1_3_gemini_thinking_tokens_openrouter_cost_and_output_cap(
+    tmp_path: Path, tmp_db: Database, tmp_blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = _make_mosfet_pdf(tmp_path / "billing.pdf")
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha, subject_key="vishay:BILL1")
+
+    # 1. Gemini thoughtsTokenCount=20000 triggers TOKEN_CAP_EXCEEDED.
+    def gemini_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "[]"}]}}],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 50,
+                    "thoughtsTokenCount": 20_000,
+                },
+            },
+        )
+
+    item = EnrichRequestItem(
+        target="BILL1",
+        subject_key="vishay:BILL1",
+        attr_keys=["rds_on_ohm"],
+        doc_sha256=sha,
+        page_nums=[1],
+    )
+    gem_report = run_enrich_batch(
+        [item, item.model_copy(update={"target": "BILL2", "subject_key": "vishay:BILL2"})],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.GEMINI,
+        budget=EnrichBudget(max_cost_usd=10.0, max_tokens=5_000),
+        environ={"EPF_LLM_API_KEY": "sk-gem"},
+        transport=httpx.MockTransport(gemini_handler),
+    )
+    assert gem_report.output_tokens == 20_050
+    assert gem_report.tokens_used == 20_150
+    assert gem_report.halted is True
+    assert gem_report.halted_reason == "TOKEN_CAP_EXCEEDED"
+    assert gem_report.skipped_count == 1
+
+    # 2. OpenRouter usage.cost is honored directly.
+    def openrouter_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "[]"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.042},
+            },
+        )
+
+    or_report = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENROUTER,
+        budget=EnrichBudget(
+            max_cost_usd=1.0,
+            max_tokens=50_000,
+            estimated_input_cost_per_1m=100.0,
+            estimated_output_cost_per_1m=100.0,
+        ),
+        environ={"EPF_LLM_API_KEY": "sk-or"},
+        transport=httpx.MockTransport(openrouter_handler),
+    )
+    assert or_report.cost_usd == pytest.approx(0.042)
+
+    # 3. Every provider request body includes max-output field capped to remaining budget.
+    provider_field_checks: tuple[tuple[EnricherProvider, Any], ...] = (
+        (EnricherProvider.OPENAI, lambda p: p["max_tokens"]),
+        (EnricherProvider.OPENROUTER, lambda p: p["max_tokens"]),
+        (EnricherProvider.LOCAL, lambda p: p["max_tokens"]),
+        (EnricherProvider.ANTHROPIC, lambda p: p["max_tokens"]),
+        (EnricherProvider.GEMINI, lambda p: p["generationConfig"]["maxOutputTokens"]),
+    )
+    for prov, field_check in provider_field_checks:
+        captured: list[dict[str, Any]] = []
+
+        def cap_handler(
+            req: httpx.Request,
+            _p: EnricherProvider = prov,
+            _cap: list[dict[str, Any]] = captured,
+        ) -> httpx.Response:
+            _cap.append(json.loads(req.content.decode("utf-8")))
+            if _p == EnricherProvider.ANTHROPIC:
+                return _anthropic_response([], input_tokens=50, output_tokens=20)
+            if _p == EnricherProvider.GEMINI:
+                return _gemini_response([], prompt_tokens=50, cand_tokens=20)
+            return _openai_response([], prompt_tokens=50, comp_tokens=20)
+
+        rep = run_enrich_batch(
+            [item],
+            db=tmp_db,
+            blobs=tmp_blobs,
+            provider=prov,
+            budget=EnrichBudget(max_cost_usd=10.0, max_tokens=1_000),
+            environ={} if prov == EnricherProvider.LOCAL else {"EPF_LLM_API_KEY": "sk-cap"},
+            transport=httpx.MockTransport(cap_handler),
+        )
+        assert len(captured) == 1
+        sent_cap = field_check(captured[0])
+        assert isinstance(sent_cap, int)
+        est_in = rep.results[0].estimated_input_tokens
+        assert 1 <= sent_cap <= 1_000 - est_in
+
+    # 4. Custom --model without explicit rates exits 2 on CLI.
+    epf_home = tmp_path / "epf_home_rates"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    test_app = typer.Typer()
+    part_app = typer.Typer()
+    test_app.add_typer(part_app, name="part")
+    register_datasheet_commands(test_app, part_app)
+    runner = CliRunner()
+
+    with Database(epf_home / "kb.sqlite") as db:
+        db.migrate()
+        db.upsert_part(
+            CanonicalPart(
+                manufacturer_norm="vishay",
+                manufacturer_display="Vishay",
+                mpn_norm="RATEPART",
+                mpn_display="RATEPART",
+                base_electrical_key="vishay:RATEPART",
+                category="mosfets_bjts",
+            )
+        )
+    assert (
+        runner.invoke(
+            test_app, ["datasheet", "fetch", str(pdf_path), "--mpn", "RATEPART", "--json"]
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(test_app, ["datasheet", "index", "RATEPART", "--json"]).exit_code == 0
+
+    r_missing_rates = runner.invoke(
+        test_app,
+        [
+            "spec",
+            "enrich",
+            "RATEPART",
+            "--dry-run",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o-custom",
+            "--json",
+        ],
+    )
+    assert r_missing_rates.exit_code == 2
+    assert json.loads(r_missing_rates.stdout)["data"]["code"] == "CUSTOM_MODEL_RATES_REQUIRED"
+
+    r_with_rates = runner.invoke(
+        test_app,
+        [
+            "spec",
+            "enrich",
+            "RATEPART",
+            "--dry-run",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o-custom",
+            "--input-cost-per-1m",
+            "2.5",
+            "--output-cost-per-1m",
+            "10.0",
+            "--json",
+        ],
+    )
+    assert r_with_rates.exit_code == 0, r_with_rates.stdout
+
+
+def test_p1_4_physics_invariant_drops_entire_pair_keeps_unrelated_siblings(
+    tmp_path: Path, tmp_db: Database, tmp_blobs: BlobStore
+) -> None:
+    page_text = (
+        "Electrical Characteristics\n"
+        "RDS(on) VGS = 1.8 V, ID = 1.0 A: 18 mohm max\n"
+        "Operating temperature -40 C to +150 C\n"
+    )
+    pdf_path = _make_mosfet_pdf(tmp_path / "phys.pdf", page_text=page_text)
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha, subject_key="vishay:PHYS1")
+
+    bad_pair_claims = [
+        {
+            "attr_key": "temp_min_c",
+            "value_type": "scalar",
+            "value_json": {"value": 150.0, "unit": "C"},
+            "conditions_json": {},
+            "page_num": 1,
+            "verbatim_quote": "Operating temperature -40 C to +150 C",
+            "confidence": 0.9,
+        },
+        {
+            "attr_key": "temp_max_c",
+            "value_type": "scalar",
+            "value_json": {"value": -40.0, "unit": "C"},
+            "conditions_json": {},
+            "page_num": 1,
+            "verbatim_quote": "Operating temperature -40 C to +150 C",
+            "confidence": 0.9,
+        },
+        {
+            "attr_key": "rds_on_ohm",
+            "value_type": "scalar",
+            "value_json": {"value": 0.018, "unit": "ohm"},
+            "conditions_json": {"vgs_v": 1.8, "id_a": 1.0},
+            "page_num": 1,
+            "verbatim_quote": "RDS(on) VGS = 1.8 V, ID = 1.0 A: 18 mohm max",
+            "confidence": 0.9,
+        },
+    ]
+
+    item = EnrichRequestItem(
+        target="PHYS1",
+        subject_key="vishay:PHYS1",
+        attr_keys=["temp_min_c", "temp_max_c", "rds_on_ohm"],
+        doc_sha256=sha,
+        page_nums=[1],
+        category_id="mosfets_bjts",
+    )
+    rep_bad = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        environ={"EPF_LLM_API_KEY": "sk-phys"},
+        transport=httpx.MockTransport(lambda _req: _openai_response(bad_pair_claims)),
+    )
+    assert rep_bad.results[0].status == "enriched"
+    groups = SpecService.get_specs("vishay:PHYS1", global_db=tmp_db)
+    stored_attrs = {g.attr_key for g in groups}
+    assert stored_attrs == {"rds_on_ohm"}
+    assert any("temp_min_c" in w for w in rep_bad.results[0].warnings)
+    assert any("temp_max_c" in w for w in rep_bad.results[0].warnings)
+
+    # Subsequent valid quoted pair (-40, 150) succeeds cleanly.
+    good_pair_claims = [
+        {
+            "attr_key": "temp_min_c",
+            "value_type": "scalar",
+            "value_json": {"value": -40.0, "unit": "C"},
+            "conditions_json": {},
+            "page_num": 1,
+            "verbatim_quote": "Operating temperature -40 C to +150 C",
+            "confidence": 0.9,
+        },
+        {
+            "attr_key": "temp_max_c",
+            "value_type": "scalar",
+            "value_json": {"value": 150.0, "unit": "C"},
+            "conditions_json": {},
+            "page_num": 1,
+            "verbatim_quote": "Operating temperature -40 C to +150 C",
+            "confidence": 0.9,
+        },
+    ]
+    rep_good = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        environ={"EPF_LLM_API_KEY": "sk-phys"},
+        transport=httpx.MockTransport(lambda _req: _openai_response(good_pair_claims)),
+    )
+    assert rep_good.results[0].status == "enriched"
+    stored_after = {g.attr_key for g in SpecService.get_specs("vishay:PHYS1", global_db=tmp_db)}
+    assert stored_after == {"rds_on_ohm", "temp_min_c", "temp_max_c"}
+
+    # Single bad physics claim warns and is rejected (not stored).
+    single_bad_item = EnrichRequestItem(
+        target="PHYS2",
+        subject_key="vishay:PHYS2",
+        attr_keys=["rds_on_ohm"],
+        doc_sha256=sha,
+        page_nums=[1],
+    )
+    single_bad_claim = [
+        {
+            "attr_key": "rds_on_ohm",
+            "value_type": "scalar",
+            "value_json": {"value": -1.0, "unit": "ohm"},
+            "conditions_json": {},
+            "page_num": 1,
+            "verbatim_quote": "RDS(on) VGS = 1.8 V, ID = 1.0 A: 18 mohm max",
+            "confidence": 0.9,
+        }
+    ]
+    rep_single = run_enrich_batch(
+        [single_bad_item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        environ={"EPF_LLM_API_KEY": "sk-phys"},
+        transport=httpx.MockTransport(lambda _req: _openai_response(single_bad_claim)),
+    )
+    assert SpecService.get_specs("vishay:PHYS2", global_db=tmp_db) == []
+    assert any("rds_on_ohm" in w for w in rep_single.results[0].warnings)
+
+    # require_verified=True still raises into status="error".
+    rep_strict = run_enrich_batch(
+        [single_bad_item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        require_verified=True,
+        environ={"EPF_LLM_API_KEY": "sk-phys"},
+        transport=httpx.MockTransport(lambda _req: _openai_response(single_bad_claim)),
+    )
+    assert rep_strict.results[0].status == "error"
+    assert rep_strict.results[0].error is not None
+    assert "PHYSICS_INVARIANT_VIOLATION" in rep_strict.results[0].error
+
+
+def test_bonus_project_db_scope_blocks_remote_send_even_with_default_item(
+    tmp_path: Path,
+) -> None:
+    proj_dir = tmp_path / "proj" / ".epf"
+    proj_dir.mkdir(parents=True)
+    proj_blobs = BlobStore(proj_dir / "blobs")
+    pdf_path = _make_mosfet_pdf(tmp_path / "proj_nda.pdf")
+    with Database(proj_dir / "local.sqlite") as proj_db:
+        proj_db.migrate()
+        sha, _, _ = fetch_datasheet(pdf_path, proj_blobs, db=proj_db, scope=Scope.PROJECT)
+        index_datasheet(proj_db, proj_blobs, sha, subject_key="nda:IMPLICIT", scope=Scope.PROJECT)
+
+        called = False
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal called
+            called = True
+            return _openai_response([])
+
+        # Default EnrichRequestItem has scope=GLOBAL and is_custom_nda=False,
+        # yet the project DB path must still trigger NdaRemoteSendError.
+        with pytest.raises(NdaRemoteSendError):
+            run_enrich_batch(
+                [
+                    EnrichRequestItem(
+                        target="IMPLICIT",
+                        subject_key="nda:IMPLICIT",
+                        doc_sha256=sha,
+                        page_nums=[1],
+                    )
+                ],
+                db=proj_db,
+                blobs=proj_blobs,
+                provider=EnricherProvider.OPENAI,
+                environ={"EPF_LLM_API_KEY": "sk-test"},
+                transport=httpx.MockTransport(handler),
+            )
+        assert called is False

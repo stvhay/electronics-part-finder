@@ -136,18 +136,22 @@ def _extract_grid_from_docling_table(table: Any, doc: Any) -> list[list[str]]:
     return []
 
 
-def extract_tables_with_docling(
+def extract_tables_with_docling_pages(
     pdf_bytes: bytes,
     doc_sha256: str,
-    page_num: int,
-) -> list[ExtractedTable]:
-    """Extract tables for ``page_num`` using optional lazy-imported Docling.
+    page_nums: list[int],
+) -> dict[int, list[ExtractedTable]]:
+    """Extract tables across ``page_nums`` with a single lazy-imported Docling conversion.
 
     Raises:
         DoclingNotAvailableError: If ``docling`` is not installed in the active environment.
     """
-    if page_num < 1:
-        raise ValueError(f"page_num must be >= 1, got {page_num}")
+    unique_pages = sorted(set(page_nums))
+    if not unique_pages:
+        raise ValueError("page_nums must not be empty.")
+    for page_num in unique_pages:
+        if page_num < 1:
+            raise ValueError(f"page_num must be >= 1, got {page_num}")
 
     try:
         converter_mod = importlib.import_module("docling.document_converter")
@@ -163,6 +167,9 @@ def extract_tables_with_docling(
 
     from epf.silicon_truth.pdf_indexer import ExtractedTable
 
+    target_set = set(unique_pages)
+    extracted: dict[int, list[ExtractedTable]] = {p: [] for p in unique_pages}
+
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
         tmp.write(pdf_bytes)
         tmp_path = Path(tmp.name)
@@ -173,29 +180,45 @@ def extract_tables_with_docling(
         doc = getattr(conv_result, "document", conv_result)
         raw_tables = getattr(doc, "tables", None) or []
 
-        extracted: list[ExtractedTable] = []
-        table_index = 0
         for raw_tbl in raw_tables:
             pages = _table_page_numbers(raw_tbl)
-            if pages and page_num not in pages:
+            matched_pages = sorted(pages & target_set) if pages else unique_pages
+            if not matched_pages:
                 continue
             grid = _extract_grid_from_docling_table(raw_tbl, doc)
             if not grid:
                 continue
             headers = grid[0]
             rows = grid[1:] if len(grid) > 1 else []
-            extracted.append(
-                ExtractedTable(
-                    doc_sha256=doc_sha256,
-                    page_num=page_num,
-                    table_index=table_index,
-                    extractor="docling",
-                    headers=headers,
-                    rows=rows,
-                    bbox=_table_bbox(raw_tbl),
+            bbox = _table_bbox(raw_tbl)
+            for pnum in matched_pages:
+                page_list = extracted[pnum]
+                page_list.append(
+                    ExtractedTable(
+                        doc_sha256=doc_sha256,
+                        page_num=pnum,
+                        table_index=len(page_list),
+                        extractor="docling",
+                        headers=headers,
+                        rows=rows,
+                        bbox=bbox,
+                    )
                 )
-            )
-            table_index += 1
         return extracted
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def extract_tables_with_docling(
+    pdf_bytes: bytes,
+    doc_sha256: str,
+    page_num: int,
+) -> list[ExtractedTable]:
+    """Extract tables for ``page_num`` using optional lazy-imported Docling.
+
+    Raises:
+        DoclingNotAvailableError: If ``docling`` is not installed in the active environment.
+    """
+    if page_num < 1:
+        raise ValueError(f"page_num must be >= 1, got {page_num}")
+    return extract_tables_with_docling_pages(pdf_bytes, doc_sha256, [page_num])[page_num]
