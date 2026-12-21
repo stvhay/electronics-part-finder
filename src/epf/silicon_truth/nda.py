@@ -201,7 +201,7 @@ def add_custom_part(
 def load_merged_part(
     mpn_or_key: str,
     *,
-    global_db: Database,
+    global_db: Database | None = None,
     project_db: Database | None = None,
 ) -> CanonicalPart | None:
     """Resolve a part by MPN, key, or ID with ``project_local`` taking precedence over global KB."""
@@ -209,7 +209,9 @@ def load_merged_part(
         local = _find_part_in_db(project_db, mpn_or_key)
         if local is not None:
             return local
-    return _find_part_in_db(global_db, mpn_or_key)
+    if global_db is not None:
+        return _find_part_in_db(global_db, mpn_or_key)
+    return None
 
 
 def promote_part(

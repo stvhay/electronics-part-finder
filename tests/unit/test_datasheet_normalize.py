@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pymupdf
 import pytest
 
+from epf.core.models import SourceRef, SourceTier, SpecClaim, ValueType
 from epf.silicon_truth.pdf_normalize import (
     CHAR_MAP,
     CORRUPTED_PDF_CMAP_FLAG,
     QuoteMatchMode,
     detect_corrupted_cmap,
     normalize_for_quote_match,
+    validate_quote_for_claim,
     verify_quote_on_page,
 )
+
+
+def _new_pdf() -> Any:
+    opener: Any = pymupdf.open
+    return opener()
+
+
+def _open_pdf(data: bytes) -> Any:
+    opener: Any = pymupdf.open
+    return opener(stream=data, filetype="pdf")
 
 # 42 realistic semiconductor datasheet (quote, page_text) pairs spanning electrical tables,
 # abs-max ratings, thermal tables, pin descriptions, mechanical notes, footnotes, Unicode
@@ -251,6 +265,14 @@ def test_char_map_covers_required_mappings() -> None:
     assert CHAR_MAP[ord("\u03a9")] == "ohm"
     assert CHAR_MAP[ord("\u2126")] == "ohm"
     assert CHAR_MAP[ord("\u03c9")] == "ohm"
+    assert CHAR_MAP[ord("\uf057")] == "ohm"
+    assert CHAR_MAP[ord("\uf0a3")] == "<="
+    assert CHAR_MAP[ord("\uf0b3")] == ">="
+    assert CHAR_MAP[ord("\uf0b4")] == "x"
+    assert CHAR_MAP[ord("\uf02d")] == "-"
+    assert CHAR_MAP[ord("\u2264")] == "<="
+    assert CHAR_MAP[ord("\u2265")] == ">="
+    assert CHAR_MAP[ord("\u00d7")] == "x"
     assert CHAR_MAP[ord("\uf0b0")] == "deg"
     assert CHAR_MAP[ord("\uf0b1")] == "+-"
     assert CHAR_MAP[ord("\u2013")] == "-"
@@ -348,7 +370,7 @@ def test_verify_quote_flags_corrupted_cmap_on_mismatch() -> None:
 
 def test_synthetic_pdf_roundtrip_normalization() -> None:
     """Verify PyMuPDF extraction + normalize_for_quote_match on a freshly built PDF."""
-    doc = pymupdf.open()
+    doc = _new_pdf()
     page = doc.new_page()
     page.insert_text(
         (50, 72),
@@ -358,10 +380,10 @@ def test_synthetic_pdf_roundtrip_normalization() -> None:
         "JESD22-\nC101 ESD rating",
         fontsize=11,
     )
-    pdf_bytes = doc.tobytes()
+    pdf_bytes = bytes(doc.tobytes())
     doc.close()
 
-    read_doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    read_doc = _open_pdf(pdf_bytes)
     raw_text = str(read_doc[0].get_text("text"))
     read_doc.close()
 
@@ -370,6 +392,105 @@ def test_synthetic_pdf_roundtrip_normalization() -> None:
     res2 = verify_quote_on_page("JESD22-C101 ESD rating", raw_text)
     assert res2.matched is True
     assert normalize_for_quote_match("10 µF  —  1.5 kΩ") == "10 uf - 1.5 kohm"
+
+
+def test_pua_symbol_font_omega_comparisons_multiply_and_minus() -> None:
+    """P2-A5: Windows Symbol-font PUA omega/le/ge/mul/minus and Unicode le/ge/mul normalize."""
+    page_text = (
+        "Electrical Table\n"
+        "RDS(on) \uf0a3 18 m\uf057 at VGS \uf0b3 1.8 V\n"
+        "Package 2.0 \uf0b4 1.25 mm, Temp \uf02d40 \uf0b0C to 125 \uf0b0C"
+    )
+    assert normalize_for_quote_match("18 m\uf057 \u2264 25 m\u03a9") == "18 mohm <= 25 mohm"
+    assert (
+        normalize_for_quote_match("VGS \u2265 1.8 V, 2.0 \u00d7 1.25")
+        == "vgs >= 1.8 v, 2.0 x 1.25"
+    )
+
+    res_rds = verify_quote_on_page("RDS(on) <= 18 mohm at VGS >= 1.8 V", page_text)
+    assert res_rds.matched is True
+    assert res_rds.mode == QuoteMatchMode.NORMALIZED
+
+    res_pkg = verify_quote_on_page("Package 2.0 x 1.25 mm, Temp -40 degC to 125 degC", page_text)
+    assert res_pkg.matched is True
+    assert res_pkg.mode == QuoteMatchMode.NORMALIZED
+
+
+def test_validate_quote_for_claim_substance_and_value_binding() -> None:
+    """P1-A3: validate_quote_for_claim enforces quote substance and value binding."""
+    base_ref = SourceRef(source_doc_sha256="a" * 64, page_num=1)
+
+    scalar_claim = SpecClaim(
+        subject_key="vishay:SI2302",
+        attr_key="rds_on_ohm",
+        value_type=ValueType.SCALAR,
+        value_json={"value": 0.018, "unit": "ohm"},
+        source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+        source_ref=base_ref,
+        extractor_id="agent-tier2",
+    )
+    # 1-char quote fails substance check.
+    ok_short, reason_short = validate_quote_for_claim(scalar_claim, "V")
+    assert ok_short is False
+    assert reason_short is not None and "QUOTE_VALUE_MISMATCH" in reason_short
+
+    # Unit-qualified match passes; bare datasheet table row also passes.
+    assert validate_quote_for_claim(scalar_claim, "RDS(on) VGS = 1.8 V, 18 m\u03a9 max")[0] is True
+    assert validate_quote_for_claim(scalar_claim, "RDS(on) VGS = 1.8 V 18 25")[0] is True
+
+    # Fabricated 0.0005 ohm claim rejected against 18 mOhm quote and bare table row.
+    fabricated = scalar_claim.model_copy(update={"value_json": {"value": 0.0005, "unit": "ohm"}})
+    assert validate_quote_for_claim(fabricated, "RDS(on) VGS = 1.8 V, 18 m\u03a9 max")[0] is False
+    assert validate_quote_for_claim(fabricated, "RDS(on) VGS = 1.8 V 18 25")[0] is False
+
+    # 1000x unit mismatch (18 ohm vs 18 mOhm) rejected when unit is explicit in quote.
+    wrong_scale = scalar_claim.model_copy(update={"value_json": {"value": 18.0, "unit": "ohm"}})
+    assert validate_quote_for_claim(wrong_scale, "RDS(on) VGS = 1.8 V, 18 m\u03a9 max")[0] is False
+
+    # Zero value explicitly requires 0 in quote.
+    zero_claim = scalar_claim.model_copy(
+        update={"attr_key": "v_offset_v", "value_json": {"value": 0.0, "unit": "V"}}
+    )
+    assert validate_quote_for_claim(zero_claim, "Input offset voltage 18 mV max")[0] is False
+    assert validate_quote_for_claim(zero_claim, "Input offset voltage 0 mV typ")[0] is True
+
+    # RANGE requires every non-None bound to bind in quote.
+    range_claim = SpecClaim(
+        subject_key="vishay:SI2302",
+        attr_key="operating_temp_c",
+        value_type=ValueType.RANGE,
+        value_json={"min": -40.0, "max": 125.0, "unit": "C"},
+        source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+        source_ref=base_ref,
+        extractor_id="agent-tier2",
+    )
+    assert validate_quote_for_claim(range_claim, "Operating temp -40 degC to +125 degC")[0] is True
+    assert validate_quote_for_claim(range_claim, "Operating temp -40 degC to +85 degC")[0] is False
+
+    # ENUM and LIST require normalized value match in quote.
+    enum_claim = SpecClaim(
+        subject_key="vishay:SI2302",
+        attr_key="package_type",
+        value_type=ValueType.ENUM,
+        value_json={"value": "SOT-23-3"},
+        source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+        source_ref=base_ref,
+        extractor_id="agent-tier2",
+    )
+    assert validate_quote_for_claim(enum_claim, "Package outline SOT-23-3 plastic")[0] is True
+    assert validate_quote_for_claim(enum_claim, "Package outline QFN-16 plastic")[0] is False
+
+    list_claim = SpecClaim(
+        subject_key="ti:TMP117",
+        attr_key="interfaces",
+        value_type=ValueType.LIST,
+        value_json={"values": ["I2C", "SMBus"]},
+        source_tier=SourceTier.DATASHEET_LLM_UNVERIFIED,
+        source_ref=base_ref,
+        extractor_id="agent-tier2",
+    )
+    assert validate_quote_for_claim(list_claim, "Digital interface: I2C compatible")[0] is True
+    assert validate_quote_for_claim(list_claim, "Digital interface: SPI 4-wire only")[0] is False
 
 
 @pytest.mark.parametrize("ctrl_byte", ["\x01", "\x02", "\x04", "\x1d"])

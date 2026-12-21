@@ -28,6 +28,8 @@ from epf.silicon_truth.pdf_normalize import (
 
 _PDF_MAGIC = b"%PDF-"
 _PAGE_RANGE_RE = re.compile(r"^(\d+)(?:\s*-\s*(\d+))?$")
+DEFAULT_MAX_PAGE_SPEC_PAGES = 50
+DEFAULT_MAX_SLICE_PAGES = 20
 
 
 class DatasheetError(RuntimeError):
@@ -158,8 +160,18 @@ def _assert_pdf_header(header: bytes, source_label: str) -> None:
         )
 
 
-def parse_page_spec(spec: str) -> list[int]:
+def parse_page_spec(
+    spec: str,
+    *,
+    max_page: int | None = None,
+    max_pages: int = DEFAULT_MAX_PAGE_SPEC_PAGES,
+) -> list[int]:
     """Parse a 1-indexed page specification like ``'1,3-5,7'`` into sorted unique page numbers."""
+    if max_pages < 1:
+        raise ValueError(f"max_pages must be >= 1, got {max_pages}")
+    if max_page is not None and max_page < 1:
+        raise ValueError(f"max_page must be >= 1, got {max_page}")
+
     pages: set[int] = set()
     parts = [part.strip() for part in spec.split(",") if part.strip()]
     if not parts:
@@ -174,7 +186,18 @@ def parse_page_spec(spec: str) -> list[int]:
             raise ValueError(f"Page numbers must be >= 1, got {part!r}")
         if end < start:
             raise ValueError(f"Invalid descending page range: {part!r}")
+        if max_page is not None and end > max_page:
+            raise ValueError(f"Page {end} exceeds maximum page {max_page} in {part!r}")
+        span_len = end - start + 1
+        if span_len > max_pages:
+            raise ValueError(
+                f"Page range {part!r} requests {span_len} pages, exceeding limit of {max_pages}."
+            )
         pages.update(range(start, end + 1))
+        if len(pages) > max_pages:
+            raise ValueError(
+                f"Page specification requests more than {max_pages} unique pages."
+            )
     return sorted(pages)
 
 
@@ -744,13 +767,20 @@ def slice_datasheet(
     dpi: int = 200,
     include_tables: bool = True,
     render_png: bool = True,
+    max_pages: int = DEFAULT_MAX_SLICE_PAGES,
 ) -> DatasheetSlice:
     """Slice text, extracted tables, and high-DPI PNG renders for targeted datasheet pages."""
     if dpi < 72 or dpi > 600:
         raise ValueError(f"dpi must be between 72 and 600, got {dpi}")
+    if max_pages < 1:
+        raise ValueError(f"max_pages must be >= 1, got {max_pages}")
     unique_pages = sorted(set(pages))
     if not unique_pages:
         raise ValueError("pages must not be empty.")
+    if len(unique_pages) > max_pages:
+        raise ValueError(
+            f"Cannot slice {len(unique_pages)} pages at once; maximum allowed is {max_pages}."
+        )
 
     digest = validate_sha256(sha256)
     doc_row = db.connection.execute(

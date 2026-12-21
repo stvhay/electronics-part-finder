@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pymupdf
@@ -13,6 +15,7 @@ from epf.core.db import Database
 from epf.core.models import Scope
 from epf.silicon_truth import pdf_indexer
 from epf.silicon_truth.pdf_indexer import (
+    DEFAULT_MAX_SLICE_PAGES,
     DatasheetFetchError,
     DatasheetNotIndexedError,
     extract_page_tables,
@@ -25,9 +28,14 @@ from epf.silicon_truth.pdf_indexer import (
 from epf.silicon_truth.pdf_normalize import CORRUPTED_PDF_CMAP_FLAG
 
 
+def _new_pdf() -> Any:
+    opener: Any = pymupdf.open
+    return opener()
+
+
 def _make_clean_datasheet_pdf(path: Path) -> Path:
     """Create a synthetic 3-page digital PDF with TOC bookmarks and a ruled electrical table."""
-    doc = pymupdf.open()
+    doc = _new_pdf()
 
     # Page 1: Features / Overview
     p1 = doc.new_page(width=595, height=842)
@@ -85,7 +93,7 @@ def _make_clean_datasheet_pdf(path: Path) -> Path:
 
 def _make_corrupted_cmap_pdf(path: Path) -> Path:
     """Create a synthetic 2-page PDF whose page 2 contains (cid:2) / broken CMap tokens."""
-    doc = pymupdf.open()
+    doc = _new_pdf()
     p1 = doc.new_page()
     p1.insert_text((50, 72), "NTD18N06L Power MOSFET\nClean cover page", fontsize=12)
     p2 = doc.new_page()
@@ -276,15 +284,31 @@ def test_slice_datasheet_renders_png_and_flags_corrupted_cmap(
 def test_parse_page_spec() -> None:
     assert parse_page_spec("1,3-5,7") == [1, 3, 4, 5, 7]
     assert parse_page_spec("2") == [2]
+    assert parse_page_spec("1-3", max_page=5, max_pages=10) == [1, 2, 3]
     with pytest.raises(ValueError):
         parse_page_spec("")
     with pytest.raises(ValueError):
         parse_page_spec("5-2")
     with pytest.raises(ValueError):
         parse_page_spec("abc")
+    with pytest.raises(ValueError, match="exceeds maximum page"):
+        parse_page_spec("1-6", max_page=5)
+    with pytest.raises(ValueError, match="exceeding limit"):
+        parse_page_spec("1-10", max_pages=5)
+    with pytest.raises(ValueError, match="more than 5"):
+        parse_page_spec("1,2,3,4,5,6", max_pages=5)
 
 
-def test_slice_invalid_dpi_and_page_out_of_range(
+def test_parse_page_spec_huge_range_fails_fast_o1() -> None:
+    """P2-A4: 1-2000000000 must fail instantaneously before range() expansion."""
+    t0 = time.perf_counter()
+    with pytest.raises(ValueError, match="exceeding limit"):
+        parse_page_spec("1-2000000000")
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.2
+
+
+def test_slice_invalid_dpi_page_cap_and_page_out_of_range(
     tmp_path: Path, tmp_blobs: BlobStore, tmp_db: Database
 ) -> None:
     clean_pdf = _make_clean_datasheet_pdf(tmp_path / "bounds.pdf")
@@ -295,3 +319,7 @@ def test_slice_invalid_dpi_and_page_out_of_range(
         slice_datasheet(tmp_db, tmp_blobs, sha, [1], dpi=10)
     with pytest.raises(ValueError, match="out of range"):
         slice_datasheet(tmp_db, tmp_blobs, sha, [99])
+    # P2-A4: enforce slice page cap (default 20).
+    too_many = list(range(1, DEFAULT_MAX_SLICE_PAGES + 2))
+    with pytest.raises(ValueError, match=f"maximum allowed is {DEFAULT_MAX_SLICE_PAGES}"):
+        slice_datasheet(tmp_db, tmp_blobs, sha, too_many)

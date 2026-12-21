@@ -21,9 +21,17 @@ from epf.core.db import (
     resolve_project_blobs_dir,
     resolve_project_db_path,
 )
-from epf.core.models import CanonicalPart, EnvelopeMeta, ExitCode, Scope, SpecClaim
+from epf.core.models import (
+    CanonicalPart,
+    EnvelopeMeta,
+    ExitCode,
+    Scope,
+    SpecClaim,
+    VerificationStatus,
+)
 from epf.silicon_truth.nda import add_custom_part, load_merged_part, promote_part
 from epf.silicon_truth.pdf_indexer import (
+    DEFAULT_MAX_SLICE_PAGES,
     DatasheetError,
     DatasheetFetchError,
     DatasheetNotIndexedError,
@@ -33,7 +41,11 @@ from epf.silicon_truth.pdf_indexer import (
     parse_page_spec,
     slice_datasheet,
 )
-from epf.silicon_truth.specs import SpecService, SpecVerificationError
+from epf.silicon_truth.specs import (
+    ALLOWED_SPEC_PUT_TIERS,
+    SpecService,
+    SpecVerificationError,
+)
 
 datasheet_app = typer.Typer(
     name="datasheet",
@@ -107,17 +119,33 @@ def _open_global_store() -> tuple[Database, BlobStore]:
     return (db, BlobStore(blobs_dir))
 
 
+def _open_optional_global_store(
+    *,
+    read_only: bool = True,
+) -> tuple[Database | None, BlobStore | None]:
+    db_path, blobs_dir = _resolve_global_paths()
+    if not db_path.is_file():
+        return (None, None)
+    db = Database(db_path, read_only=read_only)
+    if not read_only:
+        db.migrate()
+    return (db, BlobStore(blobs_dir))
+
+
 def _open_optional_project_store(
     project_root: Path | None,
     *,
     create: bool = False,
+    read_only: bool = False,
 ) -> tuple[Database | None, BlobStore | None]:
     db_path = resolve_project_db_path(project_root)
     blobs_dir = resolve_project_blobs_dir(project_root)
     if not create and not db_path.is_file():
         return (None, None)
-    db = Database(db_path)
-    db.migrate()
+    eff_ro = read_only and not create
+    db = Database(db_path, read_only=eff_ro)
+    if not eff_ro:
+        db.migrate()
     return (db, BlobStore(blobs_dir))
 
 
@@ -141,8 +169,8 @@ def _is_sha256(value: str) -> bool:
 def _resolve_doc_target(
     target: str,
     *,
-    global_db: Database,
-    global_blobs: BlobStore,
+    global_db: Database | None,
+    global_blobs: BlobStore | None,
     project_db: Database | None,
     project_blobs: BlobStore | None,
 ) -> tuple[str, Database, BlobStore, CanonicalPart | None]:
@@ -159,7 +187,9 @@ def _resolve_doc_target(
             )
             if has_proj_doc or project_blobs.exists(digest):
                 return (digest, project_db, project_blobs, None)
-        return (digest, global_db, global_blobs, None)
+        if global_db is not None and global_blobs is not None:
+            return (digest, global_db, global_blobs, None)
+        raise ValueError(f"Datasheet {digest} not found in any existing database.")
 
     part = load_merged_part(raw, global_db=global_db, project_db=project_db)
     if part is None:
@@ -170,13 +200,15 @@ def _resolve_doc_target(
         )
     if part.scope == Scope.PROJECT and project_db is not None and project_blobs is not None:
         return (part.primary_datasheet_sha256, project_db, project_blobs, part)
-    return (part.primary_datasheet_sha256, global_db, global_blobs, part)
+    if global_db is not None and global_blobs is not None:
+        return (part.primary_datasheet_sha256, global_db, global_blobs, part)
+    raise ValueError(f"Global database does not exist for part {part.mpn_display!r}.")
 
 
 def _resolve_subject_key(
     target: str,
     *,
-    global_db: Database,
+    global_db: Database | None,
     project_db: Database | None,
 ) -> tuple[str, CanonicalPart | None]:
     part = load_merged_part(target, global_db=global_db, project_db=project_db)
@@ -232,9 +264,27 @@ def _load_claims_payload(
         payload.setdefault("subject_key", default_subject_key)
         payload.setdefault("scope", default_scope.value)
         try:
-            claims.append(SpecClaim.model_validate(payload))
+            claim = SpecClaim.model_validate(payload)
         except ValidationError as exc:
             raise ValueError(f"Invalid SpecClaim schema: {exc}") from exc
+        if claim.source_tier not in ALLOWED_SPEC_PUT_TIERS:
+            raise SpecVerificationError(
+                "DISALLOWED_SOURCE_TIER",
+                (
+                    f"spec put only accepts source_tier in "
+                    f"{sorted(t.value for t in ALLOWED_SPEC_PUT_TIERS)}; "
+                    f"got {claim.source_tier.value!r}."
+                ),
+                details={
+                    "subject_key": claim.subject_key,
+                    "attr_key": claim.attr_key,
+                    "source_tier": claim.source_tier.value,
+                    "allowed_tiers": sorted(t.value for t in ALLOWED_SPEC_PUT_TIERS),
+                },
+            )
+        claims.append(
+            claim.model_copy(update={"verification_status": VerificationStatus.UNVERIFIED})
+        )
     return claims
 
 
@@ -399,12 +449,21 @@ def datasheet_index_cmd(
             return
 
     global_db: Database | None = None
+    global_blobs: BlobStore | None = None
     project_db: Database | None = None
+    project_blobs: BlobStore | None = None
     try:
-        global_db, global_blobs = _open_global_store()
-        project_db, project_blobs = _open_optional_project_store(
-            project_root, create=(explicit_scope == Scope.PROJECT)
-        )
+        if explicit_scope == Scope.PROJECT:
+            project_db, project_blobs = _open_optional_project_store(project_root, create=True)
+        elif explicit_scope == Scope.GLOBAL:
+            global_db, global_blobs = _open_global_store()
+        else:
+            project_db, project_blobs = _open_optional_project_store(project_root, create=False)
+            global_db, global_blobs = _open_optional_global_store(read_only=False)
+            if global_db is None and _is_sha256(target):
+                _g_db_path, g_blobs_dir = _resolve_global_paths()
+                if BlobStore(g_blobs_dir).exists(validate_sha256(target)):
+                    global_db, global_blobs = _open_global_store()
         sha256, target_db, target_blobs, part = _resolve_doc_target(
             target,
             global_db=global_db,
@@ -483,8 +542,10 @@ def datasheet_locate_cmd(
     global_db: Database | None = None
     project_db: Database | None = None
     try:
-        global_db, global_blobs = _open_global_store()
-        project_db, project_blobs = _open_optional_project_store(project_root, create=False)
+        global_db, global_blobs = _open_optional_global_store(read_only=True)
+        project_db, project_blobs = _open_optional_project_store(
+            project_root, create=False, read_only=True
+        )
         sha256, target_db, _target_blobs, _part = _resolve_doc_target(
             target,
             global_db=global_db,
@@ -558,7 +619,7 @@ def datasheet_slice_cmd(
     json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
 
     try:
-        page_nums = parse_page_spec(pages)
+        page_nums = parse_page_spec(pages, max_pages=DEFAULT_MAX_SLICE_PAGES)
     except ValueError as exc:
         _fail(
             str(exc),
@@ -570,17 +631,34 @@ def datasheet_slice_cmd(
         return
 
     global_db: Database | None = None
+    global_blobs: BlobStore | None = None
     project_db: Database | None = None
+    project_blobs: BlobStore | None = None
     try:
-        global_db, global_blobs = _open_global_store()
         project_db, project_blobs = _open_optional_project_store(project_root, create=False)
-        sha256, target_db, target_blobs, _part = _resolve_doc_target(
-            target,
-            global_db=global_db,
-            global_blobs=global_blobs,
-            project_db=project_db,
-            project_blobs=project_blobs,
-        )
+        resolved_in_project = False
+        if project_db is not None and project_blobs is not None:
+            try:
+                sha256, target_db, target_blobs, _part = _resolve_doc_target(
+                    target,
+                    global_db=None,
+                    global_blobs=None,
+                    project_db=project_db,
+                    project_blobs=project_blobs,
+                )
+                resolved_in_project = True
+            except ValueError:
+                resolved_in_project = False
+
+        if not resolved_in_project:
+            global_db, global_blobs = _open_optional_global_store(read_only=False)
+            sha256, target_db, target_blobs, _part = _resolve_doc_target(
+                target,
+                global_db=global_db,
+                global_blobs=global_blobs,
+                project_db=project_db,
+                project_blobs=project_blobs,
+            )
         sliced = slice_datasheet(
             target_db,
             target_blobs,
@@ -589,6 +667,7 @@ def datasheet_slice_cmd(
             dpi=dpi,
             include_tables=tables,
             render_png=png,
+            max_pages=DEFAULT_MAX_SLICE_PAGES,
         )
         emit_envelope(
             sliced.model_dump(mode="json"),
@@ -654,8 +733,10 @@ def spec_get_cmd(
     global_db: Database | None = None
     project_db: Database | None = None
     try:
-        global_db, _global_blobs = _open_global_store()
-        project_db, _project_blobs = _open_optional_project_store(project_root, create=False)
+        global_db, _global_blobs = _open_optional_global_store(read_only=True)
+        project_db, _project_blobs = _open_optional_project_store(
+            project_root, create=False, read_only=True
+        )
         subject_key, _part = _resolve_subject_key(
             target, global_db=global_db, project_db=project_db
         )
@@ -773,25 +854,37 @@ def spec_put_cmd(
             assert project_db is not None and project_blobs is not None
             target_db, target_blobs = project_db, project_blobs
             subject_key, part = _resolve_subject_key(
-                target, global_db=project_db, project_db=project_db
+                target, global_db=None, project_db=project_db
             )
             eff_scope = Scope.PROJECT
-        else:
+        elif explicit_scope == Scope.GLOBAL:
             global_db, global_blobs = _open_global_store()
-            project_db, project_blobs = _open_optional_project_store(project_root, create=False)
             subject_key, part = _resolve_subject_key(
-                target, global_db=global_db, project_db=project_db
+                target, global_db=global_db, project_db=None
+            )
+            target_db, target_blobs = global_db, global_blobs
+            eff_scope = Scope.GLOBAL
+        else:
+            project_db, project_blobs = _open_optional_project_store(project_root, create=False)
+            proj_part = (
+                load_merged_part(target, global_db=None, project_db=project_db)
+                if project_db is not None
+                else None
             )
             if (
-                explicit_scope is None
-                and part is not None
-                and part.scope == Scope.PROJECT
+                proj_part is not None
+                and proj_part.scope == Scope.PROJECT
                 and project_db is not None
                 and project_blobs is not None
             ):
                 target_db, target_blobs = project_db, project_blobs
+                subject_key, part = proj_part.base_electrical_key, proj_part
                 eff_scope = Scope.PROJECT
             else:
+                global_db, global_blobs = _open_global_store()
+                subject_key, part = _resolve_subject_key(
+                    target, global_db=global_db, project_db=project_db
+                )
                 target_db, target_blobs = global_db, global_blobs
                 eff_scope = Scope.GLOBAL
 
@@ -809,6 +902,7 @@ def spec_put_cmd(
             blobs=target_blobs,
             require_verified=require_verified,
             category_id=eff_category,
+            target_scope=eff_scope,
         )
         warnings = list(result.warnings)
         if result.has_conflicts:
@@ -915,14 +1009,18 @@ def spec_verify_cmd(
                 raise ValueError("Project-local database (.epf/local.sqlite) does not exist.")
             target_db = project_db
         elif explicit_scope == Scope.GLOBAL:
-            global_db, _gb = _open_global_store()
+            global_db, _gb = _open_optional_global_store(read_only=False)
+            if global_db is None:
+                raise ValueError("Global database (kb.sqlite) does not exist.")
             target_db = global_db
         else:
-            global_db, _gb = _open_global_store()
             project_db, _pb = _open_optional_project_store(project_root, create=False)
             if project_db is not None and project_db.get_claim(claim_id) is not None:
                 target_db = project_db
             else:
+                global_db, _gb = _open_optional_global_store(read_only=False)
+                if global_db is None:
+                    raise ValueError(f"Claim not found: {claim_id!r}")
                 target_db = global_db
 
         if accept:
@@ -995,8 +1093,10 @@ def spec_conflicts_cmd(
     global_db: Database | None = None
     project_db: Database | None = None
     try:
-        global_db, _gb = _open_global_store()
-        project_db, _pb = _open_optional_project_store(project_root, create=False)
+        global_db, _gb = _open_optional_global_store(read_only=True)
+        project_db, _pb = _open_optional_project_store(
+            project_root, create=False, read_only=True
+        )
         subject_key: str | None = None
         if target is not None:
             subject_key, _part = _resolve_subject_key(

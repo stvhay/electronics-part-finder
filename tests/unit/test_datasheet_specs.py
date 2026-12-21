@@ -28,8 +28,13 @@ from epf.silicon_truth.pdf_normalize import CORRUPTED_PDF_CMAP_FLAG
 from epf.silicon_truth.specs import SpecService, SpecVerificationError
 
 
+def _new_pdf() -> Any:
+    opener: Any = pymupdf.open
+    return opener()
+
+
 def _create_spec_pdf(path: Path, pages: list[str]) -> Path:
-    doc = pymupdf.open()
+    doc = _new_pdf()
     for text in pages:
         page = doc.new_page()
         page.insert_text((50, 72), text, fontsize=11)
@@ -175,8 +180,8 @@ def test_put_specs_rejects_physics_invariant_violations_and_invalid_units(
         attr_key="max_height_m",
         value_type=ValueType.SCALAR,
         value_json={"value": 1.0, "unit": "furlongs"},
-        source_tier=SourceTier.DISTRIBUTOR_API,
-        source_ref=SourceRef(provider="digikey"),
+        source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+        source_ref=SourceRef(provider="estimate"),
         extractor_id="test",
     )
     with pytest.raises(SpecVerificationError) as exc_u:
@@ -189,8 +194,8 @@ def test_put_specs_rejects_physics_invariant_violations_and_invalid_units(
         attr_key="temp_min_c",
         value_type=ValueType.SCALAR,
         value_json={"value": 125.0, "unit": "C"},
-        source_tier=SourceTier.DISTRIBUTOR_API,
-        source_ref=SourceRef(provider="digikey"),
+        source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+        source_ref=SourceRef(provider="estimate"),
         extractor_id="test",
     )
     t_max = SpecClaim(
@@ -198,8 +203,8 @@ def test_put_specs_rejects_physics_invariant_violations_and_invalid_units(
         attr_key="temp_max_c",
         value_type=ValueType.SCALAR,
         value_json={"value": -40.0, "unit": "C"},
-        source_tier=SourceTier.DISTRIBUTOR_API,
-        source_ref=SourceRef(provider="digikey"),
+        source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+        source_ref=SourceRef(provider="estimate"),
         extractor_id="test",
     )
     with pytest.raises(SpecVerificationError) as exc_p:
@@ -213,8 +218,8 @@ def test_put_specs_rejects_physics_invariant_violations_and_invalid_units(
         attr_key="i_sat_a",
         value_type=ValueType.SCALAR,
         value_json={"value": 0.0, "unit": "A"},
-        source_tier=SourceTier.DISTRIBUTOR_API,
-        source_ref=SourceRef(provider="digikey"),
+        source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+        source_ref=SourceRef(provider="estimate"),
         extractor_id="test",
     )
     with pytest.raises(SpecVerificationError) as exc_i:
@@ -228,6 +233,7 @@ def test_conflict_retention_overlay_and_resolution(tmp_path: Path, tmp_blobs: Bl
     project_db = Database(tmp_path / "project.sqlite")
     project_db.migrate()
     try:
+        # Baseline distributor & structured claims are seeded via db.insert_claim (not spec put).
         c_dist = SpecClaim(
             subject_key="ti:TPD4E05U06",
             attr_key="capacitance_j_f",
@@ -238,7 +244,7 @@ def test_conflict_retention_overlay_and_resolution(tmp_path: Path, tmp_blobs: Bl
             source_ref=SourceRef(provider="digikey"),
             extractor_id="digikey-v4",
         )
-        SpecService.put_specs([c_dist], db=global_db, blobs=tmp_blobs, category_id="diodes_tvs")
+        global_db.insert_claim(c_dist)
 
         pdf_path = _create_spec_pdf(
             tmp_path / "esd.pdf",
@@ -275,7 +281,7 @@ def test_conflict_retention_overlay_and_resolution(tmp_path: Path, tmp_blobs: Bl
             source_ref=SourceRef(provider="vendor_nda_char"),
             extractor_id="vendor-lab",
         )
-        SpecService.put_specs([c_proj], db=project_db, blobs=tmp_blobs)
+        project_db.insert_claim(c_proj)
         merged = SpecService.get_specs(
             "ti:TPD4E05U06", global_db=global_db, project_db=project_db
         )
@@ -390,22 +396,365 @@ def test_cli_datasheet_and_spec_commands_exit_codes(
     assert r_good.exit_code == 0, r_good.stdout
     assert json.loads(r_good.stdout)["data"]["items"][0]["promoted_to_verified"] is True
 
-    # Conflicting distributor claim -> conflicts --strict exits 3.
-    dist_payload = json.dumps(
+    # Conflicting analytical claim -> put --strict and conflicts --strict exit 3.
+    est_payload = json.dumps(
         {
             "attr_key": "rds_on_ohm",
             "value_type": "scalar",
             "value_json": {"value": 0.050, "unit": "ohm"},
             "conditions_json": {"vgs_v": 1.8},
-            "source_tier": "distributor_api",
-            "source_ref": {"provider": "digikey"},
-            "extractor_id": "digikey-v4",
+            "source_tier": "analytical_estimate",
+            "source_ref": {"provider": "estimate"},
+            "extractor_id": "est-v1",
         }
     )
-    r_dist = runner.invoke(
-        test_app, ["spec", "put", "SI2302CLI", "--claims", dist_payload, "--strict", "--json"]
+    r_est = runner.invoke(
+        test_app, ["spec", "put", "SI2302CLI", "--claims", est_payload, "--strict", "--json"]
     )
-    assert r_dist.exit_code == 3
+    assert r_est.exit_code == 3
 
     r_conf = runner.invoke(test_app, ["spec", "conflicts", "SI2302CLI", "--strict", "--json"])
     assert r_conf.exit_code == 3
+
+
+def test_put_specs_enforces_tier_trust_and_strips_human_verified(
+    tmp_path: Path, tmp_db: Database, tmp_blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-A2: Reject disallowed source tiers, strip human_verified, enforce require_verified."""
+    pdf_path = _create_spec_pdf(
+        tmp_path / "trust.pdf",
+        ["Electrical Characteristics\nRDS(on) VGS = 1.8 V 18 mohm max"],
+    )
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha)
+
+    # 1. Disallowed tiers rejected at service layer.
+    for bad_tier in (
+        SourceTier.MANUFACTURER_STRUCTURED,
+        SourceTier.UPSTREAM_REPO_VERIFIED,
+        SourceTier.DISTRIBUTOR_API,
+    ):
+        claim = SpecClaim(
+            subject_key="vishay:SI2302",
+            attr_key="rds_on_ohm",
+            value_type=ValueType.SCALAR,
+            value_json={"value": 0.018, "unit": "ohm"},
+            source_tier=bad_tier,
+            source_ref=SourceRef(provider="spoofed"),
+            verification_status=VerificationStatus.HUMAN_VERIFIED,
+            extractor_id="spoof",
+        )
+        with pytest.raises(SpecVerificationError) as exc_info:
+            SpecService.put_specs([claim], db=tmp_db, blobs=tmp_blobs)
+        assert exc_info.value.code == "DISALLOWED_SOURCE_TIER"
+
+    # 2. Caller HUMAN_VERIFIED is ALWAYS stripped (both analytical and verified datasheet claims).
+    est_claim = SpecClaim(
+        subject_key="vishay:SI2302",
+        attr_key="rds_on_ohm",
+        value_type=ValueType.SCALAR,
+        value_json={"value": 0.020, "unit": "ohm"},
+        source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+        source_ref=SourceRef(provider="estimate"),
+        verification_status=VerificationStatus.HUMAN_VERIFIED,
+        extractor_id="spoof",
+    )
+    # Analytical estimate cannot satisfy require_verified=True.
+    with pytest.raises(SpecVerificationError) as exc_req:
+        SpecService.put_specs([est_claim], db=tmp_db, blobs=tmp_blobs, require_verified=True)
+    assert exc_req.value.code == "UNVERIFIED_SOURCE_TIER"
+
+    est_res = SpecService.put_specs([est_claim], db=tmp_db, blobs=tmp_blobs)
+    assert est_res.items[0].claim.verification_status == VerificationStatus.UNVERIFIED
+
+    ds_claim = _make_datasheet_claim(
+        subject_key="vishay:SI2302",
+        attr_key="rds_on_ohm",
+        value_json={"value": 0.018, "unit": "ohm"},
+        doc_sha256=sha,
+        page_num=1,
+        verbatim_quote="RDS(on) VGS = 1.8 V 18 mohm max",
+        source_tier=SourceTier.DATASHEET_VERIFIED,
+    ).model_copy(update={"verification_status": VerificationStatus.HUMAN_VERIFIED})
+    ds_res = SpecService.put_specs([ds_claim], db=tmp_db, blobs=tmp_blobs, require_verified=True)
+    assert ds_res.items[0].claim.source_tier == SourceTier.DATASHEET_VERIFIED
+    assert ds_res.items[0].claim.verification_status == VerificationStatus.CROSS_CHECKED
+
+    # 3. CLI also rejects manufacturer_structured + human_verified with exit code 2.
+    epf_home = tmp_path / "epf_home_trust"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+    test_app = typer.Typer()
+    part_app = typer.Typer()
+    test_app.add_typer(part_app, name="part")
+    register_datasheet_commands(test_app, part_app)
+    runner = CliRunner()
+
+    spoof_payload = json.dumps(
+        {
+            "attr_key": "rds_on_ohm",
+            "value_type": "scalar",
+            "value_json": {"value": 0.001, "unit": "ohm"},
+            "source_tier": "manufacturer_structured",
+            "source_ref": {"provider": "spoof"},
+            "verification_status": "human_verified",
+            "extractor_id": "attacker",
+        }
+    )
+    r_spoof = runner.invoke(
+        test_app, ["spec", "put", "vishay:SI2302", "--claims", spoof_payload, "--json"]
+    )
+    assert r_spoof.exit_code == 2
+    assert json.loads(r_spoof.stdout)["data"]["code"] == "DISALLOWED_SOURCE_TIER"
+
+
+def test_put_specs_rejects_short_and_value_mismatched_quotes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-A3: 'V' quote and mismatched-value quote are rejected even with --require-verified."""
+    epf_home = tmp_path / "epf_home_val"
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+
+    pdf_path = _create_spec_pdf(
+        tmp_path / "val.pdf",
+        ["Electrical Characteristics\nRDS(on) VGS = 1.8 V 18 mohm max"],
+    )
+    test_app = typer.Typer()
+    part_app = typer.Typer()
+    test_app.add_typer(part_app, name="part")
+    register_datasheet_commands(test_app, part_app)
+    runner = CliRunner()
+
+    r_fetch = runner.invoke(test_app, ["datasheet", "fetch", str(pdf_path), "--json"])
+    assert r_fetch.exit_code == 0, r_fetch.stdout
+    sha = json.loads(r_fetch.stdout)["data"]["sha256"]
+
+    # 1-char quote "V" appears on page, but MUST be rejected with exit code 2.
+    short_payload = json.dumps(
+        {
+            "attr_key": "rds_on_ohm",
+            "value_type": "scalar",
+            "value_json": {"value": 0.0005, "unit": "ohm"},
+            "source_tier": "datasheet_verified",
+            "source_ref": {"source_doc_sha256": sha, "page_num": 1},
+            "verbatim_quote": "V",
+            "extractor_id": "attacker",
+        }
+    )
+    r_short = runner.invoke(
+        test_app,
+        ["spec", "put", "vishay:SI2302", "--claims", short_payload, "--require-verified", "--json"],
+    )
+    assert r_short.exit_code == 2
+    assert json.loads(r_short.stdout)["data"]["code"] == "QUOTE_VALUE_MISMATCH"
+
+    # Substantive quote from page with 18 mohm MUST reject fabricated 0.0005 ohm claim.
+    mismatch_payload = json.dumps(
+        {
+            "attr_key": "rds_on_ohm",
+            "value_type": "scalar",
+            "value_json": {"value": 0.0005, "unit": "ohm"},
+            "source_tier": "datasheet_verified",
+            "source_ref": {"source_doc_sha256": sha, "page_num": 1},
+            "verbatim_quote": "RDS(on) VGS = 1.8 V 18 mohm max",
+            "extractor_id": "attacker",
+        }
+    )
+    r_mismatch = runner.invoke(
+        test_app,
+        [
+            "spec",
+            "put",
+            "vishay:SI2302",
+            "--claims",
+            mismatch_payload,
+            "--require-verified",
+            "--json",
+        ],
+    )
+    assert r_mismatch.exit_code == 2
+    assert json.loads(r_mismatch.stdout)["data"]["code"] == "QUOTE_VALUE_MISMATCH"
+
+    # Without --require-verified, mismatched claim downgrades to datasheet_llm_unverified.
+    r_down = runner.invoke(
+        test_app,
+        ["spec", "put", "vishay:SI2302", "--claims", mismatch_payload, "--json"],
+    )
+    assert r_down.exit_code == 0, r_down.stdout
+    down_data = json.loads(r_down.stdout)["data"]
+    assert down_data["items"][0]["promoted_to_verified"] is False
+    assert down_data["items"][0]["downgraded"] is True
+    assert down_data["items"][0]["claim"]["source_tier"] == "datasheet_llm_unverified"
+    assert down_data["items"][0]["claim"]["verification_status"] == "unverified"
+    assert any("QUOTE_VALUE_MISMATCH" in w for w in down_data["warnings"])
+
+    # P2-A4 CLI regression: huge range and >20 pages rejected with exit code 2.
+    r_huge = runner.invoke(
+        test_app, ["datasheet", "slice", sha, "--pages", "1-2000000000", "--json"]
+    )
+    assert r_huge.exit_code == 2
+    r_cap = runner.invoke(
+        test_app, ["datasheet", "slice", sha, "--pages", "1-25", "--json"]
+    )
+    assert r_cap.exit_code == 2
+
+
+def test_scope_mismatch_and_no_global_kb_creation_on_readonly_or_project_ops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3-A6 & P3-A7: No global kb.sqlite on read-only/project ops; reject scope mismatch."""
+    epf_home = tmp_path / "epf_home_clean"
+    project_root = tmp_path / "proj_clean"
+    project_root.mkdir()
+    monkeypatch.setenv("EPF_HOME", str(epf_home))
+
+    test_app = typer.Typer()
+    part_app = typer.Typer()
+    test_app.add_typer(part_app, name="part")
+    register_datasheet_commands(test_app, part_app)
+    runner = CliRunner()
+
+    global_kb = epf_home / "kb.sqlite"
+    assert not global_kb.exists()
+
+    # Read-only commands must NOT create $EPF_HOME/kb.sqlite.
+    r_get = runner.invoke(
+        test_app, ["spec", "get", "vishay:SI2302", "--project-root", str(project_root), "--json"]
+    )
+    assert r_get.exit_code == 0, r_get.stdout
+    assert not global_kb.exists()
+
+    r_conf = runner.invoke(
+        test_app, ["spec", "conflicts", "--project-root", str(project_root), "--json"]
+    )
+    assert r_conf.exit_code == 0, r_conf.stdout
+    assert not global_kb.exists()
+
+    r_loc_missing = runner.invoke(
+        test_app,
+        [
+            "datasheet",
+            "locate",
+            "MISSING_MPN",
+            "RDS(on)",
+            "--project-root",
+            str(project_root),
+            "--json",
+        ],
+    )
+    assert r_loc_missing.exit_code == 2
+    assert not global_kb.exists()
+
+    # Project-scoped fetch/index/locate/slice/put must NOT create $EPF_HOME/kb.sqlite.
+    pdf_path = _create_spec_pdf(
+        tmp_path / "proj_only.pdf",
+        ["Electrical Characteristics\nRDS(on) VGS = 1.8 V 18 mohm max"],
+    )
+    r_fetch = runner.invoke(
+        test_app,
+        [
+            "datasheet",
+            "fetch",
+            str(pdf_path),
+            "--scope",
+            "project",
+            "--project-root",
+            str(project_root),
+            "--json",
+        ],
+    )
+    assert r_fetch.exit_code == 0, r_fetch.stdout
+    sha = json.loads(r_fetch.stdout)["data"]["sha256"]
+    assert not global_kb.exists()
+
+    r_idx = runner.invoke(
+        test_app,
+        [
+            "datasheet",
+            "index",
+            sha,
+            "--scope",
+            "project",
+            "--project-root",
+            str(project_root),
+            "--json",
+        ],
+    )
+    assert r_idx.exit_code == 0, r_idx.stdout
+    assert not global_kb.exists()
+
+    r_loc = runner.invoke(
+        test_app,
+        ["datasheet", "locate", sha, "RDS(on)", "--project-root", str(project_root), "--json"],
+    )
+    assert r_loc.exit_code == 0, r_loc.stdout
+    assert not global_kb.exists()
+
+    r_slice = runner.invoke(
+        test_app,
+        [
+            "datasheet",
+            "slice",
+            sha,
+            "--pages",
+            "1",
+            "--no-png",
+            "--project-root",
+            str(project_root),
+            "--json",
+        ],
+    )
+    assert r_slice.exit_code == 0, r_slice.stdout
+    assert not global_kb.exists()
+
+    # P3-A7: Claim scope mismatch rejected with SCOPE_MISMATCH (exit code 2), no global KB created.
+    wrong_scope_payload = json.dumps(
+        {
+            "scope": "global",
+            "attr_key": "rds_on_ohm",
+            "value_type": "scalar",
+            "value_json": {"value": 0.018, "unit": "ohm"},
+            "source_tier": "datasheet_llm_unverified",
+            "source_ref": {"source_doc_sha256": sha, "page_num": 1},
+            "verbatim_quote": "RDS(on) VGS = 1.8 V 18 mohm max",
+            "extractor_id": "agent-tier2",
+        }
+    )
+    r_mismatch = runner.invoke(
+        test_app,
+        [
+            "spec",
+            "put",
+            "nda:PART1",
+            "--scope",
+            "project",
+            "--project-root",
+            str(project_root),
+            "--claims",
+            wrong_scope_payload,
+            "--json",
+        ],
+    )
+    assert r_mismatch.exit_code == 2
+    assert json.loads(r_mismatch.stdout)["data"]["code"] == "SCOPE_MISMATCH"
+    assert not global_kb.exists()
+
+    # Service-layer SCOPE_MISMATCH check (project claim targeting global DB).
+    g_db = Database(tmp_path / "svc_global" / "kb.sqlite")
+    g_db.migrate()
+    g_blobs = BlobStore(tmp_path / "svc_global" / "blobs")
+    try:
+        proj_claim = SpecClaim(
+            scope=Scope.PROJECT,
+            subject_key="nda:PART1",
+            attr_key="rds_on_ohm",
+            value_type=ValueType.SCALAR,
+            value_json={"value": 0.018, "unit": "ohm"},
+            source_tier=SourceTier.ANALYTICAL_ESTIMATE,
+            source_ref=SourceRef(provider="estimate"),
+            extractor_id="agent-tier2",
+        )
+        with pytest.raises(SpecVerificationError) as exc_scope:
+            SpecService.put_specs([proj_claim], db=g_db, blobs=g_blobs)
+        assert exc_scope.value.code == "SCOPE_MISMATCH"
+    finally:
+        g_db.close()

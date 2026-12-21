@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pymupdf
 import pytest
@@ -26,8 +27,13 @@ from epf.silicon_truth.pdf_indexer import extract_page_tables, locate_in_datashe
 from epf.silicon_truth.specs import SpecService
 
 
+def _new_pdf() -> Any:
+    opener: Any = pymupdf.open
+    return opener()
+
+
 def _make_nda_pdf(path: Path) -> Path:
-    doc = pymupdf.open()
+    doc = _new_pdf()
     page = doc.new_page(width=595, height=842)
     page.insert_text(
         (50, 72),

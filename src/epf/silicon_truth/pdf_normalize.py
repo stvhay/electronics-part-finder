@@ -6,13 +6,15 @@ specified in docs/SPEC.md §5.3 and spikes/s2_silicon_truth/REPORT.md §3.
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from enum import StrEnum
 
 from pydantic import Field
 
-from epf.core.models import EpfModel
+from epf.core.models import EpfModel, SpecClaim, ValueType
+from epf.core.units import UnitParseError, parse_quantity
 
 CORRUPTED_PDF_CMAP_FLAG = "CORRUPTED_PDF_CMAP"
 
@@ -41,6 +43,15 @@ CHAR_MAP: dict[int, str] = str.maketrans(
         "\u03a9": "ohm",  # GREEK CAPITAL LETTER OMEGA
         "\u2126": "ohm",  # OHM SIGN
         "\u03c9": "ohm",  # GREEK SMALL LETTER OMEGA
+        "\uf057": "ohm",  # Windows Symbol font PUA Omega
+        # Comparison & multiplication symbols -> ASCII equivalents
+        "\uf0a3": "<=",  # Windows Symbol font PUA less-than-or-equal
+        "\uf0b3": ">=",  # Windows Symbol font PUA greater-than-or-equal
+        "\uf0b4": "x",  # Windows Symbol font PUA multiply
+        "\uf02d": "-",  # Windows Symbol font PUA minus
+        "\u2264": "<=",  # LESS-THAN OR EQUAL TO
+        "\u2265": ">=",  # GREATER-THAN OR EQUAL TO
+        "\u00d7": "x",  # MULTIPLICATION SIGN
         # Degree & Celsius variants -> 'deg' / 'degC'
         "\u00b0": "deg",  # DEGREE SIGN
         "\uf0b0": "deg",  # Windows Symbol font PUA degree
@@ -110,7 +121,7 @@ class QuoteMatchResult(EpfModel):
     enrich_hint: str | None = None
 
 
-def _normalize_core(text: str, *, join_word_hyphens: bool = False) -> str:
+def _normalize_preserve_case(text: str, *, join_word_hyphens: bool = False) -> str:
     # 1. Strip zero-width characters and soft hyphens.
     cleaned = ZERO_WIDTH_RE.sub("", text)
     # 2. Normalize line endings and repair line wraps before collapsing newlines.
@@ -125,13 +136,309 @@ def _normalize_core(text: str, *, join_word_hyphens: bool = False) -> str:
     cleaned = unicodedata.normalize("NFKC", cleaned)
     # 5. Re-apply EE glyph map for any characters revealed by NFKC.
     cleaned = cleaned.translate(CHAR_MAP)
-    # 6. Collapse whitespace and fold case.
-    return WS_RE.sub(" ", cleaned).strip().lower()
+    # 6. Collapse whitespace while preserving SI prefix case (e.g. m vs M).
+    return WS_RE.sub(" ", cleaned).strip()
+
+
+def _normalize_core(text: str, *, join_word_hyphens: bool = False) -> str:
+    return _normalize_preserve_case(text, join_word_hyphens=join_word_hyphens).lower()
 
 
 def normalize_for_quote_match(text: str) -> str:
     """Apply canonical Spike S2 normalization for deterministic quote matching & indexing."""
     return _normalize_core(text, join_word_hyphens=False)
+
+
+_ALNUM_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_RKM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+[rRkKmM]\d+)(?![A-Za-z0-9])")
+_QUOTE_NUM_UNIT_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9.)])(?P<sign>\+-|[+-])|(?<![A-Za-z0-9.]))"
+    r"(?P<num>\d+(?:\.\d+)?|\.\d+)(?P<exp>[eE][+-]?\d+)?"
+    r"(?:(?:[ \t]+|-(?=[A-Za-z%]))?(?P<unit>[A-Za-z%]+(?:/[A-Za-z]+)?)(?![A-Za-z0-9])"
+    r"|(?![A-Za-z0-9]))"
+)
+
+_SI_ENGINEERING_SCALES: tuple[float, ...] = tuple(10.0 ** (3 * k) for k in range(-5, 6))
+_CENTI_UNITS: frozenset[str] = frozenset({"pct", "m", ""})
+_AMBIGUOUS_WORD_UNITS: frozenset[str] = frozenset({"in", "a", "s", "m"})
+_FALLBACK_UNIT_CASE: dict[str, str] = {
+    "v": "V",
+    "nv": "nV",
+    "uv": "uV",
+    "mv": "mV",
+    "kv": "kV",
+    "vdc": "V",
+    "vac": "V",
+    "vrms": "V",
+    "a": "A",
+    "na": "nA",
+    "ua": "uA",
+    "ma": "mA",
+    "w": "W",
+    "uw": "uW",
+    "mw": "mW",
+    "kw": "kW",
+    "f": "F",
+    "h": "H",
+    "c": "C",
+    "c/w": "C/W",
+    "k/w": "K/W",
+    "ppm/c": "ppm/C",
+    "ppm/k": "ppm/K",
+    "gohm": "Gohm",
+    "mbps": "Mbps",
+    "mhz": "MHz",
+}
+_KNOWN_SI_CANONICAL_UNITS: frozenset[str] = frozenset(
+    {
+        "ohm",
+        "F",
+        "H",
+        "V",
+        "A",
+        "W",
+        "Hz",
+        "bps",
+        "m",
+        "C",
+        "C_per_W",
+        "ppm_per_C",
+        "pct",
+        "ppm",
+        "dB",
+        "dBm",
+        "s",
+    }
+)
+
+
+def _try_parse_unit_quantity(num_str: str, unit_str: str) -> tuple[float, str] | None:
+    try:
+        parsed = parse_quantity(f"{num_str} {unit_str}")
+        return (parsed.value, parsed.unit)
+    except UnitParseError:
+        pass
+    mapped = _FALLBACK_UNIT_CASE.get(unit_str.lower())
+    if mapped is not None and mapped != unit_str:
+        try:
+            parsed = parse_quantity(f"{num_str} {mapped}")
+            return (parsed.value, parsed.unit)
+        except UnitParseError:
+            pass
+    return None
+
+
+def _extract_quote_quantities(
+    quote: str,
+    *,
+    claim_unit: str,
+) -> tuple[list[tuple[float, str]], list[float]]:
+    """Extract SI-unit-qualified quantities and bare numeric tokens from ``quote``."""
+    text = _normalize_preserve_case(quote)
+    si_quantities: list[tuple[float, str]] = []
+    bare_numbers: list[float] = []
+
+    for rkm_match in _RKM_TOKEN_RE.finditer(text):
+        try:
+            parsed = parse_quantity(rkm_match.group(1))
+        except UnitParseError:
+            continue
+        si_quantities.append((parsed.value, parsed.unit))
+
+    for match in _QUOTE_NUM_UNIT_RE.finditer(text):
+        sign = match.group("sign") or ""
+        num_core = match.group("num") + (match.group("exp") or "")
+        unit_str = match.group("unit")
+
+        signs = ["+", "-"] if sign == "+-" else [sign]
+        for sgn in signs:
+            signed_num_str = f"{sgn}{num_core}"
+            try:
+                raw_val = float(signed_num_str)
+            except ValueError:
+                continue
+            if not math.isfinite(raw_val):
+                continue
+
+            if unit_str:
+                parsed_pair = _try_parse_unit_quantity(signed_num_str, unit_str)
+                if parsed_pair is not None:
+                    si_quantities.append(parsed_pair)
+                    if unit_str in _AMBIGUOUS_WORD_UNITS and parsed_pair[1] != claim_unit:
+                        bare_numbers.append(0.0 if raw_val == 0.0 else raw_val)
+                    continue
+            bare_numbers.append(0.0 if raw_val == 0.0 else raw_val)
+
+    return (si_quantities, bare_numbers)
+
+
+def _numbers_match(
+    target: float,
+    candidate: float,
+    *,
+    rel_tol: float = 0.02,
+    abs_tol: float = 1e-18,
+) -> bool:
+    if target == 0.0:
+        return candidate == 0.0
+    return abs(target - candidate) <= max(abs_tol, rel_tol * max(abs(target), abs(candidate)))
+
+
+def _canonicalize_target_value(raw_val: float, raw_unit: str) -> tuple[float, str]:
+    unit = raw_unit.strip()
+    if not unit or unit in _KNOWN_SI_CANONICAL_UNITS:
+        return (0.0 if raw_val == 0.0 else float(raw_val), unit)
+    parsed = _try_parse_unit_quantity(str(raw_val), unit)
+    if parsed is not None:
+        return parsed
+    return (0.0 if raw_val == 0.0 else float(raw_val), unit)
+
+
+def _quote_binds_number(
+    target_val: float,
+    target_unit: str,
+    si_quantities: list[tuple[float, str]],
+    bare_numbers: list[float],
+    *,
+    rel_tol: float = 0.02,
+    abs_tol: float = 1e-18,
+) -> bool:
+    # 1. Check unit-qualified SI quantities extracted from the quote.
+    for q_val, q_unit in si_quantities:
+        unit_compatible = (
+            not target_unit
+            or target_unit not in _KNOWN_SI_CANONICAL_UNITS
+            or q_unit == target_unit
+        )
+        if unit_compatible and _numbers_match(target_val, q_val, rel_tol=rel_tol, abs_tol=abs_tol):
+            return True
+
+    # 2. Check bare numeric tokens scaled by engineering SI prefixes (and 1e-2 for pct/length).
+    scales: tuple[float, ...] = (
+        (*_SI_ENGINEERING_SCALES, 1e-2) if target_unit in _CENTI_UNITS else _SI_ENGINEERING_SCALES
+    )
+    for bare in bare_numbers:
+        if target_val == 0.0:
+            if bare == 0.0:
+                return True
+            continue
+        for scale in scales:
+            if _numbers_match(target_val, bare * scale, rel_tol=rel_tol, abs_tol=abs_tol):
+                return True
+    return False
+
+
+def _enum_in_quote(value: str, norm_quote: str) -> bool:
+    norm_val = normalize_for_quote_match(value)
+    if not norm_val:
+        return False
+    if norm_val in norm_quote:
+        return True
+    if "_" in norm_val:
+        return (
+            norm_val.replace("_", " ") in norm_quote
+            or norm_val.replace("_", "-") in norm_quote
+        )
+    return False
+
+
+def validate_quote_for_claim(claim: SpecClaim, quote: str) -> tuple[bool, str | None]:
+    """Verify quote substance (>=8 non-ws chars, >=2 alnum tokens) and claimed-value binding."""
+    norm_quote = normalize_for_quote_match(quote)
+    non_ws_len = sum(1 for ch in norm_quote if not ch.isspace())
+    alnum_tokens = _ALNUM_TOKEN_RE.findall(norm_quote)
+    if non_ws_len < 8 or len(alnum_tokens) < 2:
+        return (
+            False,
+            (
+                "QUOTE_VALUE_MISMATCH: verbatim quote lacks substance "
+                f"(got {non_ws_len} non-whitespace chars and {len(alnum_tokens)} alphanumeric "
+                "token(s); requires >= 8 non-whitespace chars and >= 2 alphanumeric tokens)."
+            ),
+        )
+
+    val_json = claim.value_json
+    if claim.value_type == ValueType.SCALAR:
+        raw_val = float(val_json["value"])
+        raw_unit = str(val_json.get("unit", ""))
+        target_val, target_unit = _canonicalize_target_value(raw_val, raw_unit)
+        si_quantities, bare_numbers = _extract_quote_quantities(quote, claim_unit=target_unit)
+        if not _quote_binds_number(target_val, target_unit, si_quantities, bare_numbers):
+            return (
+                False,
+                (
+                    f"QUOTE_VALUE_MISMATCH: verbatim quote does not bind claimed scalar value "
+                    f"{target_val:g} {target_unit}".strip()
+                    + f" for {claim.attr_key}."
+                ),
+            )
+        return (True, None)
+
+    if claim.value_type == ValueType.RANGE:
+        raw_unit = str(val_json.get("unit", ""))
+        bounds: list[tuple[str, float, str]] = []
+        for bound_name in ("min", "max"):
+            raw_bound = val_json.get(bound_name)
+            if raw_bound is not None:
+                b_val, b_unit = _canonicalize_target_value(float(raw_bound), raw_unit)
+                bounds.append((bound_name, b_val, b_unit))
+        effective_unit = bounds[0][2] if bounds else raw_unit.strip()
+        si_quantities, bare_numbers = _extract_quote_quantities(quote, claim_unit=effective_unit)
+        for bound_name, b_val, b_unit in bounds:
+            if not _quote_binds_number(b_val, b_unit, si_quantities, bare_numbers):
+                return (
+                    False,
+                    (
+                        f"QUOTE_VALUE_MISMATCH: verbatim quote does not bind range {bound_name} "
+                        f"bound {b_val:g} {b_unit}".strip()
+                        + f" for {claim.attr_key}."
+                    ),
+                )
+        return (True, None)
+
+    if claim.value_type == ValueType.ENUM:
+        enum_val = str(val_json["value"])
+        if not _enum_in_quote(enum_val, norm_quote):
+            return (
+                False,
+                (
+                    f"QUOTE_VALUE_MISMATCH: verbatim quote does not contain enum value "
+                    f"{enum_val!r} for {claim.attr_key}."
+                ),
+            )
+        return (True, None)
+
+    if claim.value_type == ValueType.LIST:
+        raw_items = val_json["values"] if "values" in val_json else val_json.get("value", [])
+        if not isinstance(raw_items, list) or not raw_items:
+            return (
+                False,
+                f"QUOTE_VALUE_MISMATCH: list claim for {claim.attr_key} has no items to bind.",
+            )
+        si_quantities, bare_numbers = _extract_quote_quantities(quote, claim_unit="")
+        matched_any = False
+        for item in raw_items:
+            if isinstance(item, str) and _enum_in_quote(item, norm_quote):
+                matched_any = True
+                break
+            if (
+                isinstance(item, (int, float))
+                and not isinstance(item, bool)
+                and _quote_binds_number(float(item), "", si_quantities, bare_numbers)
+            ):
+                matched_any = True
+                break
+        if not matched_any:
+            return (
+                False,
+                (
+                    f"QUOTE_VALUE_MISMATCH: verbatim quote does not match any item in list "
+                    f"for {claim.attr_key}."
+                ),
+            )
+        return (True, None)
+
+    return (True, None)
 
 
 def detect_corrupted_cmap(raw_text: str) -> CorruptedCmapReport:

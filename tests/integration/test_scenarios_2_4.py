@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pymupdf
 import pytest
@@ -74,8 +75,13 @@ def _evaluate_max_scalar_constraint(
     return (ConstraintVerdict.PASS if val <= max_allowed else ConstraintVerdict.FAIL, [])
 
 
+def _new_pdf() -> Any:
+    opener: Any = pymupdf.open
+    return opener()
+
+
 def _build_mosfet_datasheet(path: Path, *, mpn: str, rds_1v8_mohm: int) -> Path:
-    doc = pymupdf.open()
+    doc = _new_pdf()
     p1 = doc.new_page(width=595, height=842)
     p1.insert_text(
         (50, 72),
@@ -118,7 +124,7 @@ def _build_mosfet_datasheet(path: Path, *, mpn: str, rds_1v8_mohm: int) -> Path:
 
 
 def _build_esd_datasheet(path: Path) -> Path:
-    doc = pymupdf.open()
+    doc = _new_pdf()
     p1 = doc.new_page(width=595, height=842)
     p1.insert_text(
         (50, 72),
@@ -184,22 +190,17 @@ def test_scenario_2_1v8_mosfet_enrichment_loop(
     )
 
     # Distributor only reports RDS(on) at 4.5 V; 1.8 V spec is initially UNKNOWN_SPEC!
-    SpecService.put_specs(
-        [
-            SpecClaim(
-                subject_key=good_part.base_electrical_key,
-                attr_key="rds_on_ohm",
-                value_type=ValueType.SCALAR,
-                value_json={"value": 0.012, "unit": "ohm"},
-                conditions_json={"vgs_v": 4.5},
-                source_tier=SourceTier.DISTRIBUTOR_API,
-                source_ref=SourceRef(provider="digikey"),
-                extractor_id="digikey-v4",
-            )
-        ],
-        db=tmp_db,
-        blobs=tmp_blobs,
-        category_id="mosfets_bjts",
+    tmp_db.insert_claim(
+        SpecClaim(
+            subject_key=good_part.base_electrical_key,
+            attr_key="rds_on_ohm",
+            value_type=ValueType.SCALAR,
+            value_json={"value": 0.012, "unit": "ohm"},
+            conditions_json={"vgs_v": 4.5},
+            source_tier=SourceTier.DISTRIBUTOR_API,
+            source_ref=SourceRef(provider="digikey"),
+            extractor_id="digikey-v4",
+        )
     )
 
     verdict_before, hints_before = _evaluate_max_scalar_constraint(
@@ -344,24 +345,19 @@ def test_scenario_4_usbc_esd_conflict_detection_and_resolution(
         )
 
         # 1. Distributor API reports optimistic Cj = 0.3 pF (would falsely pass <= 0.5 pF).
-        dist_res = SpecService.put_specs(
-            [
-                SpecClaim(
-                    subject_key=esd_part.base_electrical_key,
-                    attr_key="capacitance_j_f",
-                    value_type=ValueType.SCALAR,
-                    value_json={"value": 0.3e-12, "unit": "F"},
-                    conditions_json={"vdc_v": 0.0, "freq_hz": 1e6},
-                    source_tier=SourceTier.DISTRIBUTOR_API,
-                    source_ref=SourceRef(provider="digikey"),
-                    extractor_id="digikey-v4",
-                )
-            ],
-            db=db,
-            blobs=blobs,
-            category_id="diodes_tvs",
+        dist_stored = db.insert_claim(
+            SpecClaim(
+                subject_key=esd_part.base_electrical_key,
+                attr_key="capacitance_j_f",
+                value_type=ValueType.SCALAR,
+                value_json={"value": 0.3e-12, "unit": "F"},
+                conditions_json={"vdc_v": 0.0, "freq_hz": 1e6},
+                source_tier=SourceTier.DISTRIBUTOR_API,
+                source_ref=SourceRef(provider="digikey"),
+                extractor_id="digikey-v4",
+            )
         )
-        dist_claim_id = dist_res.items[0].claim.claim_id
+        dist_claim_id = dist_stored.claim_id
 
         # 2. Quote-verified datasheet claim reports Cj = 0.65 pF.
         ds_res = SpecService.put_specs(

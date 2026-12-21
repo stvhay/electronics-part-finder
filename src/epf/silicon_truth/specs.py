@@ -37,7 +37,17 @@ from epf.silicon_truth.pdf_indexer import DatasheetError, index_datasheet
 from epf.silicon_truth.pdf_normalize import (
     CORRUPTED_PDF_CMAP_FLAG,
     QuoteMatchResult,
+    validate_quote_for_claim,
     verify_quote_on_page,
+)
+
+# Tier-2 `spec put` write-back API strictly accepts only datasheet or analytical tiers.
+ALLOWED_SPEC_PUT_TIERS: frozenset[SourceTier] = frozenset(
+    {
+        SourceTier.DATASHEET_VERIFIED,
+        SourceTier.DATASHEET_LLM_UNVERIFIED,
+        SourceTier.ANALYTICAL_ESTIMATE,
+    }
 )
 
 # Canonical SI units used across Layer-2 CATEGORY_PROFILES and Layer-3 extra_specs.
@@ -280,6 +290,51 @@ def _check_claim_batch_physics(db: Database, claims: Sequence[SpecClaim]) -> Non
         )
 
 
+def _infer_db_scope(db: Database) -> Scope | None:
+    """Infer target scope from standard KB database paths when not explicitly supplied."""
+    name = db.path.name.lower()
+    parent_name = db.path.parent.name.lower()
+    if parent_name == ".epf" or name in {"local.sqlite", "project.sqlite"}:
+        return Scope.PROJECT
+    if name in {"kb.sqlite", "global.sqlite"}:
+        return Scope.GLOBAL
+    return None
+
+
+def _sanitize_caller_claim(claim: SpecClaim, *, expected_scope: Scope | None) -> SpecClaim:
+    """Enforce allowed Tier-2 source tiers, scope match, and strip caller verification_status."""
+    if claim.source_tier not in ALLOWED_SPEC_PUT_TIERS:
+        raise SpecVerificationError(
+            "DISALLOWED_SOURCE_TIER",
+            (
+                f"spec put only accepts source_tier in "
+                f"{sorted(t.value for t in ALLOWED_SPEC_PUT_TIERS)}; "
+                f"got {claim.source_tier.value!r}."
+            ),
+            details={
+                "subject_key": claim.subject_key,
+                "attr_key": claim.attr_key,
+                "source_tier": claim.source_tier.value,
+                "allowed_tiers": sorted(t.value for t in ALLOWED_SPEC_PUT_TIERS),
+            },
+        )
+    if expected_scope is not None and claim.scope != expected_scope:
+        raise SpecVerificationError(
+            "SCOPE_MISMATCH",
+            (
+                f"Claim scope {claim.scope.value!r} does not match target database scope "
+                f"{expected_scope.value!r}."
+            ),
+            details={
+                "subject_key": claim.subject_key,
+                "attr_key": claim.attr_key,
+                "claim_scope": claim.scope.value,
+                "target_scope": expected_scope.value,
+            },
+        )
+    return claim.model_copy(update={"verification_status": VerificationStatus.UNVERIFIED})
+
+
 def _needs_quote_verification(claim: SpecClaim) -> bool:
     return (
         claim.source_tier
@@ -297,6 +352,19 @@ def _verify_single_claim_quote(
 ) -> tuple[SpecClaim, QuoteMatchResult | None, bool, bool, list[str], list[str]]:
     """Part 3 of the anti-hallucination guard: verbatim quote check on cited PDF page."""
     if not _needs_quote_verification(claim):
+        if require_verified:
+            raise SpecVerificationError(
+                "UNVERIFIED_SOURCE_TIER",
+                (
+                    f"Claim with source_tier={claim.source_tier.value!r} cannot satisfy "
+                    "require_verified=True (must be quote-verified to datasheet_verified)."
+                ),
+                details={
+                    "subject_key": claim.subject_key,
+                    "attr_key": claim.attr_key,
+                    "source_tier": claim.source_tier.value,
+                },
+            )
         return (claim, None, False, False, [], [])
 
     doc_sha = claim.source_ref.source_doc_sha256
@@ -413,17 +481,46 @@ def _verify_single_claim_quote(
     page_corrupt = bool(page_row["has_corrupted_cmap"]) or match.corrupted_cmap
 
     if match.matched and not page_corrupt:
-        promoted = claim.model_copy(
+        valid_quote, mismatch_reason = validate_quote_for_claim(claim, quote)
+        if valid_quote:
+            promoted = claim.model_copy(
+                update={
+                    "source_tier": SourceTier.DATASHEET_VERIFIED,
+                    "verification_status": VerificationStatus.CROSS_CHECKED,
+                }
+            )
+            return (promoted, match, True, False, [], [])
+
+        warn_msg = (
+            mismatch_reason
+            or (
+                f"QUOTE_VALUE_MISMATCH: verbatim quote on page {page_num} of {digest} "
+                "does not bind the claimed value; downgraded to datasheet_llm_unverified."
+            )
+        )
+        hint_msg = (
+            f"Run `epf datasheet slice {claim.subject_key} --pages {page_num}` and submit a "
+            "substantive verbatim_quote containing the claimed value."
+        )
+        if require_verified:
+            raise SpecVerificationError(
+                "QUOTE_VALUE_MISMATCH",
+                warn_msg,
+                details={
+                    "doc_sha256": digest,
+                    "page_num": page_num,
+                    "match_mode": match.mode.value,
+                    "corrupted_cmap": False,
+                    "enrich_hint": hint_msg,
+                },
+            )
+        downgraded_claim = claim.model_copy(
             update={
-                "source_tier": SourceTier.DATASHEET_VERIFIED,
-                "verification_status": (
-                    claim.verification_status
-                    if claim.verification_status == VerificationStatus.HUMAN_VERIFIED
-                    else VerificationStatus.CROSS_CHECKED
-                ),
+                "source_tier": SourceTier.DATASHEET_LLM_UNVERIFIED,
+                "verification_status": VerificationStatus.UNVERIFIED,
             }
         )
-        return (promoted, match, True, False, [], [])
+        return (downgraded_claim, match, False, True, [warn_msg], [hint_msg])
 
     warnings: list[str] = []
     hints: list[str] = []
@@ -539,13 +636,19 @@ class SpecService:
         blobs: BlobStore,
         require_verified: bool = False,
         category_id: str | None = None,
+        target_scope: Scope | None = None,
     ) -> SpecPutResult:
         """Validate, physics-check, quote-verify, and persist a batch of SpecClaims."""
         if not claims:
             return SpecPutResult()
 
+        expected_scope = target_scope if target_scope is not None else _infer_db_scope(db)
+        sanitized_claims = [
+            _sanitize_caller_claim(c, expected_scope=expected_scope) for c in claims
+        ]
+
         # Part 1: Strict SI / Pydantic payload normalization & validation.
-        normalized_claims = [_normalize_claim_payload(c) for c in claims]
+        normalized_claims = [_normalize_claim_payload(c) for c in sanitized_claims]
 
         # Part 2: Deterministic EE physics / sanity invariants.
         _check_claim_batch_physics(db, normalized_claims)
@@ -598,17 +701,21 @@ class SpecService:
     def get_specs(
         subject_key: str,
         *,
-        global_db: Database,
+        global_db: Database | None = None,
         project_db: Database | None = None,
         attr_key: str | None = None,
         package_code: str | None = None,
     ) -> list[ClaimGroup]:
         """Return merged ClaimGroups for ``subject_key`` (``project_local`` over ``global_kb``)."""
-        merged = _fetch_groups_from_db(
-            global_db,
-            subject_key=subject_key,
-            attr_key=attr_key,
-            package_code=package_code,
+        merged: dict[tuple[str, str, str, str], ClaimGroup] = (
+            _fetch_groups_from_db(
+                global_db,
+                subject_key=subject_key,
+                attr_key=attr_key,
+                package_code=package_code,
+            )
+            if global_db is not None
+            else {}
         )
         if project_db is not None:
             proj_groups = _fetch_groups_from_db(
@@ -710,12 +817,16 @@ class SpecService:
 
     @staticmethod
     def list_conflicts(
-        global_db: Database,
+        global_db: Database | None,
         project_db: Database | None = None,
         subject_key: str | None = None,
     ) -> list[ClaimGroup]:
         """Return all active conflicted ClaimGroups across global and optional project overlay."""
-        merged = _fetch_groups_from_db(global_db, subject_key=subject_key)
+        merged: dict[tuple[str, str, str, str], ClaimGroup] = (
+            _fetch_groups_from_db(global_db, subject_key=subject_key)
+            if global_db is not None
+            else {}
+        )
         if project_db is not None:
             proj_groups = _fetch_groups_from_db(project_db, subject_key=subject_key)
             for key, group in proj_groups.items():
