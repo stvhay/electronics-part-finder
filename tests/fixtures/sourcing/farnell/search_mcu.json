@@ -1,0 +1,53 @@
+{
+  "keywordSearchReturn": {
+    "numberOfResults": 1,
+    "products": [
+      {
+        "sku": "3682951",
+        "translatedManufacturerPartNumber": "STM32U575RIT6",
+        "vendorName": "STMICROELECTRONICS",
+        "displayName": "MCU, 32-Bit, Arm Cortex-M33, 160 MHz, 2 MB Flash",
+        "rohsStatusCode": "YES",
+        "productStatus": "STOCKED",
+        "packType": "Tray",
+        "translatedMinimumOrderQuality": 1,
+        "orderMultiples": 1,
+        "productUrl": "https://example.invalid/farnell/3682951",
+        "attributes": [
+          {
+            "attributeLabel": "IC Case Style",
+            "attributeValue": "LQFP-64"
+          }
+        ],
+        "datasheets": [
+          {
+            "url": "https://example.invalid/datasheets/stm32u575.pdf"
+          }
+        ],
+        "stock": {
+          "level": 640,
+          "leastLeadTime": 28
+        },
+        "prices": [
+          {
+            "from": 1,
+            "cost": 6.42
+          },
+          {
+            "from": 25,
+            "cost": 5.18
+          }
+        ],
+        "alternativeProducts": [
+          {
+            "sku": "3682999",
+            "translatedManufacturerPartNumber": "STM32U585RIT6",
+            "vendorName": "STMICROELECTRONICS",
+            "displayName": "MCU with crypto accelerator, LQFP-64",
+            "productUrl": "https://example.invalid/farnell/3682999"
+          }
+        ]
+      }
+    ]
+  }
+}
