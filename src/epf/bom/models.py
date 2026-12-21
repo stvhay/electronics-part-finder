@@ -59,6 +59,20 @@ _PRIVATE_PATH_RE = re.compile(
 _POSIX_START_FORBIDDEN_PREV = frozenset("._/\\-")
 _POSIX_UNQUOTED_STOP = frozenset('\r\n\\<>|"`')
 _POSIX_BAD_NEXT = frozenset("/\\<>|;\"'`\r\n")
+_BENIGN_SHORT_SLASH_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("i", "o"),
+        ("r", "w"),
+        ("n", "a"),
+        ("a", "d"),
+        ("d", "a"),
+        ("h", "l"),
+        ("p", "n"),
+        ("0", "1"),
+    }
+)
+_ABBREV_END_PUNCT = frozenset(",;:)]}>!?")
+_SENTENCE_PERIOD_FOLLOW = frozenset(",;:)]}>'\"!?")
 
 
 def _is_inline_short_abbrev(text: str, seg_start: int, slash_idx: int, after_slash: int) -> bool:
@@ -81,13 +95,22 @@ def _is_inline_short_abbrev(text: str, seg_start: int, slash_idx: int, after_sla
         q += 1
     if right_len != 1:
         return False
-    return not (q < n and text[q] in "/.")
+    if (text[slash_idx - 1].lower(), text[after_slash].lower()) not in _BENIGN_SHORT_SLASH_PAIRS:
+        return False
+    if q >= n or text[q].isspace() or text[q] in _ABBREV_END_PUNCT:
+        return True
+    return text[q] == "." and (
+        q + 1 >= n or text[q + 1].isspace() or text[q + 1] in _SENTENCE_PERIOD_FOLLOW
+    )
 
 
 def _has_embedded_posix_path(text: str) -> bool:
     """Linear-time O(N) detector for embedded POSIX absolute paths."""
     n = len(text)
     i = 0
+    cached_line_end = -1
+    cached_pos = 0
+    cached_rem_quotes = 0
     while i < n:
         i = text.find("/", i)
         if i == -1:
@@ -114,6 +137,18 @@ def _has_embedded_posix_path(text: str) -> bool:
         opening_quote = (
             text[run_start - 1] if (run_start > 0 and text[run_start - 1] in "'\"`") else None
         )
+        rem_single_quotes = -1
+        if opening_quote == "'":
+            if i + 1 > cached_line_end:
+                nl = text.find("\n", i + 1)
+                cached_line_end = n if nl == -1 else nl
+                cached_rem_quotes = text.count("'", i + 1, cached_line_end)
+                cached_pos = i + 1
+            else:
+                cached_rem_quotes -= text.count("'", cached_pos, i + 1)
+                cached_pos = i + 1
+            rem_single_quotes = cached_rem_quotes
+
         j = i + 1
         paren_depth = 0
         next_i = n
@@ -124,10 +159,14 @@ def _has_embedded_posix_path(text: str) -> bool:
                     next_i = j + 1
                     break
                 if ch == opening_quote:
-                    # Allow embedded apostrophes inside single-quoted paths ('/O'Brien/p.pdf').
-                    if opening_quote == "'" and j + 1 < n and text[j + 1].isalnum():
-                        j += 1
-                        continue
+                    # Allow embedded/possessive apostrophes inside single-quoted paths.
+                    if opening_quote == "'":
+                        rem_single_quotes -= 1
+                        if (j + 1 < n and text[j + 1].isalnum()) or (
+                            rem_single_quotes > 0 and rem_single_quotes % 2 == 1
+                        ):
+                            j += 1
+                            continue
                     next_i = j + 1
                     break
                 if ch == "/":
@@ -157,6 +196,9 @@ def _has_embedded_posix_path(text: str) -> bool:
                         break
                     paren_depth -= 1
                 elif ch == "/":
+                    if paren_depth > 0 and not text[j - 1].isspace():
+                        j += 1
+                        continue
                     k = j
                     while k + 1 < n and text[k + 1] == "/":
                         k += 1

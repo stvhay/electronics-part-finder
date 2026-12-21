@@ -3163,6 +3163,33 @@ def test_r9_embedded_space_absolute_paths_rejected_globally(
             "r12_semicolon_dir.csv",
             "pin_number,pin_name,notes\n1,VDD,Source: /NDA; Inc/private.pdf\n",
         ),
+        (
+            "pinmux_csv",
+            "r13_proj_a_b.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /Project A/B-private.pdf\n",
+        ),
+        (
+            "pinmux_csv",
+            "r13_quoted_possessive.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: '/Clients' Files/private.pdf'\n",
+        ),
+        (
+            "pinmux_csv",
+            "r13_paren_slash.csv",
+            "pin_number,pin_name,notes\n1,VDD,Source: /NDA Files (Rev A/B)/private.pdf\n",
+        ),
+        (
+            "pinmux_xml",
+            "r13_xml_pi.xml",
+            '<?xml-stylesheet type="text/xsl" href="file:///Users/alice/private.xsl"?>\n'
+            '<Mcu Package="QFN"><Pin Name="PA0" Position="1" Type="I/O"/></Mcu>\n',
+        ),
+        (
+            "pinmux_xml",
+            "r13_xml_doctype.xml",
+            '<!DOCTYPE Mcu SYSTEM "file:///Users/alice/private.dtd">\n'
+            '<Mcu Package="QFN"><Pin Name="PA0" Position="1" Type="I/O"/></Mcu>\n',
+        ),
     ]
     for fmt, fname, content in cases:
         fpath = tmp_path / fname
@@ -3221,6 +3248,16 @@ def test_r9_embedded_space_absolute_paths_rejected_globally(
             "QFN-CS-TXT",
             "r12_cs_io_txt.csv",
             "pin_number,pin_name,notes\n1,VDD,Active low /CS and I/O\n",
+        ),
+        (
+            "QFN-CS-DOT",
+            "r13_cs_io_dot.csv",
+            "pin_number,pin_name,notes\n1,VDD,Active low /CS and I/O.\n",
+        ),
+        (
+            "QFN-CS-RW",
+            "r13_cs_rw_dot.csv",
+            "pin_number,pin_name,notes\n1,VDD,Active low /CS and R/W.\n",
         ),
     ):
         fpath = tmp_path / fname

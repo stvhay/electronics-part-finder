@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
-import re
 import sqlite3
 import sys
 import time
@@ -390,7 +389,14 @@ def pinmap_import(
                     global_blobs_dir=global_blobs_dir,
                 )
             elif fmt_norm == "pinmux_xml":
-                xml_comments = re.findall(r"<!--(.*?)-->", raw_text, re.DOTALL)
+                # Scan full raw XML (covers PIs, DOCTYPE, comments, CDATA) plus parsed tokens.
+                assert_global_text_non_nda(
+                    raw_text,
+                    label="PinMap XML source",
+                    project_db_path=project_db_path,
+                    project_blobs_dir=project_blobs_dir,
+                    global_blobs_dir=global_blobs_dir,
+                )
                 try:
                     xml_root = ET.fromstring(raw_text)
                 except ET.ParseError:
@@ -406,16 +412,8 @@ def pinmap_import(
                             xml_tokens.append(attr_k)
                             xml_tokens.append(attr_v)
                     assert_global_object_non_nda(
-                        [xml_comments, xml_tokens],
+                        xml_tokens,
                         label="PinMap XML node",
-                        project_db_path=project_db_path,
-                        project_blobs_dir=project_blobs_dir,
-                        global_blobs_dir=global_blobs_dir,
-                    )
-                else:
-                    assert_global_text_non_nda(
-                        raw_text,
-                        label="PinMap import source",
                         project_db_path=project_db_path,
                         project_blobs_dir=project_blobs_dir,
                         global_blobs_dir=global_blobs_dir,
