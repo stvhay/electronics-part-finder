@@ -1,0 +1,54 @@
+{
+  "queried_identifier_type": "DKPN",
+  "queried_identifier": "296-TPS62840YBGRTR-ND",
+  "top_level_keys": [
+    "ProductSubstitutes",
+    "ProductSubstitutesCount",
+    "SearchLocaleUsed"
+  ],
+  "ProductSubstitutesCount": 3,
+  "SearchLocaleUsed": {
+    "Site": "US",
+    "Language": "en",
+    "Currency": "USD"
+  },
+  "ProductSubstitutesSample": [
+    {
+      "SubstituteType": "Similar",
+      "ProductUrl": "/en/products/detail/richtek-usa-inc/RT5707AWSC/9178343",
+      "Description": "IC REG BUCK PROG 400MA 8WLCSP",
+      "Manufacturer": {
+        "Id": 1028,
+        "Name": "Richtek USA Inc."
+      },
+      "ManufacturerProductNumber": "RT5707AWSC",
+      "UnitPrice": "1.17",
+      "DigiKeyProductNumber": "RT5707AWSCTR-ND"
+    },
+    {
+      "SubstituteType": "Similar",
+      "ProductUrl": "/en/products/detail/richtek-usa-inc/RT5707AWSC/9178343",
+      "Description": "IC REG BUCK PROG 400MA 8WLCSP",
+      "Manufacturer": {
+        "Id": 1028,
+        "Name": "Richtek USA Inc."
+      },
+      "ManufacturerProductNumber": "RT5707AWSC",
+      "UnitPrice": "1.17",
+      "QuantityAvailable": 3402,
+      "DigiKeyProductNumber": "RT5707AWSCCT-ND"
+    },
+    {
+      "SubstituteType": "Similar",
+      "ProductUrl": "/en/products/detail/richtek-usa-inc/RT5707AWSC/9178343",
+      "Description": "IC REG BUCK PROG 400MA 8WLCSP",
+      "Manufacturer": {
+        "Id": 1028,
+        "Name": "Richtek USA Inc."
+      },
+      "ManufacturerProductNumber": "RT5707AWSC",
+      "UnitPrice": "1.17",
+      "DigiKeyProductNumber": "RT5707AWSCDKR-ND"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "status_code": 200,
+  "headers": {
+    "captured": {
+      "cf-cache-status": "DYNAMIC",
+      "content-type": "application/json",
+      "date": "Mon, 21 Dec 2026 01:49:14 GMT",
+      "server": "cloudflare"
+    },
+    "other_header_names": [
+      "access-control-allow-origin",
+      "alt-svc",
+      "cf-ray",
+      "connection",
+      "content-encoding",
+      "set-cookie [redacted-name-category]",
+      "strict-transport-security",
+      "transfer-encoding",
+      "x-request-id"
+    ]
+  },
+  "body": {
+    "access_token": "[REDACTED]",
+    "expires_in": 599,
+    "token_type": "Bearer"
+  }
+}

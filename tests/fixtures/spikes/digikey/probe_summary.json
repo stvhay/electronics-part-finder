@@ -1,0 +1,337 @@
+{
+  "base_url": "https://api.digikey.com",
+  "max_requests": 12,
+  "auth": {
+    "status_code": 200,
+    "response_keys": [
+      "access_token",
+      "expires_in",
+      "token_type"
+    ],
+    "token_type": "Bearer",
+    "expires_in": 599,
+    "scope": null,
+    "has_access_token": true,
+    "has_refresh_token": false
+  },
+  "requests": [
+    {
+      "seq": 1,
+      "label": "oauth2_token",
+      "method": "POST",
+      "path": "/v1/oauth2/token",
+      "status_code": 200,
+      "elapsed_ms": 143.9,
+      "response_bytes": 160,
+      "headers": {
+        "captured": {
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json",
+          "date": "Mon, 21 Dec 2026 01:49:14 GMT",
+          "server": "cloudflare"
+        },
+        "other_header_names": [
+          "access-control-allow-origin",
+          "alt-svc",
+          "cf-ray",
+          "connection",
+          "content-encoding",
+          "set-cookie [redacted-name-category]",
+          "strict-transport-security",
+          "transfer-encoding",
+          "x-request-id"
+        ]
+      }
+    },
+    {
+      "seq": 2,
+      "label": "categories",
+      "method": "GET",
+      "path": "/products/v4/search/categories",
+      "status_code": 200,
+      "elapsed_ms": 615.1,
+      "response_bytes": 119887,
+      "headers": {
+        "captured": {
+          "cache-control": "no-cache, no-store, max-age=0",
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 01:49:15 GMT",
+          "expires": "-1",
+          "pragma": "no-cache",
+          "server": "cloudflare",
+          "x-ratelimit-limit": "1000",
+          "x-ratelimit-remaining": "999"
+        },
+        "other_header_names": [
+          "access-control-allow-headers",
+          "access-control-allow-methods",
+          "access-control-max-age",
+          "alt-svc",
+          "cf-ray",
+          "connection",
+          "content-encoding",
+          "strict-transport-security",
+          "transfer-encoding",
+          "x-digikey-request-id [redacted-name-category]",
+          "x-request-id"
+        ]
+      }
+    },
+    {
+      "seq": 3,
+      "label": "keyword_mlcc",
+      "method": "POST",
+      "path": "/products/v4/search/keyword",
+      "status_code": 200,
+      "elapsed_ms": 1805.6,
+      "response_bytes": 68928,
+      "headers": {
+        "captured": {
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 01:49:17 GMT",
+          "server": "cloudflare",
+          "x-ratelimit-limit": "1000",
+          "x-ratelimit-remaining": "998"
+        },
+        "other_header_names": [
+          "<same-as-seq-2>"
+        ]
+      }
+    },
+    {
+      "seq": 4,
+      "label": "keyword_mosfet",
+      "method": "POST",
+      "path": "/products/v4/search/keyword",
+      "status_code": 200,
+      "elapsed_ms": 1905.2,
+      "response_bytes": 83853,
+      "headers": {
+        "captured": {
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 01:49:19 GMT",
+          "server": "cloudflare",
+          "x-ratelimit-limit": "1000",
+          "x-ratelimit-remaining": "997"
+        },
+        "other_header_names": [
+          "<same-as-seq-2>"
+        ]
+      }
+    },
+    {
+      "seq": 5,
+      "label": "keyword_tps62840",
+      "method": "POST",
+      "path": "/products/v4/search/keyword",
+      "status_code": 200,
+      "elapsed_ms": 874.3,
+      "response_bytes": 25532,
+      "headers": {
+        "captured": {
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 01:49:20 GMT",
+          "server": "cloudflare",
+          "x-ratelimit-limit": "1000",
+          "x-ratelimit-remaining": "996"
+        },
+        "other_header_names": [
+          "<same-as-seq-2>"
+        ]
+      }
+    },
+    {
+      "seq": 6,
+      "label": "productdetails_tps62840",
+      "method": "GET",
+      "path": "/products/v4/search/296-TPS62840YBGRTR-ND/productdetails",
+      "status_code": 200,
+      "elapsed_ms": 3861.8,
+      "response_bytes": 7733,
+      "headers": {
+        "captured": {
+          "cache-control": "no-cache, no-store, max-age=0",
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 01:49:24 GMT",
+          "expires": "-1",
+          "pragma": "no-cache",
+          "server": "cloudflare",
+          "x-ratelimit-limit": "1000",
+          "x-ratelimit-remaining": "995"
+        },
+        "other_header_names": [
+          "<same-as-seq-2>"
+        ]
+      }
+    },
+    {
+      "seq": 7,
+      "label": "substitutions_tps62840_dkpn",
+      "method": "GET",
+      "path": "/products/v4/search/296-TPS62840YBGRTR-ND/substitutions",
+      "status_code": 200,
+      "elapsed_ms": 483.9,
+      "response_bytes": 1041,
+      "headers": {
+        "captured": {
+          "cache-control": "no-cache, no-store, max-age=0",
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 01:49:24 GMT",
+          "expires": "-1",
+          "pragma": "no-cache",
+          "server": "cloudflare",
+          "x-ratelimit-limit": "1000",
+          "x-ratelimit-remaining": "994"
+        },
+        "other_header_names": [
+          "<same-as-seq-2>"
+        ]
+      }
+    },
+    {
+      "seq": 8,
+      "label": "substitutions_tps62840_mpn",
+      "method": "GET",
+      "path": "/products/v4/search/TPS62840YBGR/substitutions",
+      "status_code": 200,
+      "elapsed_ms": 421.1,
+      "response_bytes": 1041,
+      "headers": {
+        "captured": {
+          "cache-control": "no-cache, no-store, max-age=0",
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 01:49:24 GMT",
+          "expires": "-1",
+          "pragma": "no-cache",
+          "server": "cloudflare",
+          "x-ratelimit-limit": "1000",
+          "x-ratelimit-remaining": "993"
+        },
+        "other_header_names": [
+          "<same-as-seq-2>"
+        ]
+      }
+    },
+    {
+      "seq": 9,
+      "label": "productdetails_mlcc",
+      "method": "GET",
+      "path": "/products/v4/search/490-GRM155R60J106ME05DTR-ND/productdetails",
+      "status_code": 200,
+      "elapsed_ms": 2879.0,
+      "response_bytes": 6367,
+      "headers": {
+        "captured": {
+          "cache-control": "no-cache, no-store, max-age=0",
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 01:49:27 GMT",
+          "expires": "-1",
+          "pragma": "no-cache",
+          "server": "cloudflare",
+          "x-ratelimit-limit": "1000",
+          "x-ratelimit-remaining": "992"
+        },
+        "other_header_names": [
+          "<same-as-seq-2>"
+        ]
+      }
+    },
+    {
+      "seq": 10,
+      "label": "substitutions_tps62840_base",
+      "method": "GET",
+      "path": "/products/v4/search/TPS62840/substitutions",
+      "status_code": 404,
+      "elapsed_ms": 221.5,
+      "response_bytes": 222,
+      "headers": {
+        "captured": {
+          "cache-control": "no-cache, no-store, max-age=0",
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 01:49:28 GMT",
+          "expires": "-1",
+          "pragma": "no-cache",
+          "server": "cloudflare",
+          "x-ratelimit-limit": "1000",
+          "x-ratelimit-remaining": "991"
+        },
+        "other_header_names": [
+          "<same-as-seq-2>"
+        ]
+      }
+    },
+    {
+      "seq": 11,
+      "label": "oauth2_token_param_filter",
+      "method": "POST",
+      "path": "/v1/oauth2/token",
+      "status_code": 200,
+      "elapsed_ms": 109.2,
+      "response_bytes": 160,
+      "headers": {
+        "captured": {
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json",
+          "date": "Mon, 21 Dec 2026 01:50:04 GMT",
+          "server": "cloudflare"
+        },
+        "other_header_names": [
+          "access-control-allow-origin",
+          "alt-svc",
+          "cf-ray",
+          "connection",
+          "content-encoding",
+          "set-cookie [redacted-name-category]",
+          "strict-transport-security",
+          "transfer-encoding",
+          "x-request-id"
+        ]
+      }
+    },
+    {
+      "seq": 12,
+      "label": "keyword_mlcc_param_filter",
+      "method": "POST",
+      "path": "/products/v4/search/keyword",
+      "status_code": 200,
+      "elapsed_ms": 1464.1,
+      "response_bytes": 37439,
+      "headers": {
+        "captured": {
+          "cf-cache-status": "DYNAMIC",
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 01:50:05 GMT",
+          "server": "cloudflare",
+          "x-ratelimit-limit": "1000",
+          "x-ratelimit-remaining": "990"
+        },
+        "other_header_names": [
+          "<same-as-seq-2>"
+        ]
+      }
+    }
+  ],
+  "findings": {
+    "category_ids": {
+      "ceramic_capacitors": 60,
+      "single_fets_mosfets": 278,
+      "dc_dc_switching_regulators": 739
+    },
+    "category_tree_stats": {
+      "root_count": 50,
+      "total_nodes": 1201,
+      "leaf_nodes": 1060,
+      "product_count": 50
+    }
+  },
+  "total_requests_used": 12
+}

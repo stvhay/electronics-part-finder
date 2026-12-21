@@ -1,0 +1,1152 @@
+{
+  "top_level_keys": [
+    "AppliedParametricFiltersDto",
+    "ExactMatches",
+    "FilterOptions",
+    "Products",
+    "ProductsCount",
+    "SearchLocaleUsed"
+  ],
+  "ProductsCount": 45,
+  "ExactMatchesCount": 0,
+  "ProductsReturnedInResponse": 10,
+  "SearchLocaleUsed": {
+    "Site": "US",
+    "Language": "en",
+    "Currency": "USD"
+  },
+  "AppliedParametricFiltersDto": [],
+  "FilterOptions": {
+    "Manufacturers": {
+      "count": 10,
+      "sample": [
+        {
+          "Id": 4713,
+          "Value": "Cal-Chip Electronics, Inc.",
+          "ProductCount": 4
+        },
+        {
+          "Id": 2873,
+          "Value": "Holy Stone Enterprise Co., Ltd.",
+          "ProductCount": 1
+        },
+        {
+          "Id": 399,
+          "Value": "KEMET",
+          "ProductCount": 3
+        },
+        {
+          "Id": 478,
+          "Value": "KYOCERA AVX",
+          "ProductCount": 4
+        },
+        {
+          "Id": 490,
+          "Value": "Murata Electronics",
+          "ProductCount": 18
+        }
+      ]
+    },
+    "Packaging": {
+      "count": 3,
+      "sample": [
+        {
+          "Id": 2,
+          "Value": "Cut Tape (CT)",
+          "ProductCount": 45
+        },
+        {
+          "Id": 243,
+          "Value": "Digi-Reel®",
+          "ProductCount": 45
+        },
+        {
+          "Id": 1,
+          "Value": "Tape & Reel (TR)",
+          "ProductCount": 45
+        }
+      ]
+    },
+    "Status": {
+      "count": 3,
+      "sample": [
+        {
+          "Id": 0,
+          "Value": "Active",
+          "ProductCount": 40
+        },
+        {
+          "Id": 2,
+          "Value": "Discontinued at DigiKey",
+          "ProductCount": 2
+        },
+        {
+          "Id": 7,
+          "Value": "Not For New Designs",
+          "ProductCount": 3
+        }
+      ]
+    },
+    "Series": {
+      "count": 18,
+      "sample": [
+        {
+          "Id": 1727,
+          "Value": "CC",
+          "ProductCount": 4
+        },
+        {
+          "Id": 11392,
+          "Value": "CL",
+          "ProductCount": 3
+        },
+        {
+          "Id": 15392,
+          "Value": "GMC",
+          "ProductCount": 4
+        },
+        {
+          "Id": 41097,
+          "Value": "GRJ",
+          "ProductCount": 1
+        },
+        {
+          "Id": 5390,
+          "Value": "GRM",
+          "ProductCount": 12
+        }
+      ]
+    },
+    "ParametricFiltersCount": 16,
+    "ParametricFilters": [
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 2049,
+        "ParameterName": "Capacitance",
+        "ParameterType": "UnitOfMeasure",
+        "ValueCount": 3,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "10000 pF",
+            "ValueName": "10000 pF"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "0.1 µF",
+            "ValueName": "0.1 µF"
+          },
+          {
+            "ProductCount": 43,
+            "ValueId": "10 µF",
+            "ValueName": "10 µF"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 3,
+        "ParameterName": "Tolerance",
+        "ParameterType": "String",
+        "ValueCount": 3,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "2503",
+            "ValueName": "±5%"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "1340",
+            "ValueName": "±10%"
+          },
+          {
+            "ProductCount": 43,
+            "ValueId": "1900",
+            "ValueName": "±20%"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 14,
+        "ParameterName": "Voltage - Rated",
+        "ParameterType": "String",
+        "ValueCount": 6,
+        "SampleValues": [
+          {
+            "ProductCount": 4,
+            "ValueId": "132007",
+            "ValueName": "2.5V"
+          },
+          {
+            "ProductCount": 17,
+            "ValueId": "228504",
+            "ValueName": "4V"
+          },
+          {
+            "ProductCount": 20,
+            "ValueId": "252155",
+            "ValueName": "6.3V"
+          },
+          {
+            "ProductCount": 2,
+            "ValueId": "74515",
+            "ValueName": "10V"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 17,
+        "ParameterName": "Temperature Coefficient",
+        "ParameterType": "String",
+        "ValueCount": 5,
+        "SampleValues": [
+          {
+            "ProductCount": 31,
+            "ValueId": "422407",
+            "ValueName": "X5R"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "422408",
+            "ValueName": "X5S"
+          },
+          {
+            "ProductCount": 8,
+            "ValueId": "422413",
+            "ValueName": "X6S"
+          },
+          {
+            "ProductCount": 2,
+            "ValueId": "422415",
+            "ValueName": "X7R"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 252,
+        "ParameterName": "Operating Temperature",
+        "ParameterType": "String",
+        "ValueCount": 3,
+        "SampleValues": [
+          {
+            "ProductCount": 8,
+            "ValueId": "242904",
+            "ValueName": "-55°C ~ 105°C"
+          },
+          {
+            "ProductCount": 5,
+            "ValueId": "242918",
+            "ValueName": "-55°C ~ 125°C"
+          },
+          {
+            "ProductCount": 32,
+            "ValueId": "243000",
+            "ValueName": "-55°C ~ 85°C"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 5,
+        "ParameterName": "Features",
+        "ParameterType": "String",
+        "ValueCount": 3,
+        "SampleValues": [
+          {
+            "ProductCount": 43,
+            "ValueId": "1",
+            "ValueName": "-"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "359752",
+            "ValueName": "Interposer Termination"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "404906",
+            "ValueName": "Soft Termination"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 707,
+        "ParameterName": "Ratings",
+        "ParameterType": "String",
+        "ValueCount": 3,
+        "SampleValues": [
+          {
+            "ProductCount": 38,
+            "ValueId": "1",
+            "ValueName": "-"
+          },
+          {
+            "ProductCount": 6,
+            "ValueId": "312105",
+            "ValueName": "AEC-Q200"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "334196",
+            "ValueName": "COTS"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 405,
+        "ParameterName": "Applications",
+        "ParameterType": "String",
+        "ValueCount": 9,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "307691",
+            "ValueName": "Acoustic Noise Reduction"
+          },
+          {
+            "ProductCount": 6,
+            "ValueId": "316912",
+            "ValueName": "Automotive"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "322041",
+            "ValueName": "Boardflex Sensitive"
+          },
+          {
+            "ProductCount": 2,
+            "ValueId": "323975",
+            "ValueName": "Bypass, Decoupling"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 1531,
+        "ParameterName": "Failure Rate",
+        "ParameterType": "String",
+        "ValueCount": 1,
+        "SampleValues": [
+          {
+            "ProductCount": 36,
+            "ValueId": "1",
+            "ValueName": "-"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 69,
+        "ParameterName": "Mounting Type",
+        "ParameterType": "String",
+        "ValueCount": 2,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "1",
+            "ValueName": "-"
+          },
+          {
+            "ProductCount": 44,
+            "ValueId": "409416",
+            "ValueName": "Surface Mount, MLCC"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 16,
+        "ParameterName": "Package / Case",
+        "ParameterType": "String",
+        "ValueCount": 2,
+        "SampleValues": [
+          {
+            "ProductCount": 44,
+            "ValueId": "39158",
+            "ValueName": "0402 (1005 Metric)"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "1",
+            "ValueName": "-"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 46,
+        "ParameterName": "Size / Dimension",
+        "ParameterType": "String",
+        "ValueCount": 2,
+        "SampleValues": [
+          {
+            "ProductCount": 44,
+            "ValueId": "6310",
+            "ValueName": "0.039\" L x 0.020\" W (1.00mm x 0.50mm)"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "1",
+            "ValueName": "-"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 1500,
+        "ParameterName": "Height - Seated (Max)",
+        "ParameterType": "String",
+        "ValueCount": 2,
+        "SampleValues": [
+          {
+            "ProductCount": 3,
+            "ValueId": "5576",
+            "ValueName": "0.028\" (0.70mm)"
+          },
+          {
+            "ProductCount": 42,
+            "ValueId": "1",
+            "ValueName": "-"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 1501,
+        "ParameterName": "Thickness (Max)",
+        "ParameterType": "String",
+        "ValueCount": 8,
+        "SampleValues": [
+          {
+            "ProductCount": 1,
+            "ValueId": "5212",
+            "ValueName": "0.020\" (0.50mm)"
+          },
+          {
+            "ProductCount": 4,
+            "ValueId": "5314",
+            "ValueName": "0.022\" (0.55mm)"
+          },
+          {
+            "ProductCount": 1,
+            "ValueId": "5376",
+            "ValueName": "0.024\" (0.60mm)"
+          },
+          {
+            "ProductCount": 5,
+            "ValueId": "5511",
+            "ValueName": "0.026\" (0.65mm)"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 508,
+        "ParameterName": "Lead Spacing",
+        "ParameterType": "String",
+        "ValueCount": 1,
+        "SampleValues": [
+          {
+            "ProductCount": 45,
+            "ValueId": "1",
+            "ValueName": "-"
+          }
+        ]
+      },
+      {
+        "Category": {
+          "Id": 60,
+          "Value": "Ceramic Capacitors"
+        },
+        "ParameterId": 4,
+        "ParameterName": "Lead Style",
+        "ParameterType": "String",
+        "ValueCount": 1,
+        "SampleValues": [
+          {
+            "ProductCount": 45,
+            "ValueId": "1",
+            "ValueName": "-"
+          }
+        ]
+      }
+    ]
+  },
+  "ExactMatchesSample": [],
+  "ProductsSample": [
+    {
+      "Description": {
+        "ProductDescription": "CAP CER 10UF 6.3V X5R 0402",
+        "DetailedDescription": "10 µF ±20% 6.3V Ceramic Capacitor X5R 0402 (1005 Metric)"
+      },
+      "Manufacturer": {
+        "Id": 490,
+        "Name": "Murata Electronics"
+      },
+      "ManufacturerProductNumber": "GRM155R60J106ME05D",
+      "UnitPrice": 0.1,
+      "ProductUrl": "https://www.digikey.com/en/products/detail/murata-electronics/GRM155R60J106ME05D/11500166",
+      "DatasheetUrl": "https://pim.murata.com/asset/pim4/ceramicCapacitorSMD/GRM155R60J106ME05-01A-EN_PDF_CERAMICCAPACITORSMD",
+      "PhotoUrl": "[trimmed]",
+      "ProductVariations": [
+        {
+          "DigiKeyProductNumber": "490-GRM155R60J106ME05DTR-ND",
+          "PackageType": {
+            "Id": 1,
+            "Name": "Tape & Reel (TR)"
+          },
+          "StandardPricing": [
+            {
+              "BreakQuantity": 10000,
+              "UnitPrice": 0.01317,
+              "TotalPrice": 131.7
+            },
+            {
+              "BreakQuantity": 30000,
+              "UnitPrice": 0.01164,
+              "TotalPrice": 349.2
+            }
+          ],
+          "MyPricing": "[REDACTED]",
+          "MarketPlace": false,
+          "TariffActive": true,
+          "Supplier": {
+            "Id": 490,
+            "Name": "Murata Electronics"
+          },
+          "QuantityAvailableforPackageType": 6580000,
+          "MaxQuantityForDistribution": 50000,
+          "MinimumOrderQuantity": 10000,
+          "DigiReelFee": 0.0
+        },
+        {
+          "DigiKeyProductNumber": "490-GRM155R60J106ME05DCT-ND",
+          "PackageType": {
+            "Id": 2,
+            "Name": "Cut Tape (CT)"
+          },
+          "StandardPricing": [
+            {
+              "BreakQuantity": 1,
+              "UnitPrice": 0.1,
+              "TotalPrice": 0.1
+            },
+            {
+              "BreakQuantity": 10,
+              "UnitPrice": 0.052,
+              "TotalPrice": 0.52
+            },
+            {
+              "BreakQuantity": 50,
+              "UnitPrice": 0.0358,
+              "TotalPrice": 1.79
+            },
+            {
+              "BreakQuantity": 100,
+              "UnitPrice": 0.0309,
+              "TotalPrice": 3.09
+            },
+            {
+              "BreakQuantity": 500,
+              "UnitPrice": 0.02246,
+              "TotalPrice": 11.23
+            }
+          ],
+          "MyPricing": "[REDACTED]",
+          "MarketPlace": false,
+          "TariffActive": true,
+          "Supplier": {
+            "Id": 490,
+            "Name": "Murata Electronics"
+          },
+          "QuantityAvailableforPackageType": 6585072,
+          "MaxQuantityForDistribution": 50000,
+          "MinimumOrderQuantity": 1,
+          "DigiReelFee": 0.0
+        },
+        {
+          "DigiKeyProductNumber": "490-GRM155R60J106ME05DDKR-ND",
+          "PackageType": {
+            "Id": 243,
+            "Name": "Digi-Reel®"
+          },
+          "StandardPricing": [
+            {
+              "BreakQuantity": 1,
+              "UnitPrice": 0.1,
+              "TotalPrice": 0.1
+            },
+            {
+              "BreakQuantity": 10,
+              "UnitPrice": 0.052,
+              "TotalPrice": 0.52
+            },
+            {
+              "BreakQuantity": 50,
+              "UnitPrice": 0.0358,
+              "TotalPrice": 1.79
+            },
+            {
+              "BreakQuantity": 100,
+              "UnitPrice": 0.0309,
+              "TotalPrice": 3.09
+            },
+            {
+              "BreakQuantity": 500,
+              "UnitPrice": 0.02246,
+              "TotalPrice": 11.23
+            }
+          ],
+          "MyPricing": "[REDACTED]",
+          "MarketPlace": false,
+          "TariffActive": true,
+          "Supplier": {
+            "Id": 490,
+            "Name": "Murata Electronics"
+          },
+          "QuantityAvailableforPackageType": 6585072,
+          "MaxQuantityForDistribution": 100000,
+          "MinimumOrderQuantity": 1,
+          "StandardPackage": 1,
+          "DigiReelFee": 7.0
+        }
+      ],
+      "QuantityAvailable": 6585072,
+      "ProductStatus": {
+        "Id": 0,
+        "Status": "Active"
+      },
+      "BackOrderNotAllowed": false,
+      "NormallyStocking": true,
+      "Discontinued": false,
+      "EndOfLife": false,
+      "Ncnr": false,
+      "PrimaryVideoUrl": "",
+      "Parameters": [
+        {
+          "ParameterId": 2049,
+          "ParameterText": "Capacitance",
+          "ParameterType": "UnitOfMeasure",
+          "ValueId": "10 µF",
+          "ValueText": "10 µF"
+        },
+        {
+          "ParameterId": 3,
+          "ParameterText": "Tolerance",
+          "ParameterType": "String",
+          "ValueId": "1900",
+          "ValueText": "±20%"
+        },
+        {
+          "ParameterId": 14,
+          "ParameterText": "Voltage - Rated",
+          "ParameterType": "String",
+          "ValueId": "252155",
+          "ValueText": "6.3V"
+        },
+        {
+          "ParameterId": 17,
+          "ParameterText": "Temperature Coefficient",
+          "ParameterType": "String",
+          "ValueId": "422407",
+          "ValueText": "X5R"
+        },
+        {
+          "ParameterId": 252,
+          "ParameterText": "Operating Temperature",
+          "ParameterType": "String",
+          "ValueId": "243000",
+          "ValueText": "-55°C ~ 85°C"
+        },
+        {
+          "ParameterId": 5,
+          "ParameterText": "Features",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 707,
+          "ParameterText": "Ratings",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 405,
+          "ParameterText": "Applications",
+          "ParameterType": "String",
+          "ValueId": "350483",
+          "ValueText": "General Purpose"
+        },
+        {
+          "ParameterId": 1531,
+          "ParameterText": "Failure Rate",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 69,
+          "ParameterText": "Mounting Type",
+          "ParameterType": "String",
+          "ValueId": "409416",
+          "ValueText": "Surface Mount, MLCC"
+        },
+        {
+          "ParameterId": 16,
+          "ParameterText": "Package / Case",
+          "ParameterType": "String",
+          "ValueId": "39158",
+          "ValueText": "0402 (1005 Metric)"
+        },
+        {
+          "ParameterId": 46,
+          "ParameterText": "Size / Dimension",
+          "ParameterType": "String",
+          "ValueId": "6310",
+          "ValueText": "0.039\" L x 0.020\" W (1.00mm x 0.50mm)"
+        },
+        {
+          "ParameterId": 1500,
+          "ParameterText": "Height - Seated (Max)",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 1501,
+          "ParameterText": "Thickness (Max)",
+          "ParameterType": "String",
+          "ValueId": "5576",
+          "ValueText": "0.028\" (0.70mm)"
+        },
+        {
+          "ParameterId": 508,
+          "ParameterText": "Lead Spacing",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 4,
+          "ParameterText": "Lead Style",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        }
+      ],
+      "BaseProductNumber": {
+        "Id": 179456,
+        "Name": "GRM155R60J"
+      },
+      "Category": {
+        "CategoryId": 3,
+        "ParentId": 0,
+        "Name": "Capacitors",
+        "ProductCount": 0,
+        "NewProductCount": 0,
+        "ImageUrl": "[trimmed]",
+        "SeoDescription": "[trimmed]",
+        "ChildCategories": [
+          {
+            "CategoryId": 60,
+            "ParentId": 3,
+            "Name": "Ceramic Capacitors",
+            "ProductCount": 0,
+            "NewProductCount": 0,
+            "ImageUrl": "[trimmed]",
+            "SeoDescription": "[trimmed]",
+            "ChildCategories": []
+          }
+        ]
+      },
+      "ManufacturerLeadWeeks": "17",
+      "ManufacturerPublicQuantity": 0,
+      "Series": {
+        "Id": 5390,
+        "Name": "GRM"
+      },
+      "Classifications": {
+        "ReachStatus": "REACH Unaffected",
+        "RohsStatus": "ROHS3 Compliant",
+        "MoistureSensitivityLevel": "1  (Unlimited)",
+        "ExportControlClassNumber": "EAR99",
+        "HtsusCode": "8532.24.0020"
+      },
+      "OtherNames": [
+        "490-GRM155R60J106ME05DCT",
+        "490-GRM155R60J106ME05DDKR",
+        "490-GRM155R60J106ME05DTR"
+      ]
+    },
+    {
+      "Description": {
+        "ProductDescription": "CAP CER 10UF 6.3V X5R 0402",
+        "DetailedDescription": "10 µF ±20% 6.3V Ceramic Capacitor X5R 0402 (1005 Metric)"
+      },
+      "Manufacturer": {
+        "Id": 490,
+        "Name": "Murata Electronics"
+      },
+      "ManufacturerProductNumber": "GRM155R60J106ME05J",
+      "UnitPrice": 0.1,
+      "ProductUrl": "https://www.digikey.com/en/products/detail/murata-electronics/GRM155R60J106ME05J/13904967",
+      "DatasheetUrl": "https://pim.murata.com/asset/pim4/ceramicCapacitorSMD/GRM155R60J106ME05-01A-EN_PDF_CERAMICCAPACITORSMD",
+      "PhotoUrl": "[trimmed]",
+      "ProductVariations": [
+        {
+          "DigiKeyProductNumber": "490-GRM155R60J106ME05JTR-ND",
+          "PackageType": {
+            "Id": 1,
+            "Name": "Tape & Reel (TR)"
+          },
+          "StandardPricing": [
+            {
+              "BreakQuantity": 40000,
+              "UnitPrice": 0.01131,
+              "TotalPrice": 452.4
+            },
+            {
+              "BreakQuantity": 120000,
+              "UnitPrice": 0.01028,
+              "TotalPrice": 1233.6
+            }
+          ],
+          "MyPricing": "[REDACTED]",
+          "MarketPlace": false,
+          "TariffActive": true,
+          "Supplier": {
+            "Id": 490,
+            "Name": "Murata Electronics"
+          },
+          "QuantityAvailableforPackageType": 340000,
+          "MaxQuantityForDistribution": 50000,
+          "MinimumOrderQuantity": 40000,
+          "DigiReelFee": 0.0
+        },
+        {
+          "DigiKeyProductNumber": "490-GRM155R60J106ME05JCT-ND",
+          "PackageType": {
+            "Id": 2,
+            "Name": "Cut Tape (CT)"
+          },
+          "StandardPricing": [
+            {
+              "BreakQuantity": 1,
+              "UnitPrice": 0.1,
+              "TotalPrice": 0.1
+            },
+            {
+              "BreakQuantity": 10,
+              "UnitPrice": 0.052,
+              "TotalPrice": 0.52
+            },
+            {
+              "BreakQuantity": 50,
+              "UnitPrice": 0.0358,
+              "TotalPrice": 1.79
+            },
+            {
+              "BreakQuantity": 100,
+              "UnitPrice": 0.0309,
+              "TotalPrice": 3.09
+            },
+            {
+              "BreakQuantity": 500,
+              "UnitPrice": 0.02246,
+              "TotalPrice": 11.23
+            }
+          ],
+          "MyPricing": "[REDACTED]",
+          "MarketPlace": false,
+          "TariffActive": true,
+          "Supplier": {
+            "Id": 490,
+            "Name": "Murata Electronics"
+          },
+          "QuantityAvailableforPackageType": 353683,
+          "MaxQuantityForDistribution": 50000,
+          "MinimumOrderQuantity": 1,
+          "DigiReelFee": 0.0
+        },
+        {
+          "DigiKeyProductNumber": "490-GRM155R60J106ME05JDKR-ND",
+          "PackageType": {
+            "Id": 243,
+            "Name": "Digi-Reel®"
+          },
+          "StandardPricing": [
+            {
+              "BreakQuantity": 1,
+              "UnitPrice": 0.1,
+              "TotalPrice": 0.1
+            },
+            {
+              "BreakQuantity": 10,
+              "UnitPrice": 0.052,
+              "TotalPrice": 0.52
+            },
+            {
+              "BreakQuantity": 50,
+              "UnitPrice": 0.0358,
+              "TotalPrice": 1.79
+            },
+            {
+              "BreakQuantity": 100,
+              "UnitPrice": 0.0309,
+              "TotalPrice": 3.09
+            },
+            {
+              "BreakQuantity": 500,
+              "UnitPrice": 0.02246,
+              "TotalPrice": 11.23
+            }
+          ],
+          "MyPricing": "[REDACTED]",
+          "MarketPlace": false,
+          "TariffActive": true,
+          "Supplier": {
+            "Id": 490,
+            "Name": "Murata Electronics"
+          },
+          "QuantityAvailableforPackageType": 353683,
+          "MaxQuantityForDistribution": 100000,
+          "MinimumOrderQuantity": 1,
+          "StandardPackage": 1,
+          "DigiReelFee": 7.0
+        }
+      ],
+      "QuantityAvailable": 353683,
+      "ProductStatus": {
+        "Id": 0,
+        "Status": "Active"
+      },
+      "BackOrderNotAllowed": false,
+      "NormallyStocking": true,
+      "Discontinued": false,
+      "EndOfLife": false,
+      "Ncnr": false,
+      "PrimaryVideoUrl": "",
+      "Parameters": [
+        {
+          "ParameterId": 2049,
+          "ParameterText": "Capacitance",
+          "ParameterType": "UnitOfMeasure",
+          "ValueId": "10 µF",
+          "ValueText": "10 µF"
+        },
+        {
+          "ParameterId": 3,
+          "ParameterText": "Tolerance",
+          "ParameterType": "String",
+          "ValueId": "1900",
+          "ValueText": "±20%"
+        },
+        {
+          "ParameterId": 14,
+          "ParameterText": "Voltage - Rated",
+          "ParameterType": "String",
+          "ValueId": "252155",
+          "ValueText": "6.3V"
+        },
+        {
+          "ParameterId": 17,
+          "ParameterText": "Temperature Coefficient",
+          "ParameterType": "String",
+          "ValueId": "422407",
+          "ValueText": "X5R"
+        },
+        {
+          "ParameterId": 252,
+          "ParameterText": "Operating Temperature",
+          "ParameterType": "String",
+          "ValueId": "243000",
+          "ValueText": "-55°C ~ 85°C"
+        },
+        {
+          "ParameterId": 5,
+          "ParameterText": "Features",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 707,
+          "ParameterText": "Ratings",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 405,
+          "ParameterText": "Applications",
+          "ParameterType": "String",
+          "ValueId": "350483",
+          "ValueText": "General Purpose"
+        },
+        {
+          "ParameterId": 1531,
+          "ParameterText": "Failure Rate",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 69,
+          "ParameterText": "Mounting Type",
+          "ParameterType": "String",
+          "ValueId": "409416",
+          "ValueText": "Surface Mount, MLCC"
+        },
+        {
+          "ParameterId": 16,
+          "ParameterText": "Package / Case",
+          "ParameterType": "String",
+          "ValueId": "39158",
+          "ValueText": "0402 (1005 Metric)"
+        },
+        {
+          "ParameterId": 46,
+          "ParameterText": "Size / Dimension",
+          "ParameterType": "String",
+          "ValueId": "6310",
+          "ValueText": "0.039\" L x 0.020\" W (1.00mm x 0.50mm)"
+        },
+        {
+          "ParameterId": 1500,
+          "ParameterText": "Height - Seated (Max)",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 1501,
+          "ParameterText": "Thickness (Max)",
+          "ParameterType": "String",
+          "ValueId": "5576",
+          "ValueText": "0.028\" (0.70mm)"
+        },
+        {
+          "ParameterId": 508,
+          "ParameterText": "Lead Spacing",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        },
+        {
+          "ParameterId": 4,
+          "ParameterText": "Lead Style",
+          "ParameterType": "String",
+          "ValueId": "1",
+          "ValueText": "-"
+        }
+      ],
+      "BaseProductNumber": {},
+      "Category": {
+        "CategoryId": 3,
+        "ParentId": 0,
+        "Name": "Capacitors",
+        "ProductCount": 0,
+        "NewProductCount": 0,
+        "ImageUrl": "[trimmed]",
+        "SeoDescription": "[trimmed]",
+        "ChildCategories": [
+          {
+            "CategoryId": 60,
+            "ParentId": 3,
+            "Name": "Ceramic Capacitors",
+            "ProductCount": 0,
+            "NewProductCount": 0,
+            "ImageUrl": "[trimmed]",
+            "SeoDescription": "[trimmed]",
+            "ChildCategories": []
+          }
+        ]
+      },
+      "ManufacturerLeadWeeks": "17",
+      "ManufacturerPublicQuantity": 0,
+      "Series": {
+        "Id": 5390,
+        "Name": "GRM"
+      },
+      "Classifications": {
+        "ReachStatus": "REACH Unaffected",
+        "RohsStatus": "ROHS3 Compliant",
+        "MoistureSensitivityLevel": "1  (Unlimited)",
+        "ExportControlClassNumber": "EAR99",
+        "HtsusCode": "8532.24.0020"
+      },
+      "OtherNames": [
+        "490-GRM155R60J106ME05JTR",
+        "490-GRM155R60J106ME05JCT",
+        "490-GRM155R60J106ME05JDKR"
+      ]
+    }
+  ],
+  "request_payload": {
+    "Keywords": "10uF 0402 ceramic capacitor",
+    "Limit": 10,
+    "Offset": 0,
+    "FilterOptionsRequest": {
+      "MarketPlaceFilter": "ExcludeMarketPlace",
+      "MinimumQuantityAvailable": 1,
+      "CategoryFilter": [
+        {
+          "Id": "60"
+        }
+      ]
+    }
+  }
+}
