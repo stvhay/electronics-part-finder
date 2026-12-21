@@ -26,11 +26,12 @@ from epf.core.models import (
 )
 from epf.core.secrets import SecretResolutionError, SecretValue, resolve_secret
 from epf.silicon_truth.specs import (
-    SpecPutItemResult,
     SpecPutResult,
     SpecService,
     SpecVerificationError,
     _infer_db_scope,
+    _normalize_claim_payload,
+    _sanitize_caller_claim,
 )
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -81,12 +82,15 @@ DEFAULT_RATES_PER_1M: dict[EnricherProvider, tuple[float, float]] = {
     EnricherProvider.LOCAL: (0.0, 0.0),
 }
 
+DEFAULT_MAX_OUTPUT_TOKENS: int = 4096
+
 
 class EnrichBudget(EpfModel):
     """Hard token and USD cost budget caps for a Tier-3 enrichment batch."""
 
     max_cost_usd: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
     max_tokens: int = Field(default=100_000, ge=0)
+    max_output_tokens_per_call: int = Field(default=DEFAULT_MAX_OUTPUT_TOKENS, ge=1)
     estimated_input_cost_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     estimated_output_cost_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
 
@@ -438,7 +442,9 @@ def _build_provider_request(
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     headers: dict[str, str] = {"Content-Type": "application/json"}
     sorted_imgs = [b64 for _p, b64 in sorted(page_png_b64.items()) if b64]
-    capped_out = max(1, max_output_tokens) if max_output_tokens is not None else None
+    capped_out = (
+        max(1, max_output_tokens) if max_output_tokens is not None else DEFAULT_MAX_OUTPUT_TOKENS
+    )
 
     if provider in (
         EnricherProvider.OPENROUTER,
@@ -462,13 +468,12 @@ def _build_provider_request(
         payload: dict[str, Any] = {
             "model": model,
             "temperature": 0,
+            "max_tokens": capped_out,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
         }
-        if capped_out is not None:
-            payload["max_tokens"] = capped_out
         return (url, headers, payload)
 
     if provider == EnricherProvider.ANTHROPIC:
@@ -485,7 +490,7 @@ def _build_provider_request(
             )
         payload = {
             "model": model,
-            "max_tokens": min(4096, capped_out) if capped_out is not None else 4096,
+            "max_tokens": capped_out,
             "temperature": 0,
             "system": system_prompt,
             "messages": [{"role": "user", "content": anth_parts}],
@@ -498,9 +503,11 @@ def _build_provider_request(
     gemini_parts: list[dict[str, Any]] = [{"text": user_prompt}]
     for b64 in sorted_imgs:
         gemini_parts.append({"inline_data": {"mime_type": "image/png", "data": b64}})
-    gen_config: dict[str, Any] = {"temperature": 0, "responseMimeType": "application/json"}
-    if capped_out is not None:
-        gen_config["maxOutputTokens"] = capped_out
+    gen_config: dict[str, Any] = {
+        "temperature": 0,
+        "responseMimeType": "application/json",
+        "maxOutputTokens": capped_out,
+    }
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": gemini_parts}],
@@ -745,6 +752,16 @@ def _extract_physics_violation_attrs(exc: SpecVerificationError) -> set[str]:
     return offending
 
 
+def _prevalidate_single_claim(
+    claim: SpecClaim,
+    *,
+    expected_scope: Scope | None,
+) -> SpecClaim:
+    """Validate a single SpecClaim via SpecService's pure pre-persistence checks without DB I/O."""
+    sanitized = _sanitize_caller_claim(claim, expected_scope=expected_scope)
+    return _normalize_claim_payload(sanitized)
+
+
 def _persist_verified_claims(
     claims: list[SpecClaim],
     item: EnrichRequestItem,
@@ -752,6 +769,7 @@ def _persist_verified_claims(
     db: Database,
     blobs: BlobStore,
     require_verified: bool,
+    secret: SecretValue | None = None,
 ) -> tuple[SpecPutResult, list[str]]:
     """Route EVERY candidate claim through ``SpecService.put_specs``."""
     if not claims:
@@ -786,6 +804,7 @@ def _persist_verified_claims(
         except SpecVerificationError as exc:
             if require_verified:
                 raise
+            safe_exc_msg = _scrub_secret(exc.message, secret)
             if exc.code == "PHYSICS_INVARIANT_VIOLATION":
                 offending_attrs = _extract_physics_violation_attrs(exc)
                 if offending_attrs:
@@ -793,59 +812,47 @@ def _persist_verified_claims(
                     kept = [c for c in remaining if c.attr_key not in offending_attrs]
                     if dropped:
                         combined_warnings.append(
-                            f"Physics invariant drop: {exc.code}: {exc.message}"
+                            f"Physics invariant drop: {exc.code}: {safe_exc_msg}"
                         )
                         for bad in dropped:
                             combined_warnings.append(
                                 f"Rejected candidate claim {bad.attr_key}: "
-                                f"{exc.code}: {exc.message}"
+                                f"{exc.code}: {safe_exc_msg}"
                             )
                         remaining = kept
                         continue
                 # Defensive: refuse to split a batch if violation attrs cannot be isolated.
                 combined_warnings.append(
-                    f"Rejected candidate batch due to {exc.code}: {exc.message}"
+                    f"Rejected candidate batch due to {exc.code}: {safe_exc_msg}"
                 )
                 return (SpecPutResult(warnings=combined_warnings), combined_warnings)
 
-            if len(remaining) == 1:
-                raise
-
-            # Isolate individual invalid claims for non-physics errors so valid siblings pass.
-            combined_items: list[SpecPutItemResult] = []
-            combined_warnings.append(f"Batch validation fallback: {exc.code}: {exc.message}")
-            combined_hints: list[str] = []
-            any_conflict = False
+            # Non-physics validation error: pre-validate each candidate claim individually
+            # WITHOUT persisting to db, drop only individually invalid claims, and resubmit
+            # all survivors together as ONE batch so physics invariants check the whole batch.
+            kept_claims: list[SpecClaim] = []
+            item_warnings: list[str] = []
             for single in remaining:
                 try:
-                    single_res = SpecService.put_specs(
-                        [single],
-                        db=db,
-                        blobs=blobs,
-                        require_verified=False,
-                        category_id=item.category_id,
-                        target_scope=item.scope,
-                    )
+                    _prevalidate_single_claim(single, expected_scope=item.scope)
                 except SpecVerificationError as item_exc:
-                    combined_warnings.append(
+                    safe_item_msg = _scrub_secret(item_exc.message, secret)
+                    item_warnings.append(
                         f"Rejected candidate claim {single.attr_key}: "
-                        f"{item_exc.code}: {item_exc.message}"
+                        f"{item_exc.code}: {safe_item_msg}"
                     )
                     continue
-                combined_items.extend(single_res.items)
-                combined_warnings.extend(single_res.warnings)
-                combined_hints.extend(single_res.enrich_hints)
-                if single_res.has_conflicts:
-                    any_conflict = True
-            return (
-                SpecPutResult(
-                    items=combined_items,
-                    warnings=combined_warnings,
-                    enrich_hints=combined_hints,
-                    has_conflicts=any_conflict,
-                ),
-                combined_warnings,
-            )
+                kept_claims.append(single)
+
+            if item_warnings:
+                combined_warnings.append(f"Batch validation pre-filter: {exc.code}: {safe_exc_msg}")
+                combined_warnings.extend(item_warnings)
+                remaining = kept_claims
+                continue
+
+            # Defensive: never split a batch into unsafe one-by-one persistence.
+            combined_warnings.append(f"Rejected candidate batch due to {exc.code}: {safe_exc_msg}")
+            return (SpecPutResult(warnings=combined_warnings), combined_warnings)
 
     return (SpecPutResult(warnings=combined_warnings), combined_warnings)
 
@@ -981,8 +988,12 @@ def run_enrich_batch(
                 continue
 
             assert http_client is not None
-            remaining_for_output = eff_budget.max_tokens - report.tokens_used - est_in
-            max_output_tokens = max(1, remaining_for_output) if eff_budget.max_tokens > 0 else 1
+            remaining_tokens = eff_budget.max_tokens - report.tokens_used - est_in
+            max_output_tokens = (
+                min(max(1, remaining_tokens), eff_budget.max_output_tokens_per_call)
+                if eff_budget.max_tokens > 0
+                else 1
+            )
 
             req_url, req_headers, req_payload = _build_provider_request(
                 provider=provider,
@@ -1065,9 +1076,11 @@ def run_enrich_batch(
                         db=db,
                         blobs=blobs,
                         require_verified=require_verified,
+                        secret=secret,
                     )
                 except SpecVerificationError as exc:
-                    all_warns = [*parse_warnings, f"{exc.code}: {exc.message}"]
+                    safe_spec_msg = _scrub_secret(exc.message, secret)
+                    all_warns = [*parse_warnings, f"{exc.code}: {safe_spec_msg}"]
                     report.processed_count += 1
                     report.results.append(
                         EnrichTargetResult(
@@ -1083,7 +1096,7 @@ def run_enrich_batch(
                             cost_usd=actual_cost,
                             claims_extracted=len(candidates),
                             warnings=all_warns,
-                            error=f"{exc.code}: {exc.message}",
+                            error=f"{exc.code}: {safe_spec_msg}",
                         )
                     )
                     report.warnings.extend(all_warns)

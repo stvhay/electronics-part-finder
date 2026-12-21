@@ -30,6 +30,7 @@ from epf.silicon_truth.docling_backend import (
     extract_tables_with_docling,
 )
 from epf.silicon_truth.enricher import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     EnrichBudget,
     EnricherConfigError,
     EnricherProvider,
@@ -1361,3 +1362,279 @@ def test_bonus_project_db_scope_blocks_remote_send_even_with_default_item(
                 transport=httpx.MockTransport(handler),
             )
         assert called is False
+
+
+def test_r2_n1_output_token_cap_clamped_all_providers(
+    tmp_path: Path, tmp_db: Database, tmp_blobs: BlobStore
+) -> None:
+    pdf_path = _make_mosfet_pdf(tmp_path / "r2_n1_cap.pdf")
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha, subject_key="vishay:CAP1")
+
+    item = EnrichRequestItem(
+        target="CAP1",
+        subject_key="vishay:CAP1",
+        attr_keys=["rds_on_ohm"],
+        doc_sha256=sha,
+        page_nums=[1],
+    )
+
+    provider_field_checks: tuple[tuple[EnricherProvider, Any], ...] = (
+        (EnricherProvider.OPENAI, lambda p: p["max_tokens"]),
+        (EnricherProvider.OPENROUTER, lambda p: p["max_tokens"]),
+        (EnricherProvider.LOCAL, lambda p: p["max_tokens"]),
+        (EnricherProvider.ANTHROPIC, lambda p: p["max_tokens"]),
+        (EnricherProvider.GEMINI, lambda p: p["generationConfig"]["maxOutputTokens"]),
+    )
+
+    assert DEFAULT_MAX_OUTPUT_TOKENS == 4096
+
+    for prov, field_check in provider_field_checks:
+        env = {} if prov == EnricherProvider.LOCAL else {"EPF_LLM_API_KEY": "sk-r2-cap"}
+
+        # 1. Default budget (max_tokens=100_000): ALL 5 providers clamp to <= 4096.
+        captured_default: list[dict[str, Any]] = []
+
+        def default_handler(
+            req: httpx.Request,
+            _p: EnricherProvider = prov,
+            _cap: list[dict[str, Any]] = captured_default,
+        ) -> httpx.Response:
+            _cap.append(json.loads(req.content.decode("utf-8")))
+            if _p == EnricherProvider.ANTHROPIC:
+                return _anthropic_response([], input_tokens=50, output_tokens=20)
+            if _p == EnricherProvider.GEMINI:
+                return _gemini_response([], prompt_tokens=50, cand_tokens=20)
+            return _openai_response([], prompt_tokens=50, comp_tokens=20)
+
+        rep_default = run_enrich_batch(
+            [item],
+            db=tmp_db,
+            blobs=tmp_blobs,
+            provider=prov,
+            budget=EnrichBudget(),
+            environ=env,
+            transport=httpx.MockTransport(default_handler),
+        )
+        assert rep_default.processed_count == 1
+        assert len(captured_default) == 1
+        sent_default = field_check(captured_default[0])
+        assert isinstance(sent_default, int)
+        assert 1 <= sent_default <= DEFAULT_MAX_OUTPUT_TOKENS
+        assert sent_default == DEFAULT_MAX_OUTPUT_TOKENS
+
+        # 2. Tight remaining budget (max_tokens=500): ALL 5 providers send <= remaining_tokens.
+        captured_tight: list[dict[str, Any]] = []
+
+        def tight_handler(
+            req: httpx.Request,
+            _p: EnricherProvider = prov,
+            _cap: list[dict[str, Any]] = captured_tight,
+        ) -> httpx.Response:
+            _cap.append(json.loads(req.content.decode("utf-8")))
+            if _p == EnricherProvider.ANTHROPIC:
+                return _anthropic_response([], input_tokens=50, output_tokens=20)
+            if _p == EnricherProvider.GEMINI:
+                return _gemini_response([], prompt_tokens=50, cand_tokens=20)
+            return _openai_response([], prompt_tokens=50, comp_tokens=20)
+
+        rep_tight = run_enrich_batch(
+            [item],
+            db=tmp_db,
+            blobs=tmp_blobs,
+            provider=prov,
+            budget=EnrichBudget(max_cost_usd=10.0, max_tokens=500),
+            environ=env,
+            transport=httpx.MockTransport(tight_handler),
+        )
+        assert rep_tight.processed_count == 1
+        assert len(captured_tight) == 1
+        est_in = rep_tight.results[0].estimated_input_tokens
+        remaining_tokens = 500 - est_in
+        sent_tight = field_check(captured_tight[0])
+        assert isinstance(sent_tight, int)
+        assert 1 <= sent_tight <= remaining_tokens
+        assert sent_tight < DEFAULT_MAX_OUTPUT_TOKENS
+
+        # 3. Custom per-call cap overrides DEFAULT_MAX_OUTPUT_TOKENS across all providers.
+        captured_custom: list[dict[str, Any]] = []
+
+        def custom_handler(
+            req: httpx.Request,
+            _p: EnricherProvider = prov,
+            _cap: list[dict[str, Any]] = captured_custom,
+        ) -> httpx.Response:
+            _cap.append(json.loads(req.content.decode("utf-8")))
+            if _p == EnricherProvider.ANTHROPIC:
+                return _anthropic_response([], input_tokens=50, output_tokens=20)
+            if _p == EnricherProvider.GEMINI:
+                return _gemini_response([], prompt_tokens=50, cand_tokens=20)
+            return _openai_response([], prompt_tokens=50, comp_tokens=20)
+
+        rep_custom = run_enrich_batch(
+            [item],
+            db=tmp_db,
+            blobs=tmp_blobs,
+            provider=prov,
+            budget=EnrichBudget(max_tokens=100_000, max_output_tokens_per_call=1024),
+            environ=env,
+            transport=httpx.MockTransport(custom_handler),
+        )
+        assert rep_custom.processed_count == 1
+        assert field_check(captured_custom[0]) == 1024
+
+
+def test_r2_n2_mixed_non_physics_and_physics_violation_drops_pair_atomically(
+    tmp_path: Path, tmp_db: Database, tmp_blobs: BlobStore
+) -> None:
+    page_text = (
+        "Electrical Characteristics\n"
+        "RDS(on) VGS = 1.8 V, ID = 1.0 A: 18 mohm max\n"
+        "VGS(th) = 0.75 V typical\n"
+        "Operating temperature -40 C to +150 C\n"
+    )
+    pdf_path = _make_mosfet_pdf(tmp_path / "r2_n2_mixed.pdf", page_text=page_text)
+    sha, _, _ = fetch_datasheet(pdf_path, tmp_blobs, db=tmp_db)
+    index_datasheet(tmp_db, tmp_blobs, sha, subject_key="vishay:MIXED1")
+
+    mixed_claims = [
+        {
+            "attr_key": "temp_min_c",
+            "value_type": "scalar",
+            "value_json": {"value": 150.0, "unit": "C"},
+            "conditions_json": {},
+            "page_num": 1,
+            "verbatim_quote": "Operating temperature -40 C to +150 C",
+            "confidence": 0.9,
+        },
+        {
+            "attr_key": "temp_max_c",
+            "value_type": "scalar",
+            "value_json": {"value": -40.0, "unit": "C"},
+            "conditions_json": {},
+            "page_num": 1,
+            "verbatim_quote": "Operating temperature -40 C to +150 C",
+            "confidence": 0.9,
+        },
+        {
+            "attr_key": "vgs_th_v",
+            "value_type": "scalar",
+            "value_json": {"value": 0.75, "unit": "furlong"},
+            "conditions_json": {},
+            "page_num": 1,
+            "verbatim_quote": "VGS(th) = 0.75 V typical",
+            "confidence": 0.9,
+        },
+        {
+            "attr_key": "rds_on_ohm",
+            "value_type": "scalar",
+            "value_json": {"value": 0.018, "unit": "ohm"},
+            "conditions_json": {"vgs_v": 1.8, "id_a": 1.0},
+            "page_num": 1,
+            "verbatim_quote": "RDS(on) VGS = 1.8 V, ID = 1.0 A: 18 mohm max",
+            "confidence": 0.9,
+        },
+    ]
+
+    item = EnrichRequestItem(
+        target="MIXED1",
+        subject_key="vishay:MIXED1",
+        attr_keys=["temp_min_c", "temp_max_c", "vgs_th_v", "rds_on_ohm"],
+        doc_sha256=sha,
+        page_nums=[1],
+        category_id="mosfets_bjts",
+    )
+
+    rep_mixed = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        environ={"EPF_LLM_API_KEY": "sk-r2-mixed"},
+        transport=httpx.MockTransport(lambda _req: _openai_response(mixed_claims)),
+    )
+    assert rep_mixed.results[0].status == "enriched"
+    stored_attrs = {g.attr_key for g in SpecService.get_specs("vishay:MIXED1", global_db=tmp_db)}
+    # ONLY rds_on_ohm persisted; zero temp_* claims and no invalid-unit vgs_th_v persisted.
+    assert stored_attrs == {"rds_on_ohm"}
+    warns = rep_mixed.results[0].warnings
+    assert any("vgs_th_v" in w and "INVALID_UNIT" in w for w in warns)
+    assert any("temp_min_c" in w and "PHYSICS_INVARIANT_VIOLATION" in w for w in warns)
+    assert any("temp_max_c" in w and "PHYSICS_INVARIANT_VIOLATION" in w for w in warns)
+    assert "sk-r2-mixed" not in rep_mixed.model_dump_json()
+
+    # Subsequent valid (-40, 150) pair is accepted cleanly because no inverted temp_min_c lingered.
+    good_pair = [
+        {
+            "attr_key": "temp_min_c",
+            "value_type": "scalar",
+            "value_json": {"value": -40.0, "unit": "C"},
+            "conditions_json": {},
+            "page_num": 1,
+            "verbatim_quote": "Operating temperature -40 C to +150 C",
+            "confidence": 0.9,
+        },
+        {
+            "attr_key": "temp_max_c",
+            "value_type": "scalar",
+            "value_json": {"value": 150.0, "unit": "C"},
+            "conditions_json": {},
+            "page_num": 1,
+            "verbatim_quote": "Operating temperature -40 C to +150 C",
+            "confidence": 0.9,
+        },
+    ]
+    rep_valid = run_enrich_batch(
+        [item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        environ={"EPF_LLM_API_KEY": "sk-r2-mixed"},
+        transport=httpx.MockTransport(lambda _req: _openai_response(good_pair)),
+    )
+    assert rep_valid.results[0].status == "enriched"
+    stored_after = {g.attr_key for g in SpecService.get_specs("vishay:MIXED1", global_db=tmp_db)}
+    assert stored_after == {"rds_on_ohm", "temp_min_c", "temp_max_c"}
+
+    # require_verified=True still raises into status="error" without persisting anything.
+    strict_item = EnrichRequestItem(
+        target="MIXED_STRICT",
+        subject_key="vishay:MIXED_STRICT",
+        attr_keys=["temp_min_c", "temp_max_c", "vgs_th_v", "rds_on_ohm"],
+        doc_sha256=sha,
+        page_nums=[1],
+        category_id="mosfets_bjts",
+    )
+    rep_strict = run_enrich_batch(
+        [strict_item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        require_verified=True,
+        environ={"EPF_LLM_API_KEY": "sk-r2-mixed"},
+        transport=httpx.MockTransport(lambda _req: _openai_response(mixed_claims)),
+    )
+    assert rep_strict.results[0].status == "error"
+    assert rep_strict.results[0].error is not None
+    assert "INVALID_UNIT" in rep_strict.results[0].error
+    assert SpecService.get_specs("vishay:MIXED_STRICT", global_db=tmp_db) == []
+
+    # Single bad non-physics claim with require_verified=False warns and persists nothing.
+    single_unit_item = EnrichRequestItem(
+        target="MIXED_SINGLE",
+        subject_key="vishay:MIXED_SINGLE",
+        attr_keys=["vgs_th_v"],
+        doc_sha256=sha,
+        page_nums=[1],
+    )
+    rep_single_unit = run_enrich_batch(
+        [single_unit_item],
+        db=tmp_db,
+        blobs=tmp_blobs,
+        provider=EnricherProvider.OPENAI,
+        environ={"EPF_LLM_API_KEY": "sk-r2-mixed"},
+        transport=httpx.MockTransport(lambda _req: _openai_response([mixed_claims[2]])),
+    )
+    assert rep_single_unit.results[0].status == "enriched"
+    assert SpecService.get_specs("vishay:MIXED_SINGLE", global_db=tmp_db) == []
+    assert any("vgs_th_v" in w and "INVALID_UNIT" in w for w in rep_single_unit.results[0].warnings)
