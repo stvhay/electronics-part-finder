@@ -47,6 +47,7 @@ from epf.core.units import (
 )
 from epf.sourcing.base import (
     MissingCredentialsError,
+    ParameterFilter,
     PartCandidate,
     PartDetailsResult,
     PartNotFoundError,
@@ -122,7 +123,19 @@ DIGIKEY_TO_EPF_CATEGORY: dict[int, str] = {
     37: "rf_frontend",
 }
 
-# Metric dimension extractors for DigiKey formatted strings.
+# Conservative DigiKey ParameterId mapping for FU-009 --where pushdown.
+_EPF_ATTR_TO_DIGIKEY_PARAM_ID: dict[str, tuple[int, str]] = {
+    "capacitance_f": (2049, "numeric"),
+    "voltage_rating_v": (14, "numeric"),
+    "voltage_rated_v": (14, "numeric"),
+    "dielectric": (17, "enum"),
+    "package_code": (16, "package"),
+    "resistance_ohm": (2085, "numeric"),
+    "tolerance_pct": (3, "numeric"),
+    "vds_max_v": (2068, "numeric"),
+    "inductance_h": (2087, "numeric"),
+}
+_MAX_PUSHDOWN_FILTER_VALUES = 20
 _METRIC_PARENS_MM_RE = re.compile(r"\((?P<val>[0-9]+(?:\.[0-9]+)?)\s*mm\)", re.IGNORECASE)
 _METRIC_SIZE_MM_RE = re.compile(
     r"\((?P<l>[0-9]+(?:\.[0-9]+)?)\s*mm\s*[xX\u00d7]\s*(?P<w>[0-9]+(?:\.[0-9]+)?)\s*mm\)",
@@ -1418,6 +1431,14 @@ class DigiKeyAdapter:
         next_offset = offset + len(products)
         next_cursor = str(next_offset) if (products and next_offset < total_count) else None
 
+        parsed_filter_options = self._parse_filter_options(payload.get("FilterOptions"))
+        if parsed_filter_options is not None and cat_id is not None:
+            self.budgeter.set_taxonomy_cache(
+                DIGIKEY_PROVIDER,
+                f"filter_options:{cat_id}",
+                parsed_filter_options,
+            )
+
         return SearchResult(
             provider=DIGIKEY_PROVIDER,
             candidates=candidates,
@@ -1427,9 +1448,121 @@ class DigiKeyAdapter:
             warnings=list(dict.fromkeys(warnings)),
             # Track applied filters client-side (AppliedParametricFiltersDto is often [], S1 §7 #7).
             applied_filters=list(request.parameter_filters),
-            filter_options=self._parse_filter_options(payload.get("FilterOptions")),
+            filter_options=parsed_filter_options,
             raw_payload=payload if request.raw else None,
         )
+
+    def build_parameter_filters(
+        self,
+        category: str | None,
+        constraints: Sequence[Any],
+    ) -> list[ParameterFilter]:
+        """Map unconditional ``--where`` constraints to cached DigiKey ``ParameterFilter``s.
+
+        Reads cached ``filter_options:{cat_id}`` with 0 live API calls, preserves exact
+        literal Unicode ``µ`` ``value_id`` strings, caps matching IDs at 20 per parameter,
+        and skips unmapped or conditional constraints for client-side 3-valued evaluation.
+        """
+        cat_id = self.resolve_category_id(category)
+        if cat_id is None or not constraints:
+            return []
+        cached, _stale = self.budgeter.get_taxonomy_cache(
+            DIGIKEY_PROVIDER, f"filter_options:{cat_id}"
+        )
+        if not isinstance(cached, Mapping):
+            return []
+        pfs = cached.get("parametric_filters")
+        if not isinstance(pfs, list):
+            return []
+
+        values_by_pid: dict[int, list[Mapping[str, Any]]] = {}
+        for pf in pfs:
+            if not isinstance(pf, Mapping):
+                continue
+            pid_raw = pf.get("parameter_id")
+            raw_vals = pf.get("values")
+            if isinstance(pid_raw, int) and isinstance(raw_vals, list):
+                values_by_pid[pid_raw] = [v for v in raw_vals if isinstance(v, Mapping)]
+
+        matched_by_pid: dict[int, list[str]] = {}
+        for constraint in constraints:
+            attr_key = str(getattr(constraint, "attr_key", "")).strip().lower()
+            conds = getattr(constraint, "conditions", None)
+            if conds:
+                continue
+            mapping = _EPF_ATTR_TO_DIGIKEY_PARAM_ID.get(attr_key)
+            if mapping is None:
+                continue
+            pid, kind = mapping
+            options = values_by_pid.get(pid)
+            if not options:
+                continue
+
+            op = str(getattr(constraint, "operator", ""))
+            target_num = getattr(constraint, "target_num", None)
+            target_str = getattr(constraint, "target_str", None)
+            selected: list[str] = []
+
+            for opt in options:
+                vid = str(opt.get("value_id") or "")
+                vname = str(opt.get("value_name") or "").strip()
+                if not vid or vid == "1" or not vname or vname == "-":
+                    continue
+                is_match = False
+                if kind == "numeric" and target_num is not None:
+                    raw_num = vname
+                    if attr_key == "tolerance_pct":
+                        raw_num = raw_num.lstrip("±+- ").rstrip("%").strip()
+                    try:
+                        opt_qty = parse_quantity(raw_num)
+                    except UnitParseError:
+                        continue
+                    tol = max(1e-15, 1e-9 * max(abs(opt_qty.value), abs(float(target_num))))
+                    if op == "<=":
+                        is_match = opt_qty.value <= float(target_num) + tol
+                    elif op == ">=":
+                        is_match = opt_qty.value >= float(target_num) - tol
+                    elif op == "<":
+                        is_match = opt_qty.value < float(target_num) - tol
+                    elif op == ">":
+                        is_match = opt_qty.value > float(target_num) + tol
+                    elif op == "==":
+                        is_match = abs(opt_qty.value - float(target_num)) <= tol
+                    elif op == "!=":
+                        is_match = abs(opt_qty.value - float(target_num)) > tol
+                elif kind == "enum" and target_str is not None:
+                    val_low = vname.lower()
+                    tgt_low = str(target_str).strip().lower()
+                    if op == "==":
+                        is_match = val_low == tgt_low
+                    elif op == "!=":
+                        is_match = val_low != tgt_low
+                elif kind == "package" and target_str is not None:
+                    tgt_norm = str(target_str).strip().lower().replace("_", " ")
+                    val_norm = vname.lower()
+                    token = tgt_norm.split()[0] if tgt_norm else ""
+                    present = bool(token) and (tgt_norm in val_norm or token in val_norm)
+                    if op == "==":
+                        is_match = present
+                    elif op == "!=":
+                        is_match = not present
+                if is_match and vid not in selected:
+                    selected.append(vid)
+
+            if not selected or len(selected) > _MAX_PUSHDOWN_FILTER_VALUES:
+                continue
+            existing = matched_by_pid.get(pid)
+            if existing is None:
+                matched_by_pid[pid] = selected
+            else:
+                intersected = [v for v in existing if v in set(selected)]
+                if intersected:
+                    matched_by_pid[pid] = intersected
+
+        return [
+            ParameterFilter(parameter_id=pid, filter_values=vals)
+            for pid, vals in sorted(matched_by_pid.items())
+        ]
 
     def get_part(self, mpn_or_sku: str, *, raw: bool = False) -> PartDetailsResult:
         """Fetch ``GET /products/v4/search/{productNumber}/productdetails``."""

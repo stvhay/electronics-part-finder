@@ -290,9 +290,12 @@ def requires_jlcpcb_datasheet_headers(url: str | None) -> bool:
     if not cleaned:
         return False
     parsed = urlparse(cleaned)
-    host = (parsed.netloc or "").lower()
+    hostname = (parsed.hostname or "").lower()
     path = (parsed.path or "").lower()
-    return host.endswith("jlcpcb.com") and "/api/file/downloadbyfilesystemaccessid/" in path
+    return (
+        (hostname == "jlcpcb.com" or hostname.endswith(".jlcpcb.com"))
+        and "/api/file/downloadbyfilesystemaccessid/" in path
+    )
 
 
 def format_lcsc_code(raw_lcsc: int | str) -> str:
@@ -1036,7 +1039,12 @@ def _extract_diode_tvs_si(attrs: Mapping[str, Any], desc: str) -> dict[str, Any]
         _first_attr(attrs, "ESD Protection", "ESD Rating", "ESD Air", "ESD Contact")
     )
     if esd_kv is None and "esd" in desc.lower():
-        esd_kv = _parse_esd_kv(desc)
+        kv_match = re.search(r"[±+-]?\s*(\d+(?:\.\d+)?)\s*kV\b", desc, re.IGNORECASE)
+        if kv_match is not None:
+            try:
+                esd_kv = float(kv_match.group(1))
+            except ValueError:
+                esd_kv = None
     vbr_v = _parse_si_scalar(
         _first_attr(
             attrs,
@@ -1552,6 +1560,10 @@ class JlcpcbCatalogSyncer:
                 client.stream("GET", url, headers=headers) as resp,
             ):
                 if resp.status_code == 304:
+                    if not existing_meta or not target_path.is_file():
+                        raise CatalogSyncError(
+                            "Received HTTP 304 Not Modified with no existing local catalog."
+                        )
                     return self._build_not_modified_result(
                         target_path=target_path,
                         source_url=url,
@@ -1571,10 +1583,10 @@ class JlcpcbCatalogSyncer:
         except CatalogSyncError:
             download_tmp.unlink(missing_ok=True)
             raise
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, OSError) as exc:
             download_tmp.unlink(missing_ok=True)
             raise CatalogSyncError(
-                f"Network error downloading JLCPCB catalog from {url}: {exc}"
+                f"Download error fetching JLCPCB catalog from {url}: {exc}"
             ) from exc
 
         try:
@@ -2077,7 +2089,8 @@ def _parse_iso_opt(raw: str | None) -> datetime | None:
 
 
 def _escape_fts5(query: str) -> str:
-    tokens = [tok.strip() for tok in query.split() if tok.strip()]
+    cleaned = query.replace("\x00", " ")
+    tokens = [tok.strip() for tok in cleaned.split() if tok.strip()]
     if not tokens:
         return '""'
     return " ".join('"' + tok.replace('"', '""') + '"' for tok in tokens)
@@ -2667,7 +2680,10 @@ class JlcpcbCatalog:
 
         conn = self._open_readonly()
 
-        if family_table is not None:
+        use_si_family = family_table is not None and any(
+            c.attr_key in _SI_ATTR_MAP.get(family_table, {}) for c in parsed_constraints
+        )
+        if use_si_family and family_table is not None:
             return self._search_si_family(
                 conn=conn,
                 family_table=family_table,
@@ -2883,16 +2899,51 @@ class JlcpcbCatalog:
                 return []
 
         if query:
-            clauses.append("jlc_parts_fts MATCH ?")
-            params.append(_escape_fts5(query))
-            where_sql = " AND ".join(clauses)
-            sql = (
-                "SELECT p.* FROM jlc_parts p "
-                "JOIN jlc_parts_fts f ON p.rowid = f.rowid "
-                f"WHERE {where_sql} "
-                "ORDER BY rank "
-                "LIMIT ?"
-            )
+            rows_found: list[sqlite3.Row] = []
+            seen_codes: set[str] = set()
+
+            if len(query.split()) == 1:
+                mpn_prefix = normalize_mpn(query.replace("\x00", ""))
+                if (
+                    len(mpn_prefix) >= 3
+                    and mpn_prefix.isascii()
+                    and all(ch.isalnum() or ch in "-_./" for ch in mpn_prefix)
+                ):
+                    upper_bound = mpn_prefix[:-1] + chr(ord(mpn_prefix[-1]) + 1)
+                    prefix_clauses = [*clauses, "p.mpn_norm >= ?", "p.mpn_norm < ?"]
+                    prefix_sql = (
+                        "SELECT p.* FROM jlc_parts p "
+                        f"WHERE {' AND '.join(prefix_clauses)} "
+                        "ORDER BY CASE WHEN p.mpn_norm = ? THEN 0 ELSE 1 END, "
+                        "p.pcba_tier = 'basic' DESC, p.stock_qty DESC "
+                        "LIMIT ?"
+                    )
+                    prefix_params = [*params, mpn_prefix, upper_bound, mpn_prefix, limit]
+                    for row in conn.execute(prefix_sql, prefix_params).fetchall():
+                        code = str(row["lcsc_code"])
+                        if code not in seen_codes:
+                            seen_codes.add(code)
+                            rows_found.append(row)
+
+            remaining = limit - len(rows_found)
+            if remaining > 0:
+                fts_clauses = [*clauses, "jlc_parts_fts MATCH ?"]
+                fts_sql = (
+                    "SELECT p.* FROM jlc_parts p "
+                    "JOIN jlc_parts_fts f ON p.rowid = f.rowid "
+                    f"WHERE {' AND '.join(fts_clauses)} "
+                    "ORDER BY rank "
+                    "LIMIT ?"
+                )
+                fts_params = [*params, _escape_fts5(query), limit]
+                for row in conn.execute(fts_sql, fts_params).fetchall():
+                    code = str(row["lcsc_code"])
+                    if code not in seen_codes:
+                        seen_codes.add(code)
+                        rows_found.append(row)
+                        if len(rows_found) >= limit:
+                            break
+            rows = rows_found
         else:
             where_sql = " AND ".join(clauses) if clauses else "1 = 1"
             sql = (
@@ -2902,8 +2953,8 @@ class JlcpcbCatalog:
                 "p.stock_qty DESC "
                 "LIMIT ?"
             )
-        params.append(limit)
-        rows = conn.execute(sql, params).fetchall()
+            params.append(limit)
+            rows = conn.execute(sql, params).fetchall()
         return [self._hydrate_candidate(conn, r) for r in rows]
 
 

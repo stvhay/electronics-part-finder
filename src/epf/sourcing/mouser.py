@@ -311,8 +311,16 @@ def parse_mouser_price(
             code_match = _CURRENCY_CODE_RE.search(text)
             currency = code_match.group(1).upper() if code_match else "USD"
 
-    # Reject explicit negative prices (minus sign directly before a digit).
-    if "-" in text and not text.strip().endswith("-") and re.search(r"-\s*\d", text):
+    # Reject explicit negative prices (including intervening currency symbols like "-$1.00").
+    if text.lstrip().startswith("-") or (
+        "-" in text
+        and not text.strip().endswith("-")
+        and re.search(r"-\s*[$€£¥]?\s*\d", text)
+    ):
+        return None, currency
+
+    # Reject scientific-notation strings (would otherwise flatten "1e5" -> "15").
+    if re.search(r"\d\s*[eE][+-]?\d", text):
         return None, currency
 
     # Strip currency symbols, letters, spaces, and non-breaking spaces.
@@ -393,7 +401,11 @@ def normalize_mouser_lifecycle(
             return LifecycleStatus.EOL
         if "preliminary" in text or "preview" in text or "coming soon" in text:
             return LifecycleStatus.PREVIEW
-        if "new product" in text or "new at mouser" in text or "active" in text:
+        if (
+            "new product" in text
+            or "new at mouser" in text
+            or re.search(r"\bactive\b", text) is not None
+        ):
             return LifecycleStatus.ACTIVE
 
     if isinstance(is_discontinued, bool) and is_discontinued:
@@ -433,53 +445,62 @@ def normalize_mouser_packaging(part: Mapping[str, Any]) -> PackagingType:
     return PackagingType.UNKNOWN
 
 
+def _infer_mouser_category_from_text(text: str) -> str | None:
+    if (
+        "voltage regulator" in text
+        or "switching regulator" in text
+        or "ldo" in text
+        or "pmic" in text
+        or "power management" in text
+        or "dc-dc" in text
+        or "dc/dc" in text
+    ):
+        return "power_ics"
+    if "capacitor" in text or "mlcc" in text:
+        return "capacitors"
+    if "resistor" in text:
+        return "resistors"
+    if "inductor" in text or "ferrite" in text or "choke" in text:
+        return "inductors"
+    if re.search(r"\b(?:mosfet|mosfets|fet|fets|transistor|transistors|bjt|bjts)\b", text):
+        return "mosfets_bjts"
+    if re.search(r"\b(?:diode|diodes|tvs|esd|rectifier|rectifiers)\b", text):
+        return "diodes_tvs"
+    if "amplifier" in text or "op amp" in text or "comparator" in text:
+        return "opamps_comparators"
+    if "crystal" in text or "oscillator" in text or "resonator" in text:
+        return "crystals_oscillators"
+    if (
+        "microcontroller" in text
+        or "mcu" in text
+        or "processor" in text
+        or "memory" in text
+        or "flash" in text
+        or "sram" in text
+    ):
+        return "mcus_socs_memory"
+    if re.search(r"\b(?:rf|antenna|balun|transceiver)\b", text):
+        return "rf_frontend"
+    if "sensor" in text or "camera" in text or "display" in text:
+        return "sensors_cameras_displays"
+    if "connector" in text or "header" in text or "receptacle" in text:
+        return "connectors"
+    return None
+
+
 def infer_mouser_category(
     category_raw: str | None,
     description: str | None = None,
 ) -> str | None:
-    """Infer canonical epf Layer-2 category from Mouser ``Category`` / ``Description``."""
-    joined = f"{category_raw or ''} {description or ''}".lower()
-    if not joined.strip():
-        return None
-    if "capacitor" in joined or "mlcc" in joined:
-        return "capacitors"
-    if "resistor" in joined:
-        return "resistors"
-    if "inductor" in joined or "ferrite" in joined or "choke" in joined:
-        return "inductors"
-    if "mosfet" in joined or "fet" in joined or "transistor" in joined or "bjt" in joined:
-        return "mosfets_bjts"
-    if (
-        "voltage regulator" in joined
-        or "switching regulator" in joined
-        or "ldo" in joined
-        or "pmic" in joined
-        or "power management" in joined
-        or "dc-dc" in joined
-        or "dc/dc" in joined
-    ):
-        return "power_ics"
-    if "diode" in joined or "tvs" in joined or "esd" in joined or "rectifier" in joined:
-        return "diodes_tvs"
-    if "amplifier" in joined or "op amp" in joined or "comparator" in joined:
-        return "opamps_comparators"
-    if "crystal" in joined or "oscillator" in joined or "resonator" in joined:
-        return "crystals_oscillators"
-    if (
-        "microcontroller" in joined
-        or "mcu" in joined
-        or "processor" in joined
-        or "memory" in joined
-        or "flash" in joined
-        or "sram" in joined
-    ):
-        return "mcus_socs_memory"
-    if "rf " in joined or "antenna" in joined or "balun" in joined or "transceiver" in joined:
-        return "rf_frontend"
-    if "sensor" in joined or "camera" in joined or "display" in joined:
-        return "sensors_cameras_displays"
-    if "connector" in joined or "header" in joined or "receptacle" in joined:
-        return "connectors"
+    """Infer canonical epf Layer-2 category from Mouser ``Category`` then ``Description``."""
+    cat_text = (category_raw or "").strip().lower()
+    if cat_text:
+        matched = _infer_mouser_category_from_text(cat_text)
+        if matched is not None:
+            return matched
+    desc_text = (description or "").strip().lower()
+    if desc_text:
+        return _infer_mouser_category_from_text(desc_text)
     return None
 
 
@@ -692,45 +713,52 @@ class MouserAdapter:
         updated_at = self._persisted_updated_at()
         window_ref = self._minute_window_started_at or updated_at
 
+        # Always clear a stale in-memory minute anchor once 60s has elapsed, even if the
+        # budgeter already quietly restored remaining_minute == limit_minute (prevents
+        # an off-by-one 31st call after rollover).
+        if (
+            self._minute_window_started_at is not None
+            and now >= self._minute_window_started_at + timedelta(seconds=60)
+        ):
+            self._minute_window_started_at = None
+
         # If a new UTC day started since window_ref, clear in-memory minute anchor.
         if window_ref is not None and now >= next_utc_midnight(window_ref):
             self._minute_window_started_at = None
             return entry
 
         # If 60s elapsed since minute window start, restore remaining_minute ONLY.
-        if (
-            window_ref is not None
-            and now >= window_ref + timedelta(seconds=60)
-            and entry.limit_minute is not None
-            and (entry.remaining_minute is None or entry.remaining_minute < entry.limit_minute)
-        ):
+        if window_ref is not None and now >= window_ref + timedelta(seconds=60):
             self._minute_window_started_at = None
-            eff_reset = entry.reset_at
-            if (
-                eff_reset is None
-                or now >= _ensure_utc(eff_reset)
-                or (
-                    entry.remaining_day is not None
-                    and entry.remaining_day > 0
-                    and not (
-                        _ensure_utc(eff_reset).hour == 0
-                        and _ensure_utc(eff_reset).minute == 0
-                        and _ensure_utc(eff_reset).second == 0
-                    )
-                )
+            if entry.limit_minute is not None and (
+                entry.remaining_minute is None or entry.remaining_minute < entry.limit_minute
             ):
-                eff_reset = next_utc_midnight(now)
+                eff_reset = entry.reset_at
+                if (
+                    eff_reset is None
+                    or now >= _ensure_utc(eff_reset)
+                    or (
+                        entry.remaining_day is not None
+                        and entry.remaining_day > 0
+                        and not (
+                            _ensure_utc(eff_reset).hour == 0
+                            and _ensure_utc(eff_reset).minute == 0
+                            and _ensure_utc(eff_reset).second == 0
+                        )
+                    )
+                ):
+                    eff_reset = next_utc_midnight(now)
 
-            refreshed = QuotaEntry(
-                remaining_day=entry.remaining_day,
-                limit_day=entry.limit_day,
-                remaining_minute=entry.limit_minute,
-                limit_minute=entry.limit_minute,
-                reset_at=eff_reset,
-            )
-            if persist:
-                return self.budgeter.set_quota(MOUSER_PROVIDER, refreshed)
-            return refreshed
+                refreshed = QuotaEntry(
+                    remaining_day=entry.remaining_day,
+                    limit_day=entry.limit_day,
+                    remaining_minute=entry.limit_minute,
+                    limit_minute=entry.limit_minute,
+                    reset_at=eff_reset,
+                )
+                if persist:
+                    return self.budgeter.set_quota(MOUSER_PROVIDER, refreshed)
+                return refreshed
 
         return entry
 

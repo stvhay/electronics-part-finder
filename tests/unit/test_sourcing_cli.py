@@ -274,8 +274,9 @@ def test_cli_deterministic_exit_codes_2_3_4_5(
     p4 = orjson.loads(r4.output)
     assert p4["ok"] is False
 
-    # Exit code 5: part get missing locally with --source local
-    r5 = runner.invoke(app, ["part", "get", "NONEXISTENT_MPN", "--source", "local"])
-    assert r5.exit_code == int(ExitCode.UPSTREAM_ERROR)
-    p5 = orjson.loads(r5.output)
-    assert p5["ok"] is False
+    # Exit code 2 (FU-009): part get missing locally with --source local -> PartNotFoundError
+    r2_miss = runner.invoke(app, ["part", "get", "NONEXISTENT_MPN", "--source", "local"])
+    assert r2_miss.exit_code == int(ExitCode.USAGE_ERROR)
+    p2_miss = orjson.loads(r2_miss.output)
+    assert p2_miss["ok"] is False
+    assert p2_miss["meta"]["degraded"] is False

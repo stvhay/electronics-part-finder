@@ -41,7 +41,7 @@ from epf.silicon_truth.pinmap_store import (
     resolve_base_electrical_key,
 )
 
-_EASYEDA_ID_RE = re.compile(r"^C\d+$")
+_EASYEDA_ID_RE = re.compile(r"^C[0-9]+$")
 _EXPOSED_PAD_NAME_RE = re.compile(
     r"^(?:EP\d*|EPAD\d*|PAD\d*|THERMAL\d*|EXP\d*|EXPOSED(?:_?PAD)?\d*|TPAD\d*|SLUG|HEATSINK)$",
     re.IGNORECASE,

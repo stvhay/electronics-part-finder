@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 from pydantic import Field
@@ -20,6 +20,7 @@ from epf.core.models import (
     DistributorOffer,
     EpfModel,
     OpennessClass,
+    PcbaTier,
     QuotaEntry,
     SourceTier,
     SpecClaim,
@@ -35,6 +36,7 @@ from epf.core.units import (
     parse_quantity,
 )
 from epf.sourcing.base import (
+    PartCandidate,
     PartDetailsResult,
     PartNotFoundError,
     ProviderAdapter,
@@ -42,10 +44,18 @@ from epf.sourcing.base import (
     SearchRequest,
     UpstreamError,
 )
+from epf.sourcing.dedup import deduplicate_candidates
 from epf.sourcing.quota import (
     WARN_RATE_LIMIT_EXHAUSTED,
     WARN_STALE_CACHE_USED,
     RateLimitBudgeter,
+)
+
+if TYPE_CHECKING:
+    from epf.sourcing.jlcpcb import JlcpcbCatalog
+
+VALID_SOURCES: frozenset[str] = frozenset(
+    {"auto", "local", "jlcpcb", "lcsc", "digikey", "mouser"}
 )
 
 # Hook signature allowing epf.openness.gate to plug in without circular imports:
@@ -877,11 +887,113 @@ def _verdict_rank(verdict: ConstraintVerdict) -> int:
     return 2
 
 
+def _has_pcba_basic_offer(offers: Sequence[DistributorOffer]) -> bool:
+    return any(o.pcba_tier in (PcbaTier.BASIC, PcbaTier.PREFERRED) for o in offers)
+
+
+def _normalize_source_name(source: str) -> str:
+    src = source.strip().lower()
+    if src not in VALID_SOURCES:
+        raise ValueError(
+            f"Invalid source {source!r}; expected one of: "
+            "auto, local, jlcpcb, lcsc, digikey, mouser."
+        )
+    return "jlcpcb" if src == "lcsc" else src
+
+
+def _collect_local_claims(
+    global_db: Database,
+    project_db: Database | None,
+    part: CanonicalPart,
+) -> tuple[list[DistributorOffer], list[SpecClaim]]:
+    offers = global_db.get_offers_for_part(part.part_id)
+    claims = _load_active_claims(global_db, part)
+    if project_db is not None:
+        proj_part = project_db.find_part_by_mpn(part.manufacturer_norm, part.mpn_norm)
+        if proj_part is not None:
+            proj_offers = project_db.get_offers_for_part(proj_part.part_id)
+            seen_ok = {(o.provider, o.distributor_sku) for o in offers}
+            offers.extend(
+                o for o in proj_offers if (o.provider, o.distributor_sku) not in seen_ok
+            )
+            proj_claims = _load_active_claims(project_db, proj_part)
+            seen_cids = {c.claim_id for c in claims}
+            claims.extend(c for c in proj_claims if c.claim_id not in seen_cids)
+    return offers, claims
+
+
+def _query_jlcpcb_tier(
+    jlcpcb_catalog: JlcpcbCatalog,
+    *,
+    global_db: Database,
+    project_db: Database | None,
+    query: str,
+    category: str | None,
+    parsed_constraints: Sequence[ParsedConstraint],
+    pcba_basic: bool,
+    in_stock: bool,
+    limit: int,
+) -> tuple[list[PartCandidate], list[str], bool]:
+    cat_status = jlcpcb_catalog.status()
+    if not cat_status.exists:
+        return [], [], False
+    tier_warnings = list(cat_status.warnings)
+    tier_stale = cat_status.is_stale
+    hits = jlcpcb_catalog.search(
+        query=query,
+        category=category,
+        constraints=parsed_constraints,
+        basic_or_preferred_only=pcba_basic,
+        in_stock_only=in_stock,
+        limit=limit,
+    )
+    enriched: list[PartCandidate] = []
+    for cand in hits:
+        kb_offers, kb_claims = _collect_local_claims(global_db, project_db, cand.part)
+        enriched.append(
+            cand.model_copy(
+                update={
+                    "offers": [*cand.offers, *kb_offers],
+                    "claims": [*cand.claims, *kb_claims],
+                }
+            )
+        )
+    return enriched, tier_warnings, tier_stale
+
+
+def _build_live_search_request(
+    prov: ProviderAdapter,
+    *,
+    query: str,
+    category: str | None,
+    parsed_constraints: Sequence[ParsedConstraint],
+    in_stock: bool,
+    limit: int,
+    raw: bool,
+) -> SearchRequest:
+    param_filters = []
+    filter_builder = getattr(prov, "build_parameter_filters", None)
+    if callable(filter_builder):
+        built = filter_builder(category, parsed_constraints)
+        if isinstance(built, list):
+            param_filters = built
+    return SearchRequest(
+        query=query,
+        category=category,
+        parameter_filters=param_filters,
+        in_stock_only=in_stock,
+        limit=limit,
+        raw=raw,
+    )
+
+
 def search_parts(
     global_db: Database,
     *,
     project_db: Database | None = None,
     provider: ProviderAdapter | None = None,
+    providers: Sequence[ProviderAdapter] | None = None,
+    jlcpcb_catalog: JlcpcbCatalog | None = None,
     budgeter: RateLimitBudgeter | None = None,
     query: str = "",
     category: str | None = None,
@@ -894,15 +1006,15 @@ def search_parts(
     openness_checker: OpennessChecker | None = None,
     source: str = "auto",
     in_stock: bool = False,
+    pcba_basic: bool = False,
     sort: str | None = None,
     limit: int = 20,
     raw: bool = False,
+    record_aliases: bool = False,
     clock: Callable[[], datetime] = utc_now,
 ) -> SearchQueryResponse:
-    """Run local-first tiered search with 3-valued constraint evaluation & quota resilience."""
-    src = source.strip().lower()
-    if src not in ("auto", "local", "digikey"):
-        raise ValueError(f"Invalid source {source!r}; expected 'auto', 'local', or 'digikey'.")
+    """Run 3-tier search funnel: Local KB -> Offline JLCPCB -> Live DigiKey/Mouser."""
+    src = _normalize_source_name(source)
     if sort is not None and sort.strip().lower() not in ("verdict", "price", "stock", "mpn"):
         raise ValueError(
             f"Invalid sort {sort!r}; expected 'verdict', 'price', 'stock', or 'mpn'."
@@ -917,79 +1029,170 @@ def search_parts(
     stale = False
     raw_by_key: dict[tuple[str, str], dict[str, Any]] = {}
 
-    # Tier 0: query local KB (+ optional project overlay in memory).
-    candidates_map = _load_local_candidates(
-        global_db,
-        project_db=project_db,
-        query=query,
-        category=category,
-        limit=bounded_limit,
+    all_live: list[ProviderAdapter] = (
+        list(providers) if providers is not None else ([provider] if provider is not None else [])
+    )
+    if src in ("digikey", "mouser"):
+        ordered_live = [
+            *[p for p in all_live if p.provider_name.lower() == src],
+            *[p for p in all_live if p.provider_name.lower() != src],
+        ]
+    else:
+        ordered_live = all_live
+
+    collected: list[PartCandidate] = []
+
+    # Tier 0: Local KB (+ project overlay strictly in memory).
+    if src != "jlcpcb":
+        local_map = _load_local_candidates(
+            global_db,
+            project_db=project_db,
+            query=query,
+            category=category,
+            limit=bounded_limit,
+        )
+        for part, offers, claims in local_map.values():
+            if pcba_basic and not _has_pcba_basic_offer(offers):
+                continue
+            collected.append(PartCandidate(part=part, offers=offers, claims=claims))
+
+    # Tier 1: Offline JLCPCB/LCSC SQLite mirror (0 live API calls).
+    jlc_queried = False
+    if jlcpcb_catalog is not None and src in ("auto", "jlcpcb"):
+        jlc_queried = True
+        jlc_hits, jlc_warnings, jlc_stale = _query_jlcpcb_tier(
+            jlcpcb_catalog,
+            global_db=global_db,
+            project_db=project_db,
+            query=query,
+            category=category,
+            parsed_constraints=parsed_constraints,
+            pcba_basic=pcba_basic,
+            in_stock=in_stock,
+            limit=bounded_limit,
+        )
+        warnings.extend(jlc_warnings)
+        stale = stale or jlc_stale
+        collected.extend(jlc_hits)
+
+    # Deduplicate Tier 0 + Tier 1 before deciding whether Tier 2 live APIs are needed.
+    if collected:
+        collected = deduplicate_candidates(
+            collected,
+            db=global_db,
+            record_aliases=record_aliases,
+        )
+
+    should_call_live = bool(ordered_live) and (
+        src in ("digikey", "mouser") or (src == "auto" and len(collected) == 0)
     )
 
-    should_call_live = (
-        provider is not None
-        and (src == "digikey" or (src == "auto" and len(candidates_map) == 0))
-    )
+    if should_call_live:
+        live_succeeded = False
+        last_fatal_exc: QuotaExhaustedError | UpstreamError | None = None
+        for idx, prov in enumerate(ordered_live):
+            is_primary = idx == 0 or src == "auto"
+            # Only hit secondary live providers when requested source failed or auto mode.
+            if src in ("digikey", "mouser") and not is_primary and live_succeeded:
+                break
+            try:
+                live_req = _build_live_search_request(
+                    prov,
+                    query=query,
+                    category=category,
+                    parsed_constraints=parsed_constraints,
+                    in_stock=in_stock,
+                    limit=bounded_limit,
+                    raw=raw,
+                )
+                live_res = prov.search(live_req)
+                live_succeeded = True
+                cache_hit = False
+                warnings.extend(live_res.warnings)
+                for cand in live_res.candidates:
+                    key = (cand.part.manufacturer_norm, cand.part.mpn_norm)
+                    if raw and cand.raw_payload is not None:
+                        raw_by_key[key] = cand.raw_payload
+                    kb_offers, kb_claims = _collect_local_claims(
+                        global_db, project_db, cand.part
+                    )
+                    collected.append(
+                        cand.model_copy(
+                            update={
+                                "offers": [*cand.offers, *kb_offers],
+                                "claims": [*cand.claims, *kb_claims],
+                            }
+                        )
+                    )
+                if src == "auto" and live_res.candidates and len(ordered_live) == 1:
+                    break
+            except QuotaExhaustedError as exc:
+                degraded = True
+                last_fatal_exc = exc
+                warnings.append(WARN_RATE_LIMIT_EXHAUSTED)
+            except (UpstreamError, httpx.HTTPError) as exc:
+                degraded = True
+                last_fatal_exc = (
+                    exc
+                    if isinstance(exc, UpstreamError)
+                    else UpstreamError(
+                        prov.provider_name,
+                        f"Upstream search failed: {exc}",
+                    )
+                )
+                warnings.append(f"UPSTREAM_ERROR: {exc}")
 
-    if should_call_live and provider is not None:
-        try:
-            live_req = SearchRequest(
+        if collected:
+            collected = deduplicate_candidates(
+                collected,
+                db=global_db,
+                record_aliases=record_aliases,
+            )
+
+        # If any live provider degraded and JLCPCB wasn't checked yet, consult offline Tier 1.
+        if (
+            degraded
+            and not jlc_queried
+            and jlcpcb_catalog is not None
+        ):
+            jlc_hits, jlc_warnings, jlc_stale = _query_jlcpcb_tier(
+                jlcpcb_catalog,
+                global_db=global_db,
+                project_db=project_db,
                 query=query,
                 category=category,
-                in_stock_only=in_stock,
+                parsed_constraints=parsed_constraints,
+                pcba_basic=pcba_basic,
+                in_stock=in_stock,
                 limit=bounded_limit,
-                raw=raw,
             )
-            live_res = provider.search(live_req)
-            cache_hit = False
-            warnings.extend(live_res.warnings)
-            for cand in live_res.candidates:
-                key = (cand.part.manufacturer_norm, cand.part.mpn_norm)
-                if raw and cand.raw_payload is not None:
-                    raw_by_key[key] = cand.raw_payload
-                # Re-read merged claims from local KB so higher-trust datasheet claims are included!
-                kb_offers = global_db.get_offers_for_part(cand.part.part_id)
-                kb_claims = _load_active_claims(global_db, cand.part)
-                if project_db is not None:
-                    proj_part = project_db.find_part_by_mpn(
-                        cand.part.manufacturer_norm, cand.part.mpn_norm
-                    )
-                    if proj_part is not None:
-                        kb_claims.extend(_load_active_claims(project_db, proj_part))
-                candidates_map[key] = (
-                    cand.part,
-                    kb_offers or cand.offers,
-                    kb_claims or cand.claims,
+            warnings.extend(jlc_warnings)
+            stale = stale or jlc_stale
+            if jlc_hits:
+                collected = deduplicate_candidates(
+                    [*collected, *jlc_hits],
+                    db=global_db,
+                    record_aliases=record_aliases,
                 )
-        except QuotaExhaustedError as exc:
-            degraded = True
-            cache_hit = True
-            warnings.append(WARN_RATE_LIMIT_EXHAUSTED)
-            if candidates_map:
+
+        if degraded and not live_succeeded:
+            if collected:
+                cache_hit = True
                 stale = True
                 warnings.append(WARN_STALE_CACHE_USED)
-            else:
-                # Re-raise so CLI can return ExitCode.UPSTREAM_ERROR (5) with no cache fallback.
-                raise exc
-        except (UpstreamError, httpx.HTTPError) as exc:
-            degraded = True
-            cache_hit = True
-            warnings.append(f"UPSTREAM_ERROR: {exc}")
-            if candidates_map:
-                stale = True
-                warnings.append(WARN_STALE_CACHE_USED)
-            else:
-                raise UpstreamError(
-                    provider.provider_name,
-                    f"Upstream search failed with no cached fallback: {exc}",
-                ) from None
+            elif last_fatal_exc is not None:
+                raise last_fatal_exc
 
     now = clock()
     now_utc = now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
 
     evaluated: list[EvaluatedCandidate] = []
-    for key, (part, offers, claims) in candidates_map.items():
+    for cand in collected:
+        part, offers, claims = cand.part, cand.offers, cand.claims
+        key = (part.manufacturer_norm, part.mpn_norm)
         if in_stock and _total_stock(offers) <= 0:
+            continue
+        if pcba_basic and not _has_pcba_basic_offer(offers):
             continue
         if offers and any(o.check_stale(now_utc) for o in offers):
             stale = True
@@ -1118,21 +1321,40 @@ def _find_local_part(
     return primary, offers, claims
 
 
+def _lookup_jlcpcb_part(
+    jlcpcb_catalog: JlcpcbCatalog,
+    mpn_or_sku: str,
+) -> tuple[list[PartCandidate], list[str], bool]:
+    cat_status = jlcpcb_catalog.status()
+    if not cat_status.exists:
+        return [], [], False
+    ident = mpn_or_sku.strip()
+    hits: list[PartCandidate] = []
+    if re.fullmatch(r"C[0-9]+", ident.upper()):
+        exact = jlcpcb_catalog.get_by_lcsc(ident.upper())
+        if exact is not None:
+            hits.append(exact)
+    if not hits:
+        hits.extend(jlcpcb_catalog.lookup_by_mpn(normalize_mpn(ident)))
+    return hits, list(cat_status.warnings), cat_status.is_stale
+
+
 def get_part_with_fallback(
     global_db: Database,
     mpn_or_sku: str,
     *,
     project_db: Database | None = None,
     provider: ProviderAdapter | None = None,
+    providers: Sequence[ProviderAdapter] | None = None,
+    jlcpcb_catalog: JlcpcbCatalog | None = None,
     budgeter: RateLimitBudgeter | None = None,
     source: str = "auto",
     raw: bool = False,
+    record_aliases: bool = False,
     clock: Callable[[], datetime] = utc_now,
 ) -> PartLookupResponse:
-    """Fetch a part from local KB and/or live provider with graceful quota degradation."""
-    src = source.strip().lower()
-    if src not in ("auto", "local", "digikey"):
-        raise ValueError(f"Invalid source {source!r}; expected 'auto', 'local', or 'digikey'.")
+    """Fetch a part across Local KB -> Offline JLCPCB -> Live DigiKey/Mouser with fallback."""
+    src = _normalize_source_name(source)
 
     active_budgeter = budgeter or RateLimitBudgeter(global_db, clock=clock)
     local_hit = _find_local_part(global_db, mpn_or_sku, project_db=project_db)
@@ -1142,49 +1364,111 @@ def get_part_with_fallback(
     stale = False
     raw_payload: dict[str, Any] | None = None
 
-    should_call_live = provider is not None and (
-        src == "digikey" or (src == "auto" and local_hit is None)
+    all_live: list[ProviderAdapter] = (
+        list(providers) if providers is not None else ([provider] if provider is not None else [])
     )
+    if src in ("digikey", "mouser"):
+        ordered_live = [
+            *[p for p in all_live if p.provider_name.lower() == src],
+            *[p for p in all_live if p.provider_name.lower() != src],
+        ]
+    else:
+        ordered_live = all_live
 
-    if should_call_live and provider is not None:
-        try:
-            details: PartDetailsResult = provider.get_part(mpn_or_sku, raw=raw)
-            cache_hit = False
-            warnings.extend(details.warnings)
-            raw_payload = details.raw_payload
-            local_hit = _find_local_part(
-                global_db, details.part.mpn_norm, project_db=project_db
-            ) or (details.part, details.offers, details.claims)
-        except QuotaExhaustedError as exc:
-            degraded = True
-            cache_hit = True
-            warnings.append(WARN_RATE_LIMIT_EXHAUSTED)
-            if local_hit is not None:
-                stale = True
-                warnings.append(WARN_STALE_CACHE_USED)
-            else:
-                raise exc
-        except (UpstreamError, httpx.HTTPError) as exc:
-            degraded = True
-            cache_hit = True
-            warnings.append(f"UPSTREAM_ERROR: {exc}")
-            if local_hit is not None:
-                stale = True
-                warnings.append(WARN_STALE_CACHE_USED)
-            else:
-                raise UpstreamError(
-                    provider.provider_name,
-                    f"Upstream lookup failed with no cached fallback: {exc}",
-                ) from None
-
-    if local_hit is None:
-        raise PartNotFoundError(
-            provider.provider_name if provider is not None else "local",
-            mpn_or_sku,
-            detail="Not present in local KB.",
+    collected: list[PartCandidate] = []
+    if local_hit is not None and src != "jlcpcb":
+        collected.append(
+            PartCandidate(part=local_hit[0], offers=local_hit[1], claims=local_hit[2])
         )
 
-    part, offers, claims = local_hit
+    jlc_queried = False
+    if jlcpcb_catalog is not None and src in ("auto", "jlcpcb"):
+        jlc_queried = True
+        jlc_hits, jlc_warnings, jlc_stale = _lookup_jlcpcb_part(jlcpcb_catalog, mpn_or_sku)
+        warnings.extend(jlc_warnings)
+        stale = stale or jlc_stale
+        collected.extend(jlc_hits)
+
+    should_call_live = bool(ordered_live) and (
+        src in ("digikey", "mouser") or (src == "auto" and not collected)
+    )
+
+    if should_call_live:
+        live_succeeded = False
+        last_fatal_exc: QuotaExhaustedError | UpstreamError | None = None
+        for idx, prov in enumerate(ordered_live):
+            if src in ("digikey", "mouser") and idx > 0 and live_succeeded:
+                break
+            try:
+                details: PartDetailsResult = prov.get_part(mpn_or_sku, raw=raw)
+                live_succeeded = True
+                cache_hit = False
+                warnings.extend(details.warnings)
+                if raw_payload is None:
+                    raw_payload = details.raw_payload
+                kb_offers, kb_claims = _collect_local_claims(
+                    global_db, project_db, details.part
+                )
+                collected.append(
+                    PartCandidate(
+                        part=details.part,
+                        offers=[*details.offers, *kb_offers],
+                        claims=[*details.claims, *kb_claims],
+                    )
+                )
+            except PartNotFoundError:
+                continue
+            except QuotaExhaustedError as exc:
+                degraded = True
+                last_fatal_exc = exc
+                warnings.append(WARN_RATE_LIMIT_EXHAUSTED)
+            except (UpstreamError, httpx.HTTPError) as exc:
+                degraded = True
+                last_fatal_exc = (
+                    exc
+                    if isinstance(exc, UpstreamError)
+                    else UpstreamError(
+                        prov.provider_name,
+                        f"Upstream lookup failed: {exc}",
+                    )
+                )
+                warnings.append(f"UPSTREAM_ERROR: {exc}")
+
+        if (
+            degraded
+            and not jlc_queried
+            and jlcpcb_catalog is not None
+        ):
+            jlc_hits, jlc_warnings, jlc_stale = _lookup_jlcpcb_part(
+                jlcpcb_catalog, mpn_or_sku
+            )
+            warnings.extend(jlc_warnings)
+            stale = stale or jlc_stale
+            collected.extend(jlc_hits)
+
+        if degraded and not live_succeeded:
+            if collected:
+                cache_hit = True
+                stale = True
+                warnings.append(WARN_STALE_CACHE_USED)
+            elif last_fatal_exc is not None:
+                raise last_fatal_exc
+
+    if not collected:
+        primary_name = ordered_live[0].provider_name if ordered_live else src
+        raise PartNotFoundError(
+            primary_name,
+            mpn_or_sku,
+            detail="Not present in local KB or queried providers.",
+        )
+
+    merged = deduplicate_candidates(
+        collected,
+        db=global_db,
+        record_aliases=record_aliases,
+    )
+    winner = merged[0]
+    part, offers, claims = winner.part, winner.offers, winner.claims
     now = clock()
     now_utc = now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
     if offers and any(o.check_stale(now_utc) for o in offers):

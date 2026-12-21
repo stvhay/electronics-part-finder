@@ -141,6 +141,8 @@ def test_cli_help_lists_all_wired_commands() -> None:
         "pinmap",
         "verify-symbol",
         "openness",
+        "catalog",
+        "ecad",
     ):
         assert expected in root_res.output
 
@@ -150,6 +152,8 @@ def test_cli_help_lists_all_wired_commands() -> None:
         ("spec",): ("get", "put", "verify", "conflicts"),
         ("pinmap",): ("import", "get", "put", "verify", "diff"),
         ("openness",): ("sync", "check", "put", "status"),
+        ("catalog",): ("sync", "status"),
+        ("ecad",): ("check", "link"),
         ("config",): ("init", "doctor", "quota"),
     }
     for cmd_path, subcmds in sub_checks.items():

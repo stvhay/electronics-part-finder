@@ -25,6 +25,10 @@ from epf.silicon_truth.pdf_normalize import (
     detect_corrupted_cmap,
     normalize_for_quote_match,
 )
+from epf.sourcing.jlcpcb import (
+    JLCPCB_DATASHEET_HEADERS,
+    requires_jlcpcb_datasheet_headers,
+)
 
 _PDF_MAGIC = b"%PDF-"
 _PAGE_RANGE_RE = re.compile(r"^(\d+)(?:\s*-\s*(\d+))?$")
@@ -224,7 +228,12 @@ def fetch_datasheet(
             httpx.Client(follow_redirects=True, timeout=30.0) if client is None else client
         )
         try:
-            response = http_client.get(raw_str)
+            req_headers = (
+                dict(JLCPCB_DATASHEET_HEADERS)
+                if requires_jlcpcb_datasheet_headers(raw_str)
+                else None
+            )
+            response = http_client.get(raw_str, headers=req_headers)
             response.raise_for_status()
             data = response.content
         except httpx.HTTPError as exc:

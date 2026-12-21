@@ -31,7 +31,10 @@ from epf.sourcing.base import (
     UpstreamError,
 )
 from epf.sourcing.digikey import DIGIKEY_PROVIDER, DigiKeyAdapter
+from epf.sourcing.jlcpcb import JlcpcbCatalog
+from epf.sourcing.mouser import MouserAdapter
 from epf.sourcing.query import (
+    VALID_SOURCES,
     ConstraintParseError,
     EvaluatedCandidate,
     OpennessChecker,
@@ -226,36 +229,72 @@ def _candidate_to_summary(
     return _project_dict(item, fields)
 
 
-def _build_digikey_provider(
+def _build_jlcpcb_catalog(epf_home: Path) -> JlcpcbCatalog | None:
+    """Open the offline JLCPCB/LCSC catalog strictly read-only if present."""
+    catalog_path = epf_home / "catalogs" / "jlcpcb.sqlite"
+    if not catalog_path.is_file():
+        return None
+    return JlcpcbCatalog(catalog_path)
+
+
+def _close_providers(providers: Sequence[ProviderAdapter]) -> None:
+    for prov in providers:
+        close_fn = getattr(prov, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def _build_live_providers(
     db: Database,
     cfg: EpfConfig,
     epf_home: Path,
     *,
     source: str,
-) -> ProviderAdapter | None:
-    """Build a DigiKeyAdapter when live lookup is requested or credentials exist."""
+) -> list[ProviderAdapter]:
+    """Build configured live Distributor adapters for the requested source."""
     src = source.strip().lower()
-    if src == "local":
-        return None
+    if src in ("local", "jlcpcb", "lcsc"):
+        return []
 
     token_cache = epf_home / ".digikey_token.json"
-    adapter = DigiKeyAdapter(
-        db,
-        config=cfg,
-        token_cache_path=token_cache,
-    )
-    if src == "digikey":
-        # Validate credentials eagerly so missing creds produce exit code 4 cleanly.
-        adapter._resolve_credentials()
-        return adapter
+    providers: list[ProviderAdapter] = []
 
-    # In 'auto' mode, only activate DigiKey if credentials are configured.
+    def _try_digikey(*, required: bool) -> None:
+        dk = DigiKeyAdapter(db, config=cfg, token_cache_path=token_cache)
+        try:
+            dk._resolve_credentials()
+        except MissingCredentialsError:
+            dk.close()
+            if required:
+                raise
+            return
+        providers.append(dk)
+
+    def _try_mouser(*, required: bool) -> None:
+        mouser = MouserAdapter(db, config=cfg)
+        try:
+            mouser._resolve_api_key()
+        except MissingCredentialsError:
+            mouser.close()
+            if required:
+                raise
+            return
+        providers.append(mouser)
+
     try:
-        adapter._resolve_credentials()
-    except MissingCredentialsError:
-        adapter.close()
-        return None
-    return adapter
+        if src == "digikey":
+            _try_digikey(required=True)
+            _try_mouser(required=False)
+        elif src == "mouser":
+            _try_mouser(required=True)
+            _try_digikey(required=False)
+        else:
+            _try_digikey(required=False)
+            _try_mouser(required=False)
+    except Exception:
+        _close_providers(providers)
+        raise
+    return providers
 
 
 def search_command(
@@ -300,11 +339,21 @@ def search_command(
     ] = None,
     source: Annotated[
         str,
-        typer.Option("--source", help="Search source: auto, local, or digikey."),
+        typer.Option(
+            "--source",
+            help="Search source: auto, local, jlcpcb, lcsc, digikey, or mouser.",
+        ),
     ] = "auto",
     in_stock: Annotated[
         bool,
         typer.Option("--in-stock", help="Require total stock > 0."),
+    ] = False,
+    pcba_basic: Annotated[
+        bool,
+        typer.Option(
+            "--pcba-basic",
+            help="Require at least one JLCPCB basic or preferred PCBA offer.",
+        ),
     ] = False,
     sort: Annotated[
         str | None,
@@ -351,9 +400,12 @@ def search_command(
         return
 
     src_norm = source.strip().lower()
-    if src_norm not in ("auto", "local", "digikey"):
+    if src_norm not in VALID_SOURCES:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        msg = f"Invalid --source {source!r}; expected 'auto', 'local', or 'digikey'."
+        msg = (
+            f"Invalid --source {source!r}; expected one of: "
+            "auto, local, jlcpcb, lcsc, digikey, mouser."
+        )
         emit_envelope(
             {"error": msg},
             ok=False,
@@ -428,17 +480,20 @@ def search_command(
         with Database(global_db_path) as global_db:
             global_db.migrate()
             project_db: Database | None = None
-            provider: ProviderAdapter | None = None
+            providers: list[ProviderAdapter] = []
+            jlcpcb_cat: JlcpcbCatalog | None = None
             try:
                 if project_db_path.is_file():
                     project_db = Database(project_db_path, read_only=True)
-                provider = _build_digikey_provider(
+                jlcpcb_cat = _build_jlcpcb_catalog(epf_home)
+                providers = _build_live_providers(
                     global_db, cfg, epf_home, source=src_norm
                 )
                 resp = search_parts(
                     global_db,
                     project_db=project_db,
-                    provider=provider,
+                    providers=providers,
+                    jlcpcb_catalog=jlcpcb_cat,
                     query=query,
                     category=category,
                     where=where_list,
@@ -450,13 +505,13 @@ def search_command(
                     openness_checker=_OPENNESS_CHECKER,
                     source=src_norm,
                     in_stock=in_stock,
+                    pcba_basic=pcba_basic,
                     sort=sort,
                     limit=limit,
                     raw=raw,
                 )
             finally:
-                if provider is not None and isinstance(provider, DigiKeyAdapter):
-                    provider.close()
+                _close_providers(providers)
                 if project_db is not None:
                     project_db.close()
     except MissingCredentialsError as exc:
@@ -568,7 +623,10 @@ def part_get_command(
     ],
     source: Annotated[
         str,
-        typer.Option("--source", help="Lookup source: auto, local, or digikey."),
+        typer.Option(
+            "--source",
+            help="Lookup source: auto, local, jlcpcb, lcsc, digikey, or mouser.",
+        ),
     ] = "auto",
     fields: Annotated[
         str | None,
@@ -593,9 +651,12 @@ def part_get_command(
     json_out = _resolve_json_output(json_flag=json_flag, fmt=fmt, started=started, title=title)
 
     src_norm = source.strip().lower()
-    if src_norm not in ("auto", "local", "digikey"):
+    if src_norm not in VALID_SOURCES:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        msg = f"Invalid --source {source!r}; expected 'auto', 'local', or 'digikey'."
+        msg = (
+            f"Invalid --source {source!r}; expected one of: "
+            "auto, local, jlcpcb, lcsc, digikey, mouser."
+        )
         emit_envelope(
             {"error": msg},
             ok=False,
@@ -616,24 +677,26 @@ def part_get_command(
         with Database(global_db_path) as global_db:
             global_db.migrate()
             project_db: Database | None = None
-            provider: ProviderAdapter | None = None
+            providers: list[ProviderAdapter] = []
+            jlcpcb_cat: JlcpcbCatalog | None = None
             try:
                 if project_db_path.is_file():
                     project_db = Database(project_db_path, read_only=True)
-                provider = _build_digikey_provider(
+                jlcpcb_cat = _build_jlcpcb_catalog(epf_home)
+                providers = _build_live_providers(
                     global_db, cfg, epf_home, source=src_norm
                 )
                 resp = get_part_with_fallback(
                     global_db,
                     mpn,
                     project_db=project_db,
-                    provider=provider,
+                    providers=providers,
+                    jlcpcb_catalog=jlcpcb_cat,
                     source=src_norm,
                     raw=raw,
                 )
             finally:
-                if provider is not None and isinstance(provider, DigiKeyAdapter):
-                    provider.close()
+                _close_providers(providers)
                 if project_db is not None:
                     project_db.close()
     except MissingCredentialsError as exc:
@@ -661,13 +724,25 @@ def part_get_command(
             exit_code=ExitCode.UPSTREAM_ERROR,
         )
         return
-    except (PartNotFoundError, UpstreamError) as exc:
+    except PartNotFoundError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         emit_envelope(
             {"error": str(exc)},
             ok=False,
             warnings=[str(exc)],
-            meta=EnvelopeMeta(degraded=isinstance(exc, UpstreamError), timing_ms=elapsed_ms),
+            meta=EnvelopeMeta(degraded=False, timing_ms=elapsed_ms),
+            json_output=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
+    except UpstreamError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        emit_envelope(
+            {"error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(degraded=True, timing_ms=elapsed_ms),
             json_output=json_out,
             title=title,
             exit_code=ExitCode.UPSTREAM_ERROR,
@@ -741,7 +816,10 @@ def part_compare_command(
     ] = None,
     source: Annotated[
         str,
-        typer.Option("--source", help="Lookup source: auto, local, or digikey."),
+        typer.Option(
+            "--source",
+            help="Lookup source: auto, local, jlcpcb, lcsc, digikey, or mouser.",
+        ),
     ] = "auto",
     json_flag: Annotated[
         bool,
@@ -772,9 +850,12 @@ def part_compare_command(
         return
 
     src_norm = source.strip().lower()
-    if src_norm not in ("auto", "local", "digikey"):
+    if src_norm not in VALID_SOURCES:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        msg = f"Invalid --source {source!r}; expected 'auto', 'local', or 'digikey'."
+        msg = (
+            f"Invalid --source {source!r}; expected one of: "
+            "auto, local, jlcpcb, lcsc, digikey, mouser."
+        )
         emit_envelope(
             {"error": msg},
             ok=False,
@@ -818,11 +899,13 @@ def part_compare_command(
         with Database(global_db_path) as global_db:
             global_db.migrate()
             project_db: Database | None = None
-            provider: ProviderAdapter | None = None
+            providers: list[ProviderAdapter] = []
+            jlcpcb_cat: JlcpcbCatalog | None = None
             try:
                 if project_db_path.is_file():
                     project_db = Database(project_db_path, read_only=True)
-                provider = _build_digikey_provider(
+                jlcpcb_cat = _build_jlcpcb_catalog(epf_home)
+                providers = _build_live_providers(
                     global_db, cfg, epf_home, source=src_norm
                 )
                 for mpn in mpns:
@@ -830,7 +913,8 @@ def part_compare_command(
                         global_db,
                         mpn,
                         project_db=project_db,
-                        provider=provider,
+                        providers=providers,
+                        jlcpcb_catalog=jlcpcb_cat,
                         source=src_norm,
                     )
                     cache_hit = cache_hit and res.cache_hit
@@ -862,8 +946,7 @@ def part_compare_command(
                     for attr_key, entry in best_by_attr.items():
                         attr_matrix.setdefault(attr_key, {})[res.part.mpn_display] = entry
             finally:
-                if provider is not None and isinstance(provider, DigiKeyAdapter):
-                    provider.close()
+                _close_providers(providers)
                 if project_db is not None:
                     project_db.close()
     except MissingCredentialsError as exc:
@@ -891,13 +974,25 @@ def part_compare_command(
             exit_code=ExitCode.UPSTREAM_ERROR,
         )
         return
-    except (PartNotFoundError, UpstreamError) as exc:
+    except PartNotFoundError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         emit_envelope(
             {"error": str(exc)},
             ok=False,
             warnings=[str(exc)],
-            meta=EnvelopeMeta(degraded=isinstance(exc, UpstreamError), timing_ms=elapsed_ms),
+            meta=EnvelopeMeta(degraded=False, timing_ms=elapsed_ms),
+            json_output=json_out,
+            title=title,
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+        return
+    except UpstreamError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        emit_envelope(
+            {"error": str(exc)},
+            ok=False,
+            warnings=[str(exc)],
+            meta=EnvelopeMeta(degraded=True, timing_ms=elapsed_ms),
             json_output=json_out,
             title=title,
             exit_code=ExitCode.UPSTREAM_ERROR,

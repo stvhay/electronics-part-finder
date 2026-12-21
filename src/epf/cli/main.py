@@ -13,7 +13,9 @@ from typing import Annotated
 import typer
 
 from epf import __version__
+from epf.cli.catalog_cmd import register_catalog_commands
 from epf.cli.datasheet_cmd import register_datasheet_commands
+from epf.cli.ecad_cmd import register_ecad_commands
 from epf.cli.openness_cmd import register_openness_commands
 from epf.cli.output import emit_envelope, should_emit_json
 from epf.cli.pinmap_cmd import register_pinmap_commands, set_pinmap_quote_verifier
@@ -90,7 +92,11 @@ def _verify_pinmap_quote(
         if not blobs.exists(digest):
             return False
         try:
-            inferred_scope = Scope.PROJECT if ".epf" in db.path.parts else Scope.GLOBAL
+            inferred_scope = (
+                Scope.PROJECT
+                if (db.path.parent.name == ".epf" and db.path.name == "local.sqlite")
+                else Scope.GLOBAL
+            )
             index_datasheet(db, blobs, digest, scope=inferred_scope)
         except (BlobError, DatasheetError, RuntimeError, ValueError):
             return False
@@ -114,6 +120,8 @@ register_sourcing_commands(app, config_app)
 register_datasheet_commands(app, part_app)
 register_pinmap_commands(app)
 register_openness_commands(app)
+register_catalog_commands(app)
+register_ecad_commands(app)
 set_openness_checker(evaluate_part_openness)
 set_openness_policy_validator(get_policy)
 set_pinmap_quote_verifier(_verify_pinmap_quote)
