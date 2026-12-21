@@ -260,6 +260,7 @@ def _assert_no_nda_leak_for_promote(
     allowed_promoted_shas: set[str],
     project_db: Database,
     project_blobs: BlobStore,
+    global_db: Database,
     global_blobs: BlobStore,
 ) -> None:
     """Reject private filesystem paths and non-promoted project-only SHA-256 digests."""
@@ -283,12 +284,20 @@ def _assert_no_nda_leak_for_promote(
                     digest,
                     project_db=project_db,
                     project_blobs=project_blobs,
-                    global_blobs=global_blobs,
+                    global_blobs=None,
                 ):
-                    raise PermissionError(
-                        f"Refusing to promote {label} referencing unrelated project-only "
-                        f"NDA blob digest {digest}."
+                    committed_globally = (
+                        global_db.connection.execute(
+                            "SELECT 1 FROM blobs WHERE sha256 = ? LIMIT 1",
+                            (digest,),
+                        ).fetchone()
+                        is not None
                     )
+                    if not (committed_globally and global_blobs.exists(digest)):
+                        raise PermissionError(
+                            f"Refusing to promote {label} referencing unrelated project-only "
+                            f"NDA blob digest {digest}."
+                        )
         elif isinstance(node, dict):
             nid = id(node)
             if nid in seen:
@@ -470,13 +479,13 @@ def promote_part(
     # Preflight 3: Read and hash-verify EVERY required blob before any global write.
     verified_blobs: dict[str, bytes] = {}
     blob_meta_map: dict[str, tuple[str, str | None]] = {}
+    global_fallback_shas: set[str] = set()
     for sha in sorted(blob_shas):
         if project_blobs.exists(sha):
             data = project_blobs.read_bytes(sha)
-            if global_blobs.exists(sha):
-                global_blobs.read_bytes(sha)
         elif global_blobs.exists(sha):
             data = global_blobs.read_bytes(sha)
+            global_fallback_shas.add(sha)
         else:
             raise BlobError(
                 f"Cannot promote part {src_part.base_electrical_key!r}: required blob {sha} "
@@ -500,54 +509,6 @@ def promote_part(
         )
         blob_meta_map[sha] = (media_type, source_url)
 
-    # Preflight 4: NDA payload guards across all promoted curves and models.
-    allowed_promoted_shas = set(blob_shas)
-    for curve in validated_curves:
-        curve_payload: dict[str, Any] = {
-            "conditions_json": curve.conditions_json,
-            "metadata_json": curve.metadata_json,
-            "source_vendor": curve.source_vendor,
-        }
-        if curve.source_blob_sha256 is not None:
-            curve_payload["raw_csv"] = verified_blobs[curve.source_blob_sha256].decode(
-                "utf-8", errors="replace"
-            )
-        _assert_no_nda_leak_for_promote(
-            label=f"BehavioralCurve {curve.curve_id!r}",
-            payload=curve_payload,
-            allowed_promoted_shas=allowed_promoted_shas,
-            project_db=project_db,
-            project_blobs=project_blobs,
-            global_blobs=global_blobs,
-        )
-
-    for model in validated_models:
-        model_payload: dict[str, Any] = {
-            "filename": model.filename,
-            "source_url": model.source_url,
-            "conditions_json": model.conditions_json,
-            "metadata_json": model.metadata_json,
-            "raw_model": verified_blobs[model.blob_sha256].decode("utf-8", errors="replace"),
-        }
-        _assert_no_nda_leak_for_promote(
-            label=f"SimulationModelLink {model.model_id!r}",
-            payload=model_payload,
-            allowed_promoted_shas=allowed_promoted_shas,
-            project_db=project_db,
-            project_blobs=project_blobs,
-            global_blobs=global_blobs,
-        )
-
-    for sha, (media_type, source_url) in blob_meta_map.items():
-        _assert_no_nda_leak_for_promote(
-            label=f"Blob {sha[:12]}",
-            payload={"media_type": media_type, "source_url": source_url},
-            allowed_promoted_shas=allowed_promoted_shas,
-            project_db=project_db,
-            project_blobs=project_blobs,
-            global_blobs=global_blobs,
-        )
-
     gconn = global_db.connection
     if gconn.in_transaction:
         raise sqlite3.OperationalError("cannot start a transaction within a transaction")
@@ -570,6 +531,69 @@ def promote_part(
         gconn.execute("BEGIN IMMEDIATE")
         tx_started = True
 
+        # Re-verify any global_blobs fallback SHAs inside BEGIN IMMEDIATE so a vanished
+        # uncommitted blob from a concurrent aborted writer cannot be referenced.
+        for sha in sorted(global_fallback_shas):
+            if not project_blobs.exists(sha):
+                if not global_blobs.exists(sha):
+                    raise BlobError(
+                        f"Cannot promote part {src_part.base_electrical_key!r}: required blob "
+                        f"{sha} is missing from both project and global blob stores."
+                    )
+                verified_blobs[sha] = global_blobs.read_bytes(sha)
+
+        # Preflight 4 (serialized inside BEGIN IMMEDIATE): NDA payload guards across all
+        # promoted curves, models, and blob metadata against committed global_db.blobs.
+        allowed_promoted_shas = set(blob_shas)
+        for curve in validated_curves:
+            curve_payload: dict[str, Any] = {
+                "conditions_json": curve.conditions_json,
+                "metadata_json": curve.metadata_json,
+                "source_vendor": curve.source_vendor,
+            }
+            if curve.source_blob_sha256 is not None:
+                curve_payload["raw_csv"] = verified_blobs[curve.source_blob_sha256].decode(
+                    "utf-8", errors="replace"
+                )
+            _assert_no_nda_leak_for_promote(
+                label=f"BehavioralCurve {curve.curve_id!r}",
+                payload=curve_payload,
+                allowed_promoted_shas=allowed_promoted_shas,
+                project_db=project_db,
+                project_blobs=project_blobs,
+                global_db=global_db,
+                global_blobs=global_blobs,
+            )
+
+        for model in validated_models:
+            model_payload: dict[str, Any] = {
+                "filename": model.filename,
+                "source_url": model.source_url,
+                "conditions_json": model.conditions_json,
+                "metadata_json": model.metadata_json,
+                "raw_model": verified_blobs[model.blob_sha256].decode("utf-8", errors="replace"),
+            }
+            _assert_no_nda_leak_for_promote(
+                label=f"SimulationModelLink {model.model_id!r}",
+                payload=model_payload,
+                allowed_promoted_shas=allowed_promoted_shas,
+                project_db=project_db,
+                project_blobs=project_blobs,
+                global_db=global_db,
+                global_blobs=global_blobs,
+            )
+
+        for sha, (media_type, source_url) in blob_meta_map.items():
+            _assert_no_nda_leak_for_promote(
+                label=f"Blob {sha[:12]}",
+                payload={"media_type": media_type, "source_url": source_url},
+                allowed_promoted_shas=allowed_promoted_shas,
+                project_db=project_db,
+                project_blobs=project_blobs,
+                global_db=global_db,
+                global_blobs=global_blobs,
+            )
+
         # Snapshot preexisting global blobs inside the BEGIN IMMEDIATE write lock so
         # concurrent promotions serialize cleanly and rollback ONLY unlinks newly written blobs.
         for sha in sorted(blob_shas):
@@ -581,6 +605,8 @@ def promote_part(
                 ).fetchone()
                 is not None
             )
+            if in_global_store and sha not in global_fallback_shas:
+                global_blobs.read_bytes(sha)
             if in_global_store or in_global_db:
                 preexisting_global_blobs.add(sha)
 
@@ -927,21 +953,46 @@ def promote_part(
     except BaseException:
         if tx_started:
             try:
-                still_in_tx = gconn.in_transaction
-                for sha in newly_written_shas:
-                    if sha in preexisting_global_blobs:
-                        continue
-                    if not still_in_tx:
+                shas_to_clean = [
+                    sha for sha in newly_written_shas if sha not in preexisting_global_blobs
+                ]
+                if shas_to_clean:
+                    if gconn.in_transaction:
+                        # Branch A (e.g. RAISE(ABORT) or Python exception): still holding
+                        # BEGIN IMMEDIATE write lock -> unlink before ROLLBACK.
+                        for sha in shas_to_clean:
+                            global_blobs.get_path(sha).unlink(missing_ok=True)
+                    else:
+                        # Branch B (e.g. RAISE(ROLLBACK) or failed COMMIT): SQLite already
+                        # released the write lock -> reacquire BEGIN IMMEDIATE before checking
+                        # committed blobs and unlinking.
+                        cleanup_tx = False
                         try:
-                            committed_row = gconn.execute(
-                                "SELECT 1 FROM blobs WHERE sha256 = ? LIMIT 1",
-                                (sha,),
-                            ).fetchone()
+                            try:
+                                gconn.execute("BEGIN IMMEDIATE")
+                            except sqlite3.OperationalError as begin_exc:
+                                # FTS5 triggers rolled back via RAISE(ROLLBACK) can leave a stale
+                                # WAL snapshot until the first BEGIN IMMEDIATE clears it.
+                                if (
+                                    getattr(begin_exc, "sqlite_errorname", None)
+                                    != "SQLITE_BUSY_SNAPSHOT"
+                                ):
+                                    raise
+                                gconn.execute("BEGIN IMMEDIATE")
+                            cleanup_tx = True
+                            for sha in shas_to_clean:
+                                committed_row = gconn.execute(
+                                    "SELECT 1 FROM blobs WHERE sha256 = ? LIMIT 1",
+                                    (sha,),
+                                ).fetchone()
+                                if committed_row is None:
+                                    global_blobs.get_path(sha).unlink(missing_ok=True)
                         except sqlite3.Error:
-                            continue
-                        if committed_row is not None:
-                            continue
-                    global_blobs.get_path(sha).unlink(missing_ok=True)
+                            # Cannot establish exclusive writer ownership; preserve files safely.
+                            pass
+                        finally:
+                            if cleanup_tx and gconn.in_transaction:
+                                gconn.execute("ROLLBACK")
             finally:
                 if gconn.in_transaction:
                     gconn.execute("ROLLBACK")

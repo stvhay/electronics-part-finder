@@ -1438,3 +1438,536 @@ def test_p1_r2_2_promote_part_preserves_caller_owned_transaction(tmp_path: Path)
             proj_db.close()
     finally:
         global_db.close()
+
+
+# ---------------------------------------------------------------------------
+# Verify-BL-A R3 Closure Tests: P1-1 (serialized NDA check) & P1-R2-1 (ROLLBACK)
+# ---------------------------------------------------------------------------
+
+
+class _HookedConnection:
+    """Thin sqlite3.Connection proxy that invokes an optional hook before ``execute``."""
+
+    def __init__(self, conn: Any, on_execute: Any) -> None:
+        self._conn = conn
+        self._on_execute = on_execute
+
+    def execute(self, sql: str, parameters: Any = ()) -> Any:
+        self._on_execute(self._conn, sql)
+        if parameters == ():
+            return self._conn.execute(sql)
+        return self._conn.execute(sql, parameters)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+class _HookedDatabase(Database):
+    """Database subclass whose ``connection`` property wraps SQL execution."""
+
+    def __init__(self, path: Path, on_execute: Any) -> None:
+        super().__init__(path)
+        self._proxy = _HookedConnection(super().connection, on_execute)
+
+    @property
+    def connection(self) -> Any:
+        return self._proxy
+
+
+@pytest.mark.parametrize("trigger_action", ["ABORT", "ROLLBACK"])
+def test_p1_1_r3_concurrent_uncommitted_digest_rejected_under_write_lock(
+    tmp_path: Path,
+    trigger_action: str,
+) -> None:
+    """P1-1 (R3): B never treats A's uncommitted global blob as public under ABORT or ROLLBACK."""
+    import sqlite3
+    import threading
+
+    from epf.silicon_truth.curves import SimulationModelType, link_simulation_model
+
+    global_db_path = tmp_path / "global" / "kb.sqlite"
+    global_blobs_dir = tmp_path / "global" / "blobs"
+    setup_db = Database(global_db_path)
+    setup_db.migrate()
+    setup_db.connection.execute(
+        f"""
+        CREATE TRIGGER fail_p1_race_part_a
+        BEFORE INSERT ON simulation_models
+        WHEN NEW.base_electrical_key = 'acme_silicon:ACME-P1-RACE-A'
+        BEGIN
+            SELECT RAISE({trigger_action}, 'forced p1-1 concurrency failure');
+        END;
+        """
+    )
+    setup_db.close()
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    pdf_a = _make_nda_pdf(tmp_path / "p1_race_a.pdf")
+    pdf_b = _make_nda_pdf(tmp_path / "p1_race_b.pdf")
+    pdf_b.write_bytes(pdf_b.read_bytes() + b"\n%p1-race-b\n")
+    shared_spice = tmp_path / "p1_race_shared.lib"
+    shared_spice.write_text(".SUBCKT P1_RACE_SHARED 1 2\nR1 1 2 22\n.ENDS\n", encoding="utf-8")
+
+    part_a = add_custom_part(
+        project_root,
+        manufacturer="Acme Silicon",
+        mpn="ACME-P1-RACE-A",
+        datasheet_path=pdf_a,
+        package_code="QFN-24",
+        scope=Scope.PROJECT,
+    )
+    part_b = add_custom_part(
+        project_root,
+        manufacturer="Acme Silicon",
+        mpn="ACME-P1-RACE-B",
+        datasheet_path=pdf_b,
+        package_code="QFN-24",
+        scope=Scope.PROJECT,
+    )
+    raw_sha_a = part_a.part.primary_datasheet_sha256
+    assert raw_sha_a is not None
+    sha_a: str = raw_sha_a
+
+    proj_db_path = resolve_project_db_path(project_root)
+    proj_blobs_dir = resolve_project_blobs_dir(project_root)
+    setup_proj_db = Database(proj_db_path)
+    setup_proj_blobs = BlobStore(proj_blobs_dir)
+    try:
+        # A registers the shared model FIRST with A's datasheet digest in source_url.
+        model_a = link_simulation_model(
+            setup_proj_db,
+            setup_proj_blobs,
+            part_a.part.base_electrical_key,
+            SimulationModelType.SPICE,
+            shared_spice,
+            package_code="QFN-24",
+            source_url=f"https://vendor.example/models/{sha_a}.lib",
+            scope=Scope.PROJECT,
+        )
+        # B links the identical bytes with a clean public HTTPS URL.
+        model_b = link_simulation_model(
+            setup_proj_db,
+            setup_proj_blobs,
+            part_b.part.base_electrical_key,
+            SimulationModelType.SPICE,
+            shared_spice,
+            package_code="QFN-24",
+            source_url="https://vendor.example/public/shared.lib",
+            scope=Scope.PROJECT,
+        )
+        assert model_a.blob_sha256 == model_b.blob_sha256
+        shared_model_sha = model_a.blob_sha256
+    finally:
+        setup_proj_db.close()
+
+    a_published_evt = threading.Event()
+    b_saw_on_disk_evt = threading.Event()
+    b_done_evt = threading.Event()
+    b_saw_sha_a_on_disk = False
+    errors: dict[str, BaseException] = {}
+
+    class _CoordinatedGlobalBlobsA(BlobStore):
+        def put_bytes(self, data: bytes) -> Any:
+            rec = super().put_bytes(data)
+            if rec.sha256 == sha_a:
+                # A has written its datasheet blob to global_blobs under BEGIN IMMEDIATE.
+                a_published_evt.set()
+                b_saw_on_disk_evt.wait(timeout=5.0)
+            return rec
+
+    class _CoordinatedProjectBlobsB(BlobStore):
+        def read_bytes(self, sha256: str) -> bytes:
+            nonlocal b_saw_sha_a_on_disk
+            data = super().read_bytes(sha256)
+            if sha256 == shared_model_sha:
+                # B runs Preflight 3 while A's uncommitted sha_a file is physically on disk.
+                b_saw_sha_a_on_disk = BlobStore(global_blobs_dir).exists(sha_a)
+                b_saw_on_disk_evt.set()
+            return data
+
+    begin_count_a = 0
+
+    def _hook_a(_conn: Any, sql: str) -> None:
+        nonlocal begin_count_a
+        if sql.strip().upper() == "BEGIN IMMEDIATE":
+            begin_count_a += 1
+            if trigger_action == "ROLLBACK" and begin_count_a == 2:
+                # For RAISE(ROLLBACK), pause A right before Branch B cleanup BEGIN IMMEDIATE
+                # so B acquires BEGIN IMMEDIATE while sha_a is STILL on disk (uncommitted)!
+                b_done_evt.wait(timeout=5.0)
+
+    def _run_a() -> None:
+        gdb_a = _HookedDatabase(global_db_path, _hook_a)
+        pdb_a = Database(proj_db_path)
+        try:
+            promote_part(
+                "ACME-P1-RACE-A",
+                project_db=pdb_a,
+                project_blobs=BlobStore(proj_blobs_dir),
+                global_db=gdb_a,
+                global_blobs=_CoordinatedGlobalBlobsA(global_blobs_dir),
+                confirm_public=True,
+            )
+        except BaseException as exc:
+            errors["A"] = exc
+        finally:
+            a_published_evt.set()
+            pdb_a.close()
+            gdb_a.close()
+
+    def _run_b() -> None:
+        assert a_published_evt.wait(timeout=5.0)
+        gdb_b = Database(global_db_path)
+        pdb_b = Database(proj_db_path)
+        try:
+            promote_part(
+                "ACME-P1-RACE-B",
+                project_db=pdb_b,
+                project_blobs=_CoordinatedProjectBlobsB(proj_blobs_dir),
+                global_db=gdb_b,
+                global_blobs=BlobStore(global_blobs_dir),
+                confirm_public=True,
+            )
+        except BaseException as exc:
+            errors["B"] = exc
+        finally:
+            b_saw_on_disk_evt.set()
+            b_done_evt.set()
+            pdb_b.close()
+            gdb_b.close()
+
+    t_a = threading.Thread(target=_run_a)
+    t_b = threading.Thread(target=_run_b)
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=15.0)
+    t_b.join(timeout=15.0)
+    assert not t_a.is_alive()
+    assert not t_b.is_alive()
+
+    assert b_saw_sha_a_on_disk is True
+    assert isinstance(errors.get("A"), sqlite3.IntegrityError)
+    assert isinstance(errors.get("B"), PermissionError)
+
+    verify_db = Database(global_db_path)
+    verify_blobs = BlobStore(global_blobs_dir)
+    verify_proj_db = Database(proj_db_path)
+    verify_proj_blobs = BlobStore(proj_blobs_dir)
+    try:
+        # ZERO committed global metadata and ZERO retained files from either failed promotion!
+        assert all(count == 0 for count in _snapshot_global_counts(verify_db).values())
+        assert _all_blob_files(verify_blobs) == set()
+
+        # Uncommitted orphan file on disk (not in global_db.blobs) must STILL be rejected.
+        verify_blobs.put_bytes(verify_proj_blobs.read_bytes(sha_a))
+        assert verify_blobs.exists(sha_a) is True
+        with pytest.raises(PermissionError):
+            promote_part(
+                "ACME-P1-RACE-B",
+                project_db=verify_proj_db,
+                project_blobs=verify_proj_blobs,
+                global_db=verify_db,
+                global_blobs=verify_blobs,
+                confirm_public=True,
+            )
+        assert all(count == 0 for count in _snapshot_global_counts(verify_db).values())
+        verify_blobs.get_path(sha_a).unlink()
+
+        # Once sha_a IS genuinely committed in BOTH global_db.blobs AND global_blobs, B passes!
+        verify_db.connection.execute("DROP TRIGGER fail_p1_race_part_a")
+        res_a = promote_part(
+            "ACME-P1-RACE-A",
+            project_db=verify_proj_db,
+            project_blobs=verify_proj_blobs,
+            global_db=verify_db,
+            global_blobs=verify_blobs,
+            confirm_public=True,
+        )
+        assert res_a.copied_models == 1
+        res_b = promote_part(
+            "ACME-P1-RACE-B",
+            project_db=verify_proj_db,
+            project_blobs=verify_proj_blobs,
+            global_db=verify_db,
+            global_blobs=verify_blobs,
+            confirm_public=True,
+        )
+        assert res_b.copied_models == 1
+        assert verify_blobs.verify_blob(sha_a) is True
+        assert verify_blobs.verify_blob(shared_model_sha) is True
+    finally:
+        verify_proj_db.close()
+        verify_db.close()
+
+
+def test_p1_1_r3_vanished_global_fallback_blob_rejected_inside_write_lock(
+    tmp_path: Path,
+) -> None:
+    """P1-1 (R3): a global_blobs fallback blob that vanishes before BEGIN IMMEDIATE raises."""
+    from epf.core.blobs import BlobError
+    from epf.silicon_truth.curves import CurveType, import_curve_csv
+
+    global_db_path = tmp_path / "global" / "kb.sqlite"
+    global_blobs = BlobStore(tmp_path / "global" / "blobs")
+    setup_db = Database(global_db_path)
+    setup_db.migrate()
+    setup_db.close()
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    nda_pdf = _make_nda_pdf(tmp_path / "vanish_ds.pdf")
+    csv_path = tmp_path / "vanish_psrr.csv"
+    csv_path.write_text("Freq [Hz],PSRR [dB]\n100,82.0\n10000,62.0\n", encoding="utf-8")
+
+    target = add_custom_part(
+        project_root,
+        manufacturer="Acme Silicon",
+        mpn="ACME-VANISH-BLOB",
+        datasheet_path=nda_pdf,
+        package_code="QFN-24",
+        scope=Scope.PROJECT,
+    )
+    proj_db = Database(resolve_project_db_path(project_root))
+    proj_blobs = BlobStore(resolve_project_blobs_dir(project_root))
+    try:
+        curve = import_curve_csv(
+            proj_db,
+            proj_blobs,
+            target.part.base_electrical_key,
+            csv_path,
+            curve_type=CurveType.PSRR_VS_FREQ,
+            package_code="QFN-24",
+            source_vendor="acme",
+            scope=Scope.PROJECT,
+        )
+        assert curve.source_blob_sha256 is not None
+        fallback_sha = curve.source_blob_sha256
+
+        # Place blob ONLY in global_blobs so Preflight 3 uses the global fallback path.
+        global_blobs.put_bytes(proj_blobs.read_bytes(fallback_sha))
+        proj_blobs.get_path(fallback_sha).unlink()
+
+        def _unlink_before_lock(_conn: Any, sql: str) -> None:
+            if sql.strip().upper() == "BEGIN IMMEDIATE":
+                # Simulate an uncommitted concurrent writer rolling back and unlinking it.
+                global_blobs.get_path(fallback_sha).unlink(missing_ok=True)
+
+        hooked_db = _HookedDatabase(global_db_path, _unlink_before_lock)
+        try:
+            with pytest.raises(BlobError, match="missing from both project and global blob stores"):
+                promote_part(
+                    "ACME-VANISH-BLOB",
+                    project_db=proj_db,
+                    project_blobs=proj_blobs,
+                    global_db=hooked_db,
+                    global_blobs=global_blobs,
+                    confirm_public=True,
+                )
+            assert all(count == 0 for count in _snapshot_global_counts(hooked_db).values())
+            assert _all_blob_files(global_blobs) == set()
+        finally:
+            hooked_db.close()
+    finally:
+        proj_db.close()
+
+
+@pytest.mark.parametrize(
+    "cleanup_order",
+    [
+        "b_commits_before_a_cleanup",
+        "a_cleanup_before_b_starts",
+        "cleanup_lock_failure_preserves_files",
+    ],
+)
+def test_p1_r2_1_r3_raise_rollback_cleanup_reacquires_lock_and_preserves_b(
+    tmp_path: Path,
+    cleanup_order: str,
+) -> None:
+    """P1-R2-1 (R3): RAISE(ROLLBACK) cleanup reacquires BEGIN IMMEDIATE and never unlinks B."""
+    import sqlite3
+    import threading
+
+    from epf.silicon_truth.curves import SimulationModelType, link_simulation_model
+
+    global_db_path = tmp_path / "global" / "kb.sqlite"
+    global_blobs_dir = tmp_path / "global" / "blobs"
+    setup_db = Database(global_db_path)
+    setup_db.migrate()
+    setup_db.connection.execute(
+        """
+        CREATE TRIGGER fail_rollback_race_part_a
+        BEFORE INSERT ON simulation_models
+        WHEN NEW.base_electrical_key = 'acme_silicon:ACME-RB-A'
+        BEGIN
+            SELECT RAISE(ROLLBACK, 'forced');
+        END;
+        """
+    )
+    setup_db.close()
+
+    project_root = tmp_path / "hw_project"
+    project_root.mkdir()
+    pdf_a = _make_nda_pdf(tmp_path / "rb_a.pdf")
+    pdf_b = _make_nda_pdf(tmp_path / "rb_b.pdf")
+    pdf_b.write_bytes(pdf_b.read_bytes() + b"\n%rb-b\n")
+    shared_spice = tmp_path / "rb_shared.lib"
+    shared_spice.write_text(".SUBCKT RB_SHARED 1 2\nR1 1 2 33\n.ENDS\n", encoding="utf-8")
+
+    part_a = add_custom_part(
+        project_root,
+        manufacturer="Acme Silicon",
+        mpn="ACME-RB-A",
+        datasheet_path=pdf_a,
+        package_code="QFN-24",
+        scope=Scope.PROJECT,
+    )
+    part_b = add_custom_part(
+        project_root,
+        manufacturer="Acme Silicon",
+        mpn="ACME-RB-B",
+        datasheet_path=pdf_b,
+        package_code="QFN-24",
+        scope=Scope.PROJECT,
+    )
+
+    proj_db_path = resolve_project_db_path(project_root)
+    proj_blobs_dir = resolve_project_blobs_dir(project_root)
+    setup_proj_db = Database(proj_db_path)
+    setup_proj_blobs = BlobStore(proj_blobs_dir)
+    try:
+        model_a = link_simulation_model(
+            setup_proj_db,
+            setup_proj_blobs,
+            part_a.part.base_electrical_key,
+            SimulationModelType.SPICE,
+            shared_spice,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        model_b = link_simulation_model(
+            setup_proj_db,
+            setup_proj_blobs,
+            part_b.part.base_electrical_key,
+            SimulationModelType.SPICE,
+            shared_spice,
+            package_code="QFN-24",
+            scope=Scope.PROJECT,
+        )
+        assert model_a.blob_sha256 == model_b.blob_sha256
+        shared_model_sha = model_a.blob_sha256
+    finally:
+        setup_proj_db.close()
+
+    a_hit_rollback_evt = threading.Event()
+    b_committed_evt = threading.Event()
+    a_done_evt = threading.Event()
+    b_holds_lock_evt = threading.Event()
+    errors: dict[str, BaseException] = {}
+    results: dict[str, PromotePartResult] = {}
+
+    begin_count_a = 0
+
+    def _hook_a(raw_conn: Any, sql: str) -> None:
+        nonlocal begin_count_a
+        if sql.strip().upper() == "BEGIN IMMEDIATE":
+            begin_count_a += 1
+            if begin_count_a == 2:
+                # A just rolled back via RAISE(ROLLBACK) and is about to run Branch B cleanup.
+                if cleanup_order == "b_commits_before_a_cleanup":
+                    a_hit_rollback_evt.set()
+                    b_committed_evt.wait(timeout=5.0)
+                elif cleanup_order == "cleanup_lock_failure_preserves_files":
+                    a_hit_rollback_evt.set()
+                    b_holds_lock_evt.wait(timeout=5.0)
+                    # Force immediate SQLITE_BUSY on cleanup BEGIN IMMEDIATE while B holds lock.
+                    raw_conn.execute("PRAGMA busy_timeout = 0;")
+
+    def _hook_b(_raw_conn: Any, sql: str) -> None:
+        if (
+            cleanup_order == "cleanup_lock_failure_preserves_files"
+            and sql.strip().upper() == "COMMIT"
+        ):
+            # B holds BEGIN IMMEDIATE write lock right before COMMIT; let A's cleanup fail lock.
+            b_holds_lock_evt.set()
+            a_done_evt.wait(timeout=5.0)
+
+    def _run_a() -> None:
+        gdb_a = _HookedDatabase(global_db_path, _hook_a)
+        pdb_a = Database(proj_db_path)
+        try:
+            promote_part(
+                "ACME-RB-A",
+                project_db=pdb_a,
+                project_blobs=BlobStore(proj_blobs_dir),
+                global_db=gdb_a,
+                global_blobs=BlobStore(global_blobs_dir),
+                confirm_public=True,
+            )
+        except BaseException as exc:
+            errors["A"] = exc
+        finally:
+            a_hit_rollback_evt.set()
+            a_done_evt.set()
+            pdb_a.close()
+            gdb_a.close()
+
+    def _run_b() -> None:
+        if cleanup_order == "a_cleanup_before_b_starts":
+            assert a_done_evt.wait(timeout=5.0)
+        else:
+            assert a_hit_rollback_evt.wait(timeout=5.0)
+        gdb_b = _HookedDatabase(global_db_path, _hook_b)
+        pdb_b = Database(proj_db_path)
+        try:
+            results["B"] = promote_part(
+                "ACME-RB-B",
+                project_db=pdb_b,
+                project_blobs=BlobStore(proj_blobs_dir),
+                global_db=gdb_b,
+                global_blobs=BlobStore(global_blobs_dir),
+                confirm_public=True,
+            )
+        except BaseException as exc:
+            errors["B"] = exc
+        finally:
+            b_holds_lock_evt.set()
+            b_committed_evt.set()
+            pdb_b.close()
+            gdb_b.close()
+
+    t_a = threading.Thread(target=_run_a)
+    t_b = threading.Thread(target=_run_b)
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=15.0)
+    t_b.join(timeout=15.0)
+    assert not t_a.is_alive()
+    assert not t_b.is_alive()
+
+    assert isinstance(errors.get("A"), sqlite3.IntegrityError)
+    assert "B" not in errors
+    assert results["B"].copied_models == 1
+
+    verify_db = Database(global_db_path)
+    verify_blobs = BlobStore(global_blobs_dir)
+    try:
+        assert verify_db.find_part_by_mpn("acme_silicon", "ACME-RB-A") is None
+        assert verify_db.find_part_by_mpn("acme_silicon", "ACME-RB-B") is not None
+        row_b = verify_db.connection.execute(
+            "SELECT blob_sha256 FROM simulation_models WHERE base_electrical_key = ?",
+            ("acme_silicon:ACME-RB-B",),
+        ).fetchone()
+        assert row_b is not None
+        assert str(row_b["blob_sha256"]) == shared_model_sha
+        assert verify_blobs.verify_blob(shared_model_sha) is True
+        assert part_b.part.primary_datasheet_sha256 is not None
+        assert verify_blobs.verify_blob(part_b.part.primary_datasheet_sha256) is True
+        assert part_a.part.primary_datasheet_sha256 is not None
+        if cleanup_order == "cleanup_lock_failure_preserves_files":
+            # Cleanup could not acquire BEGIN IMMEDIATE -> preserved files safely instead of racing.
+            assert verify_blobs.exists(part_a.part.primary_datasheet_sha256) is True
+        else:
+            assert not verify_blobs.exists(part_a.part.primary_datasheet_sha256)
+    finally:
+        verify_db.close()
