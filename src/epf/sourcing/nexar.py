@@ -705,19 +705,25 @@ class NexarAdapter:
                         }
                     ),
                 )
-        elif (
-            retry_after_s is not None
-            and 0 < retry_after_s < 3600
-            and retry_after_dt is not None
-            and (quota.remaining_day is None or quota.remaining_day > 0)
-            and quota.remaining_minute is not None
-            and quota.remaining_minute <= 0
-            and (quota.reset_at is None or retry_after_dt < quota.reset_at)
-        ):
-            quota = self.budgeter.set_quota(
-                NEXAR_PROVIDER,
-                quota.model_copy(update={"reset_at": retry_after_dt}),
-            )
+        elif retry_after_s is not None and 0 < retry_after_s < 3600:
+            updates: dict[str, Any] = {}
+            if quota.remaining_minute is None or quota.remaining_minute > 0:
+                updates["remaining_minute"] = 0
+            if quota.reset_at is None:
+                updates["reset_at"] = retry_after_dt or (now + timedelta(seconds=retry_after_s))
+            elif (
+                retry_after_dt is not None
+                and (quota.remaining_day is None or quota.remaining_day > 0)
+                and quota.remaining_minute is not None
+                and quota.remaining_minute <= 0
+                and retry_after_dt < quota.reset_at
+            ):
+                updates["reset_at"] = retry_after_dt
+            if updates:
+                quota = self.budgeter.set_quota(
+                    NEXAR_PROVIDER,
+                    quota.model_copy(update=updates),
+                )
         return quota, post_warnings, retry_after_s
 
     def _graphql_request(

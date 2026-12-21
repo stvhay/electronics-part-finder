@@ -20,6 +20,7 @@ from epf.core.db import Database
 from epf.core.models import (
     LifecycleStatus,
     PackagingType,
+    QuotaEntry,
     SourceTier,
     VerificationStatus,
 )
@@ -2182,7 +2183,7 @@ def test_fu025_farnell_negative_cache_scoped_by_store_id(tmp_path: Path) -> None
                 "X-RateLimit-Limit": "100",
                 "X-RateLimit-Remaining": "0",
             },
-            False,
+            True,
             0,
             91,
         ),
@@ -2300,7 +2301,7 @@ def test_verify_blc_p1_2_nexar_429_persists_blocks_across_reopen_and_resumes(
         current_time[0] = current_time[0] + timedelta(seconds=advance_s)
         res = adapter2.search(SearchRequest(query="BMI270"))
         assert len(res.candidates) == 1
-        if expect_min_zero and expect_day_val is not None:
+        if expect_min_zero and expect_day_val is not None and expect_day_val > 0:
             assert adapter2.rate_limit_status().remaining_day == expect_day_val
 
     # Verify zero credential leaks in SQLite rate_limits table and HTTP logs.
@@ -2309,6 +2310,200 @@ def test_verify_blc_p1_2_nexar_429_persists_blocks_across_reopen_and_resumes(
     _assert_no_sentinels(db_dump, [cid, csec, tok], context=f"p12.{endpoint}.sqlite")
     _assert_no_sentinels(caplog.text, [cid, csec, tok], context=f"p12.{endpoint}.caplog")
     db2.close()
+
+
+@pytest.mark.parametrize("path", ["oauth_429", "graphql_429", "graphql_200_quota"])
+@pytest.mark.parametrize("seeded_remaining_minute", [None, 7])
+def test_verify_blc_r2_p1_2_short_cooldown_normalizes_remaining_minute_on_day_zero(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    path: str,
+    seeded_remaining_minute: int | None,
+) -> None:
+    """R2 P1-2: Short cooldown persists remaining_minute=0 even when remaining_day=0."""
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="httpx")
+    caplog.set_level(logging.DEBUG, logger="httpcore")
+
+    cid = "NX_CID_R2P12_SECRET"
+    csec = "NX_SEC_R2P12_SECRET"
+    tok = "NX_TOK_R2P12_BEARER"
+    search_payload = _load_fixture("nexar", "search_imu.json")
+    headers = {
+        "X-RateLimit-Limit": "100",
+        "X-RateLimit-Remaining": "0",
+        "Retry-After": "120",
+    }
+
+    current_time = [datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)]
+
+    def fake_clock() -> datetime:
+        return current_time[0]
+
+    db_path = tmp_path / f"nexar_r2p12_{path}_{seeded_remaining_minute}.sqlite"
+    db = Database(db_path)
+    db.migrate()
+
+    fail_next = [True]
+    oauth_calls = 0
+    gql_calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal oauth_calls, gql_calls
+        if str(req.url).endswith("/connect/token"):
+            oauth_calls += 1
+            if path == "oauth_429" and fail_next[0]:
+                return httpx.Response(
+                    429,
+                    headers=headers,
+                    extensions={"reason_phrase": f"TooMany {cid} {csec}".encode()},
+                    json={"error": f"rate_limited {csec}"},
+                )
+            return httpx.Response(200, json={"access_token": tok, "expires_in": 864000})
+        gql_calls += 1
+        if path == "graphql_429" and fail_next[0]:
+            return httpx.Response(
+                429,
+                headers=headers,
+                extensions={"reason_phrase": f"TooMany {tok}".encode()},
+                json={"error": f"rate_limited {tok}"},
+            )
+        if path == "graphql_200_quota" and fail_next[0]:
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={
+                    "errors": [
+                        {
+                            "message": f"Request rejected for {csec} / {tok}",
+                            "extensions": {"code": "RATE_LIMITED"},
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, content=search_payload)
+
+    with NexarAdapter(
+        db,
+        client_id=cid,
+        client_secret=csec,
+        transport=httpx.MockTransport(handler),
+        clock=fake_clock,
+    ) as adapter:
+        if seeded_remaining_minute is not None:
+            adapter.budgeter.set_quota(
+                "nexar",
+                QuotaEntry(
+                    remaining_day=50,
+                    limit_day=100,
+                    remaining_minute=seeded_remaining_minute,
+                    limit_minute=10,
+                    reset_at=current_time[0] + timedelta(hours=12),
+                ),
+            )
+
+        with pytest.raises(QuotaExhaustedError) as qerr:
+            adapter.search(SearchRequest(query="BMI270"))
+        _assert_no_sentinels(
+            str(qerr.value),
+            [cid, csec, tok],
+            context=f"r2p12.{path}.{seeded_remaining_minute}.err",
+        )
+
+        status = adapter.rate_limit_status()
+        assert status.remaining_minute == 0
+        assert status.remaining_day == 0
+        assert status.reset_at is not None
+
+        calls_after_block = (oauth_calls, gql_calls)
+        with pytest.raises(QuotaExhaustedError):
+            adapter.search(SearchRequest(query="BMI270"))
+        assert (oauth_calls, gql_calls) == calls_after_block
+
+    db.close()
+
+    # Reopen DB + fresh adapter: STILL blocked before reset with 0 extra HTTP calls.
+    db2 = Database(db_path)
+    fail_next[0] = False
+    with NexarAdapter(
+        db2,
+        client_id=cid,
+        client_secret=csec,
+        transport=httpx.MockTransport(handler),
+        clock=fake_clock,
+    ) as adapter2:
+        reopened_status = adapter2.rate_limit_status()
+        assert reopened_status.remaining_minute == 0
+        assert reopened_status.remaining_day == 0
+        with pytest.raises(QuotaExhaustedError):
+            adapter2.search(SearchRequest(query="BMI270"))
+        assert (oauth_calls, gql_calls) == calls_after_block
+
+        # Advance controlled clock past reset -> recovers cleanly.
+        current_time[0] = current_time[0] + timedelta(seconds=121)
+        res = adapter2.search(SearchRequest(query="BMI270"))
+        assert len(res.candidates) == 1
+
+    rows = db2.connection.execute("SELECT * FROM rate_limits").fetchall()
+    db_dump = " ".join(str(dict(r)) for r in rows)
+    _assert_no_sentinels(
+        db_dump,
+        [cid, csec, tok],
+        context=f"r2p12.{path}.{seeded_remaining_minute}.sqlite",
+    )
+    _assert_no_sentinels(
+        caplog.text,
+        [cid, csec, tok],
+        context=f"r2p12.{path}.{seeded_remaining_minute}.caplog",
+    )
+    db2.close()
+
+
+def test_verify_blc_r2_p1_2_preserves_daily_reset_at_on_day_zero(tmp_path: Path) -> None:
+    """R2 P1-2: Normalizing remaining_minute=0 must NOT shorten an existing daily reset_at."""
+    midnight = datetime(2026, 12, 22, 0, 0, 0, tzinfo=UTC)
+    current_time = [datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)]
+
+    def fake_clock() -> datetime:
+        return current_time[0]
+
+    db = _new_db(tmp_path, "nexar_r2p12_daily_reset.sqlite")
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            headers={
+                "X-RateLimit-Limit": "100",
+                "X-RateLimit-Remaining": "0",
+                "Retry-After": "120",
+                "X-RateLimit-Reset": "2026-12-22T00:00:00Z",
+            },
+        )
+
+    with NexarAdapter(
+        db,
+        client_id="cid-r2p12-reset",
+        client_secret="sec-r2p12-reset",
+        transport=httpx.MockTransport(handler),
+        clock=fake_clock,
+    ) as adapter:
+        adapter.budgeter.set_quota(
+            "nexar",
+            QuotaEntry(
+                remaining_day=50,
+                limit_day=100,
+                remaining_minute=7,
+                limit_minute=10,
+                reset_at=midnight,
+            ),
+        )
+        with pytest.raises(QuotaExhaustedError):
+            adapter.search(SearchRequest(query="BMI270"))
+        status = adapter.rate_limit_status()
+        assert status.remaining_minute == 0
+        assert status.remaining_day == 0
+        assert status.reset_at == midnight
+    db.close()
 
 
 def test_verify_blc_p1_3_nexar_graphql_error_classification(tmp_path: Path) -> None:
